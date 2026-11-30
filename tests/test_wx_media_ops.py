@@ -220,15 +220,15 @@ def test_revoke_restores_original_from_cache():
     raw = (
         '<sysmsg type="revokemsg"><revokemsg>'
         "<session>示例群A</session><newmsgid>9001</newmsgid>"
-        '<replacemsg><![CDATA["狗子" 撤回了一条消息]]></replacemsg>'
+        '<replacemsg><![CDATA["群友己" 撤回了一条消息]]></replacemsg>'
         "</revokemsg></sysmsg>"
     )
     cache = wx_media.RecentMessageCache()
-    cache.add("示例群A", "狗子", "明天十点集合", ts=T0, msg_svr_id=9001)
+    cache.add("示例群A", "群友己", "明天十点集合", ts=T0, msg_svr_id=9001)
     res = wx_media.parse_system_event(raw, "10002", cache)
     assert res == {
         "kind": "revoke",
-        "text": "[撤回] 狗子撤回了一条消息（原话：明天十点集合）",
+        "text": "[撤回] 群友己撤回了一条消息（原话：明天十点集合）",
     }
 
 
@@ -250,11 +250,11 @@ def test_revoke_falls_back_to_replacemsg_when_cache_miss():
     raw = (
         '<sysmsg type="revokemsg"><revokemsg><session>群</session>'
         "<newmsgid>123</newmsgid>"
-        '<replacemsg><![CDATA["狗子" 撤回了一条消息]]></replacemsg>'
+        '<replacemsg><![CDATA["群友己" 撤回了一条消息]]></replacemsg>'
         "</revokemsg></sysmsg>"
     )
     res = wx_media.parse_system_event(raw, "", wx_media.RecentMessageCache())
-    assert res == {"kind": "revoke", "text": '[撤回] "狗子" 撤回了一条消息'}
+    assert res == {"kind": "revoke", "text": '[撤回] "群友己" 撤回了一条消息'}
 
 
 def test_revoke_global_id_lookup_when_session_differs():
@@ -318,7 +318,7 @@ def test_pat_self_names_as_third_positional_argument():
 def test_pat_at_me_false_when_other_person():
     raw = (
         '<sysmsg type="pat"><pat><pattedusername>群友甲</pattedusername>'
-        '<template><![CDATA["狗子" 拍了拍 "群友甲" 的猫粮]]></template>'
+        '<template><![CDATA["群友己" 拍了拍 "群友甲" 的猫粮]]></template>'
         "</pat></sysmsg>"
     )
     res = wx_media.parse_system_event(raw, "", None, self_names=["小鲸鱼", "自己"])

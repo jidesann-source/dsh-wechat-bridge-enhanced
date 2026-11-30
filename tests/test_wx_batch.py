@@ -147,11 +147,11 @@ def test_chat_target_truncated_prefix():
     assert chat_target_matches("示例群A...", "示例群A") == (True, "截断前缀匹配")
     assert chat_target_matches("示例群A…", "示例群A") == (True, "截断前缀匹配")
     # 别名也能接上被截断的群名
-    assert chat_target_matches("示例测试群...", "c8fcc080@chatroom", ["示例测试群聊"]) == (True, "截断前缀匹配")
+    assert chat_target_matches("示例测试群...", "demo0000@chatroom", ["示例测试群聊"]) == (True, "截断前缀匹配")
 
 
 def test_chat_target_truncated_prefix_must_be_4_chars():
-    ok, why = chat_target_matches("哈基...", "示例群A")
+    ok, why = chat_target_matches("截断...", "示例群A")
     assert ok is False and "会话不匹配" in why
 
 
@@ -281,8 +281,8 @@ def test_translate_at_longest_first():
 
 
 def test_translate_at_multiple_and_punctuation():
-    mp = {"群名片乙": "群友乙", "九一法师": "Less"}
-    assert translate_at_names("@群名片乙，@九一法师。", mp) == "@群友乙，@Less。"
+    mp = {"群名片乙": "群友乙", "群名片丙": "昵称丙"}
+    assert translate_at_names("@群名片乙，@群名片丙。", mp) == "@群友乙，@昵称丙。"
 
 
 def test_parse_room_ext():
@@ -307,9 +307,9 @@ def test_parse_room_ext():
 
 
 def test_build_name_map_basic():
-    pairs = [("wxid_a", "群名片乙"), ("wxid_b", "九一法师")]
-    personal = {"wxid_a": "群友乙", "wxid_b": "Less"}
-    assert build_name_map(pairs, personal) == {"群名片乙": "群友乙", "九一法师": "Less"}
+    pairs = [("wxid_a", "群名片乙"), ("wxid_b", "群名片丙")]
+    personal = {"wxid_a": "群友乙", "wxid_b": "昵称丙"}
+    assert build_name_map(pairs, personal) == {"群名片乙": "群友乙", "群名片丙": "昵称丙"}
 
 
 def test_build_name_map_same_person_twice():
@@ -326,8 +326,8 @@ def test_build_name_map_skips_ambiguous_and_empty():
 
 
 def test_build_name_map_skips_collision_with_other_nickname():
-    pairs = [("wxid_a", "Less"), ("wxid_b", "九一法师")]
-    personal = {"wxid_a": "甲", "wxid_b": "Less"}
+    pairs = [("wxid_a", "昵称丙"), ("wxid_b", "群名片丙")]
+    personal = {"wxid_a": "甲", "wxid_b": "昵称丙"}
     assert build_name_map(pairs, personal) == {}
 
 def test_merge_room_names_learns_and_keeps():
@@ -336,9 +336,9 @@ def test_merge_room_names_learns_and_keeps():
     assert entries["wxid_a"]["群名片"] == "群名片乙"
     assert entries["wxid_a"]["昵称"] == "群友乙"
     # 第二次没读到这个人（缓存抽风）→ 表里仍然留着
-    entries = merge_room_names(entries, [("wxid_b", "九一法师")], {"wxid_b": "Less"}, now + 60)
+    entries = merge_room_names(entries, [("wxid_b", "群名片丙")], {"wxid_b": "昵称丙"}, now + 60)
     assert entries["wxid_a"]["群名片"] == "群名片乙"
-    assert entries["wxid_b"]["群名片"] == "九一法师"
+    assert entries["wxid_b"]["群名片"] == "群名片丙"
 
 
 def test_merge_room_names_rename_overwrites():

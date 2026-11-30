@@ -2,6 +2,13 @@
 
 版本号规矩：每改一次 +0.0.1，末位满 10 进位。
 
+## 未发布（新建 / 轮换 / 唤醒会话模型兜底）
+
+- **唤醒老会话不再丢模型**：`ctx.agents.resume` 优先从「本会话缓存 → DSH 全局默认模型」取完整 `{ provider, model }` 作为 `agentOptions` 兜底；老会话日志里已有 `model/selection` / `request/header` 时仍以持久化选择为准，绝不误杀。
+- **轮换前先定模型**：自动 / 手动轮换在 `sc.create` 之前解析目标模型（`useDefaultModel` 优先全局默认，否则优先旧会话缓存 / 旧 agent），按优先级收集去重候选并逐个尝试，前一个不可用（如 `session/model-unavailable`）自动试下一个，全部失败才放弃；`create` 后经 `sc.selectModel` / `sc.setModel` 写入成功才切绑，写失败则放弃切绑、聊天留在旧会话；轮换冷却只在「写模型 + 切绑」都成功后开始，不再白卡 5 分钟。
+- **`model/selection` 监听不再丢事件**：先记录模型再判是否绑定，并给会话模型缓存加 500 条上限；新增纯函数 `resolveSessionModelFallback`（保留可选 `reasoningEffort`，兼容扁平与嵌套事件体），`classifyTurnError` 新增「模型未选择」精准分类，只认 `{{model}}` / `deployment:persona-prefix`，避免误伤其他 `has no value` 报错。
+- **测试夹具去隐私**：把测试里遗留的真实群名 / 昵称 / UUID 样例统一换成通用占位，开源仓隐私扫描 0 命中。
+
 ## 未发布（IME 防打断门禁 + 静音窗口 + 不丢条延后）
 
 - **统一输入法 / 打字活跃联合门禁**：新增纯函数 `is_ime_candidate_window`、`has_typing_activity` 与只读检测 `detect_ime_active`。覆盖微软拼音（`TextInputHost.exe` / `ChsIME.exe`）、搜狗、微信输入法、QQ 拼音、百度、讯飞、小狼毫；候选/组字窗必须有可见性与合理尺寸约束，普通大窗、全屏、隐藏窗及输入法常驻状态栏一律不误判。

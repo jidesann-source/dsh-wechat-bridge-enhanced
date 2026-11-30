@@ -35,6 +35,7 @@ const {
   buildRotateTitle,
   buildRotateHandoff,
   classifyTurnError,
+  resolveSessionModelFallback,
   GROUP_SLIM_TOOLS,
   resolveGroupToolAllowlist,
   extractSpeakerSamples,
@@ -1102,6 +1103,128 @@ test('buildRotateTitle & buildRotateHandoff：生成可读标题与精简交接�
   assert.match(handoff, /- 群友甲：我也去/)
 })
 
+test('resolveSessionModelFallback：按优先级挑第一个完整选择，空值 / 残缺 / 空白一律跳过', () => {
+  assert.equal(resolveSessionModelFallback(null), null)
+  assert.equal(resolveSessionModelFallback(undefined), null)
+  assert.equal(resolveSessionModelFallback([]), null)
+  assert.equal(
+    resolveSessionModelFallback([
+      null,
+      undefined,
+      {},
+      { provider: 'only-provider' },
+      { model: 'only-model' },
+      { provider: '   ', model: 'm' },
+      { provider: 'p', model: '   ' },
+      { provider: 123, model: 'm' },
+      { provider: 'p', model: 456 },
+    ]),
+    null,
+  )
+
+  // 第一个完整候选胜出；trim 后再返回 provider/model
+  assert.deepEqual(
+    resolveSessionModelFallback([{ provider: '  cached-provider  ', model: '  cached-model  ' }]),
+    { provider: 'cached-provider', model: 'cached-model' },
+  )
+  assert.deepEqual(
+    resolveSessionModelFallback([
+      { provider: '', model: 'bad' },
+      { provider: 'old', model: 'model-a' },
+      { provider: 'default', model: 'model-b' },
+    ]),
+    { provider: 'old', model: 'model-a' },
+  )
+  assert.deepEqual(
+    resolveSessionModelFallback([
+      { provider: 'default', model: 'model-b' },
+      { provider: 'old', model: 'model-a' },
+    ]),
+    { provider: 'default', model: 'model-b' },
+  )
+
+  // 可选 reasoningEffort：非空字符串保留并 trim，空白 / 非字符串不带该键
+  assert.deepEqual(
+    resolveSessionModelFallback([{ provider: 'p', model: 'm', reasoningEffort: '  high  ' }]),
+    { provider: 'p', model: 'm', reasoningEffort: 'high' },
+  )
+  assert.deepEqual(
+    resolveSessionModelFallback([{ provider: 'p', model: 'm', reasoningEffort: '   ' }]),
+    { provider: 'p', model: 'm' },
+  )
+  assert.deepEqual(
+    resolveSessionModelFallback([{ provider: 'p', model: 'm', reasoningEffort: 42 }]),
+    { provider: 'p', model: 'm' },
+  )
+  assert.deepEqual(
+    resolveSessionModelFallback([{ selection: { provider: 'p5', model: 'm5', reasoningEffort: 'low' } }]),
+    { provider: 'p5', model: 'm5', reasoningEffort: 'low' },
+  )
+  assert.deepEqual(
+    resolveSessionModelFallback([{ reasoningEffort: 'medium', value: { provider: 'p6', model: 'm6' } }]),
+    { provider: 'p6', model: 'm6', reasoningEffort: 'medium' },
+  )
+
+  // 兼容包一层的 selection / modelSelection / current / value
+  assert.deepEqual(
+    resolveSessionModelFallback([{ selection: { provider: 'p1', model: 'm1' } }]),
+    { provider: 'p1', model: 'm1' },
+  )
+  assert.deepEqual(
+    resolveSessionModelFallback([{ modelSelection: { provider: 'p2', model: 'm2' } }]),
+    { provider: 'p2', model: 'm2' },
+  )
+  assert.deepEqual(
+    resolveSessionModelFallback([{ current: { provider: 'p3', model: 'm3' } }]),
+    { provider: 'p3', model: 'm3' },
+  )
+  assert.deepEqual(
+    resolveSessionModelFallback([{ value: { provider: 'p4', model: 'm4' } }]),
+    { provider: 'p4', model: 'm4' },
+  )
+
+  // 额外字段不泄漏；自引用不递归死循环
+  assert.deepEqual(
+    resolveSessionModelFallback([{ provider: 'p', model: 'm', extra: 'x' }]),
+    { provider: 'p', model: 'm' },
+  )
+  const cyc = { provider: '', model: '' }
+  cyc.selection = cyc
+  assert.equal(resolveSessionModelFallback([cyc]), null)
+})
+
+test('classifyTurnError：精准识别 {{model}} 缺失（deployment:persona-prefix）并给模型未选择提示', () => {
+  const exact = 'prompt variable "{{model}}" has no value for this assembly (section "deployment:persona-prefix")'
+  for (const msg of [
+    exact,
+    'section "deployment:persona-prefix"',
+    'prompt variable "{{model}}" has no value',
+  ]) {
+    const e = classifyTurnError({ data: { reason: { kind: 'error', error: { message: msg } } } })
+    assert.equal(e.isError, true)
+    assert.equal(e.code, 'missing_model_selection')
+    assert.equal(e.title, '模型未选择')
+    assert.match(e.detail, /这间会话还没选模型/)
+    assert.match(e.detail, /请在 DSH 里打开它选一个可用模型/)
+    assert.ok(e.detail.includes(msg))
+  }
+
+  // 只含泛化 has no value / 其他变量时不得误判成缺少模型
+  for (const msg of [
+    'has no value for this assembly',
+    'prompt variable "{{foo}}" has no value for this assembly',
+    'prompt variable "{{provider}}" has no value for this assembly',
+  ]) {
+    const e = classifyTurnError({ data: { reason: { kind: 'error', error: { message: msg } } } })
+    assert.equal(e.code, 'api_error')
+  }
+
+  // 普通网络 / 接口报错仍是 api_error
+  const other = classifyTurnError({ data: { reason: { kind: 'error', error: { message: 'socket hang up' } } } })
+  assert.equal(other.code, 'api_error')
+  assert.equal(other.title, '模型调用报错（本轮未回复）')
+})
+
 test('classifyTurnError：准确识别 402 余额不足 / 429 限流 / 401 鉴权失败与正常完成', () => {
   assert.equal(classifyTurnError({ data: { reason: { kind: 'completed' } } }).isError, false)
 
@@ -1165,14 +1288,14 @@ test('extractSpeakerSamples：按批量群行精准分拣说话人并过滤水�
     '[18:01] 群友丙：我也开启暴走模式了，开了仨子智能体',
     '[18:02] 群友乙：（发来一个表情包）',
     '[18:02] 群友丁：哈哈哈哈',
-    '[18:03] 群友丁：洛克斯达是你们那边的奶茶店吗',
+    '[18:03] 群友丁：附近那家奶茶店是你们那边的吗',
     '）',
     '（这一小段攒着一起给你看的。想插就插一句）',
   ].join('\n')
   const got = extractSpeakerSamples(batch, '群友丁')
   assert.deepEqual(got, [
     { name: '群友丙', text: '我也开启暴走模式了，开了仨子智能体' },
-    { name: '群友丁', text: '洛克斯达是你们那边的奶茶店吗' },
+    { name: '群友丁', text: '附近那家奶茶店是你们那边的吗' },
   ])
   // 单条私聊
   assert.deepEqual(extractSpeakerSamples('今天去吃了潮汕牛肉火锅', '群友甲'), [
