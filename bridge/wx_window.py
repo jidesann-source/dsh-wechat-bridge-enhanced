@@ -53,6 +53,8 @@ __all__ = [
     "install_cursor_guard_click",
     "get_idle_ms",
     "wait_for_user_idle",
+    "wait_for_user_idle_strict",
+    "post_enter_background",
     "restrict_to_wechat_processes",
     "set_clipboard_text",
     "put_image_dib",
@@ -711,12 +713,28 @@ def get_idle_ms():
         return 10 ** 9
 
 
-def wait_for_user_idle(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None):
-    """用户正在用电脑时先避让，最多等 5 秒再动微信窗口。返回实际等待秒数。"""
+def wait_for_user_idle(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None,
+                       threshold_ms=1500, max_wait_sec=5.0):
+    """用户正在用电脑时先避让，默认最多等 5 秒再动微信窗口。返回实际等待秒数。"""
+    waited, _ = wait_for_user_idle_strict(
+        cfg=cfg, log=log, idle_ms_fn=idle_ms_fn, sleep_fn=sleep_fn,
+        threshold_ms=threshold_ms, max_wait_sec=max_wait_sec,
+    )
+    return waited
+
+
+def wait_for_user_idle_strict(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None,
+                              threshold_ms=2000, max_wait_sec=30.0):
+    """严格避让：等用户停手 threshold_ms 毫秒，最多等 max_wait_sec 秒。
+
+    返回 ``(waited_sec, is_idle)``：
+      - ``is_idle=True``：用户已停手（或未开启避让），可以安全发消息；
+      - ``is_idle=False``：等满上限用户仍在持续打字/操作，调用方可选择延后重排而不硬抢焦点。
+    """
     log = log or _noop
     cfg = cfg if isinstance(cfg, dict) else {}
     if not cfg.get("用户活跃避让", True):
-        return 0.0
+        return 0.0, True
     idle_fn = idle_ms_fn or get_idle_ms
     sleeper = sleep_fn or time.sleep
     waited = 0.0
@@ -726,14 +744,49 @@ def wait_for_user_idle(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None):
             idle = int(idle_fn())
         except Exception:
             idle = 10 ** 9
-        if not should_defer_for_user(idle, waited):
-            break
+        if idle >= float(threshold_ms):
+            return waited, True
+        if not should_defer_for_user(idle, waited, threshold_ms=threshold_ms, max_wait_sec=max_wait_sec):
+            return waited, False
         if not reported:
-            log("⏸ 主人刚在用电脑，先避让一下再动微信窗口（最多 5 秒）")
+            log("⏸ 主人正在打字/用电脑，先避让等停手再发（最多 %.0f 秒）" % float(max_wait_sec))
             reported = True
         sleeper(0.5)
         waited += 0.5
-    return waited
+
+
+def post_enter_background(hwnd, edit=None):
+    """尝试纯后台向独立子窗投递回车消息（PostMessageW），不抢前台、不设焦点。
+
+    只做异步 PostMessage（绝不调 UIA Invoke/Select，避免微信 4.2 死锁）。
+    返回 True 仅表示消息投递成功，调用方仍须以输入框清空 + 数据库落库为准。
+    """
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        target = 0
+        if edit is not None:
+            try:
+                eh = int(getattr(edit, "NativeWindowHandle", 0) or 0)
+                if eh and user32.IsWindow(eh):
+                    target = eh
+            except Exception:
+                target = 0
+        if not target:
+            h = int(hwnd or 0)
+            if h and user32.IsWindow(h):
+                target = h
+        if not target:
+            return False
+        WM_KEYDOWN = 0x0100
+        WM_KEYUP = 0x0101
+        VK_RETURN = 0x0D
+        ok1 = bool(user32.PostMessageW(target, WM_KEYDOWN, VK_RETURN, 0x001C0001))
+        ok2 = bool(user32.PostMessageW(target, WM_KEYUP, VK_RETURN, 0xC01C0001))
+        return ok1 and ok2
+    except Exception:
+        return False
 
 
 def restrict_to_wechat_processes(u, log=None):
@@ -895,7 +948,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                            localize_image=None, prepare_image=None,
                            last_image_ts=None, has_new_image=None,
                            clipboard_guard=None, set_clipboard=None,
-                           put_image_dib_fn=None, sleep=None):
+                           put_image_dib_fn=None, sleep=None,
+                           post_enter_fn=None):
     """直接给独立聊天子窗发文字/图，不切主窗会话。
 
     返回 ``{"ok", "说", "文字已发", "图已发"}``。文字走
@@ -945,6 +999,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         set_clipboard = set_clipboard_text
     if put_image_dib_fn is None:
         put_image_dib_fn = lambda path: put_image_dib(path, log)
+    if post_enter_fn is None:
+        post_enter_fn = post_enter_background
 
     result = {"ok": False, "说": "", "文字已发": 0, "图已发": 0}
     try:
@@ -971,6 +1027,18 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         previous_foreground = ctypes.windll.user32.GetForegroundWindow() or None
     except Exception:
         previous_foreground = None
+
+    def _restore_foreground_now():
+        """按完发送键后立刻把焦点还给主人原来的窗口，不等查库落库完。"""
+        try:
+            import ctypes
+
+            current = ctypes.windll.user32.GetForegroundWindow()
+            if previous_foreground and current != previous_foreground \
+                    and ctypes.windll.user32.IsWindow(previous_foreground):
+                ctypes.windll.user32.SetForegroundWindow(previous_foreground)
+        except Exception:
+            pass
 
     try:
         if not win32gui.IsWindow(hwnd):
@@ -1036,18 +1104,39 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             except Exception as exc:
                 log("独立子窗 ValuePattern 不可用（转粘贴）：%r" % (exc,))
             if value_ok:
+                # 1a) 先试纯后台 PostMessage 回车（完全不抢焦点）：必须输入框明确清空且库里确认才算成
+                bg_sent = False
+                try:
+                    if post_enter_fn(hwnd, edit):
+                        sleep(0.25)
+                        after_bg = read_control_value(edit)
+                        if after_bg is not None and not after_bg.strip():
+                            if wait_text_landed(seg, 1.5) or already_sent(seg, 60):
+                                log("✨ 独立子窗纯后台回车已发（零抢焦点）")
+                                bg_sent = True
+                except Exception:
+                    bg_sent = False
+                if bg_sent:
+                    return True
+                # 1b) 后台消息未被 Qt 吃下：改走 SendKeys 回车，并在 80ms 后极速归还前台焦点
                 try:
                     edit.SendKeys("{Enter}", waitTime=0.05)
+                    sleep(0.08)
                 except Exception as exc:
                     log("独立子窗回车失败：%r" % (exc,))
+                finally:
+                    _restore_foreground_now()
                 if wait_text_landed(seg, 5.0):
                     return True
                 if already_sent(seg, 60) or segment_sent(seg):
                     return True
                 try:
                     edit.SendKeys("{Enter}", waitTime=0.05)
+                    sleep(0.08)
                 except Exception:
                     pass
+                finally:
+                    _restore_foreground_now()
                 if wait_text_landed(seg, 3.0):
                     return True
             # 2) 剪贴板保护粘贴兜底
@@ -1066,12 +1155,17 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             except Exception as exc:
                 log("✗ 独立子窗粘贴发送异常：%r" % (exc,))
                 return False
+            finally:
+                _restore_foreground_now()
             if wait_text_landed(seg, 6.0):
                 return True
             try:
                 edit.SendKeys("{Enter}", waitTime=0.05)
+                sleep(0.08)
             except Exception:
                 pass
+            finally:
+                _restore_foreground_now()
             return wait_text_landed(seg, 3.0)
 
         if text:
@@ -1117,10 +1211,13 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     edit.SendKeys("{Ctrl}v", waitTime=0.05)
                     sleep(0.8)
                     edit.SendKeys("{Enter}", waitTime=0.05)
+                    sleep(0.08)
             except Exception as exc:
                 log("✗ 独立子窗发图异常：%r" % (exc,))
                 result["说"] = "图发送异常"
                 return result
+            finally:
+                _restore_foreground_now()
             landed = False
             for _ in range(16):
                 if has_new_image(before):
@@ -1149,13 +1246,5 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 pass
         if cfg.get("副屏常驻", True):
             sink_window(hwnd, log)
-        # SetFocus/按键可能把前台抢过来，发完还给主人原来的窗口
-        try:
-            import ctypes
-
-            current = ctypes.windll.user32.GetForegroundWindow()
-            if previous_foreground and current != previous_foreground \
-                    and ctypes.windll.user32.IsWindow(previous_foreground):
-                ctypes.windll.user32.SetForegroundWindow(previous_foreground)
-        except Exception:
-            pass
+        # SetFocus/按键可能把前台抢过来，发完兜底再还一次给主人原来的窗口
+        _restore_foreground_now()

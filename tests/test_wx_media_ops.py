@@ -793,6 +793,15 @@ def test_calc_typing_delay_formula_and_caps():
     assert abs(wx_ops.calc_typing_delay("  你好  ") - (0.5 + 2 * 0.04)) < 1e-9
 
 
+def test_calc_reply_pacing_delay_and_jitter():
+    assert wx_ops.calc_reply_pacing_delay("") == 0.0
+    assert wx_ops.calc_reply_pacing_delay("   ") == 0.0
+    assert wx_ops.calc_reply_pacing_delay("a" * 10, jitter=0.0) == 2.0
+    assert wx_ops.calc_reply_pacing_delay("a" * 10, jitter=0.25) == 2.5
+    assert wx_ops.calc_reply_pacing_delay("a" * 10, jitter=-0.25) == 1.5
+    assert wx_ops.calc_reply_pacing_delay("a" * 200, jitter=0.0) == 5.5
+
+
 # ---------------------------------------------------------------------------
 # HealthTracker
 # ---------------------------------------------------------------------------
@@ -1131,6 +1140,104 @@ def test_wx_window_wait_for_user_idle_disabled_and_max_wait():
     )
     assert waited == 5.0
     assert len(sleeps) == 10
+
+
+def test_wx_window_wait_for_user_idle_strict_idle_and_timeout():
+    vals = iter([100, 500, 2100])
+    sleeps = []
+    waited, is_idle = wx_window.wait_for_user_idle_strict(
+        {"用户活跃避让": True},
+        idle_ms_fn=lambda: next(vals),
+        sleep_fn=lambda s: sleeps.append(s),
+        threshold_ms=2000,
+        max_wait_sec=30.0,
+    )
+    assert is_idle is True and waited == 1.0 and len(sleeps) == 2
+
+    sleeps2 = []
+    waited2, is_idle2 = wx_window.wait_for_user_idle_strict(
+        {"用户活跃避让": True},
+        idle_ms_fn=lambda: 200,
+        sleep_fn=lambda s: sleeps2.append(s),
+        threshold_ms=2000,
+        max_wait_sec=30.0,
+    )
+    assert is_idle2 is False and waited2 == 30.0 and len(sleeps2) == 60
+
+
+def test_wx_window_send_via_popout_background_post_enter_zero_focus():
+    import types
+
+    class FakeVP:
+        def __init__(self):
+            self.Value = ""
+
+        def SetValue(self, v):
+            self.Value = v
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP()
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, edit):
+            self._edit = edit
+
+        def EditControl(self, AutomationId=None):
+            return self._edit if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    edit = FakeEdit()
+    root = FakeRoot(edit)
+    bg_calls = []
+
+    def fake_post_enter(hwnd, ed):
+        bg_calls.append(hwnd)
+        ed.pattern.Value = ""
+        return True
+
+    fake_auto = types.SimpleNamespace(ControlFromHandle=lambda _h: root)
+    fake_win32con = types.SimpleNamespace(SW_SHOWNOACTIVATE=4)
+    fake_win32gui = types.SimpleNamespace(
+        IsWindow=lambda _h: True,
+        IsIconic=lambda _h: False,
+        IsWindowVisible=lambda _h: True,
+        GetWindowText=lambda _h: "示例测试群",
+        ShowWindow=lambda *_a: None,
+    )
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+            "纯后台零抢焦点测试", [], "示例测试群", "",
+            wait_text_landed=lambda _seg, _t: True,
+            sleep=lambda _s: None,
+            post_enter_fn=fake_post_enter,
+        )
+    assert res["ok"] is True
+    assert bg_calls == [777]
+    assert edit.keys == []
 
 
 def test_wx_window_get_idle_ms_returns_non_negative_int():

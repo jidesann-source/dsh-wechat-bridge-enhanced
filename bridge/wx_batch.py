@@ -443,12 +443,16 @@ TIER_FIXED = "固定"              # 批自适应关掉：严格用基准值
 TIER_NORMAL = "常态"             # 本批 3~6 条
 TIER_SLOW = "慢聊"               # 本批 1~2 条，且已静默 >= 批静默秒
 TIER_FLOOD = "密群刷屏"           # 近 60 秒 >= 8 条，或 >= 3 人高频对线
-TIER_HOT = "热聊追问"             # 小鲸鱼刚发言后的 90 秒内有人接话
+TIER_HOT = "热聊追问"             # 伙伴刚发言后的 55 秒内有人接话（未触发连聊降温）
+TIER_COOLDOWN = "连聊降温"         # 未被点名连续自发接话过多，主动放慢呼吸感
 TIER_MENTION = "点名快通道"        # 本批有人 at_me
 
-SLOW_MIN_SEC = 15.0              # 慢聊：最短等待缩到 15 秒（区间 15~20）
-HOT_MIN_SEC = 12.0               # 热聊：最短等待缩到 12 秒（区间 12~15）
-HOT_WINDOW_SEC = 90.0            # 小鲸鱼发言后 90 秒内算热聊
+SLOW_MIN_SEC = 22.0              # 慢聊：最短等待 22 秒（叠加抖动后约 17~28 秒，不再机械快回）
+HOT_MIN_SEC = 14.0               # 热聊：最短等待 14 秒（叠加抖动后约 11~18 秒）
+HOT_WINDOW_SEC = 55.0            # 伙伴发言后 55 秒内算热聊（收紧，防和群内其他 AI 无限对飙）
+HOT_COOLDOWN_STREAK = 2          # 未被点名连续自发接话满 2 轮，下一轮自动进入连聊降温
+COOLDOWN_FACTOR = 1.4            # 连聊降温倍率：常态基准 ×1.4（上限 90 秒）
+COOLDOWN_RESET_SEC = 180.0       # 超过 3 分钟没开口，连聊计数自动归零
 MENTION_SILENCE_SEC = 5.0        # 点名：只要静默 5 秒就发
 FLOOD_WINDOW_SEC = 60.0          # 刷屏看最近 60 秒
 FLOOD_MSG_COUNT = 8              # 近 60 秒 >= 8 条 = 刷屏
@@ -460,6 +464,7 @@ BACKOFF_STREAK = 2               # 连续 2 批 [不回] 开始退避（需求�
 BACKOFF_FACTOR = 1.5             # 最短等待 ×1.5
 BACKOFF_MIN_CAP_SEC = 90.0       # 退避后的最短等待最多 90 秒
 BACKOFF_IDLE_RESET_SEC = 15 * 60  # 群静默超过 15 分钟自动归零
+JITTER_MAX = 0.25                # 批次拟人抖动上限 ±25%
 
 
 def _数(v, 默认=0.0):
@@ -504,24 +509,26 @@ def recent_stats(recent, now, window=FLOOD_WINDOW_SEC):
 
 
 def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=None,
-                 idle=0.0, last_spoke_at=0.0, backoff_streak=0, adaptive=True):
+                 idle=0.0, last_spoke_at=0.0, backoff_streak=0, adaptive=True,
+                 consecutive_replies=0, jitter=0.0):
     """算这一批「现在」该用的节奏。
 
     参数：
-      rows          本批行（带 t / at / sid）
-      now           当前时间
+      rows                 本批行（带 t / at / sid）
+      now                  当前时间
       批最短秒/批静默秒/批最长秒  用户配置的基准值（只读，不改）
-      recent        最近收到的消息（调用方维护；不给就从 rows 推）
-      idle          本批最后一条消息到现在静默了多少秒
-      last_spoke_at 小鲸鱼上次在这个群实际发言的时间（0 = 没发过）
-      backoff_streak 连续 [不回] 的批数
-      adaptive      False = 严格退回基准值
+      recent               最近收到的消息（调用方维护；不给就从 rows 推）
+      idle                 本批最后一条消息到现在静默了多少秒
+      last_spoke_at        伙伴上次在这个群实际发言的时间（0 = 没发过）
+      backoff_streak       连续 [不回] 的批数
+      adaptive             False = 严格退回基准值
+      consecutive_replies  未被点名连续自发接话的轮数（满 2 轮触发连聊降温）
+      jitter               本批固定随机抖动系数 [-0.25, +0.25]（默认 0.0 供纯单测）
 
     返回 dict：tier / min / silence / max / backoff / backoff_streak /
-              backoff_reset / at_me / reason / stats
+              backoff_reset / at_me / reason / stats / cooldown
 
-    优先级：点名 > 刷屏 > 热聊 > 慢聊 > 常态。点名时跳过最短等待；
-    刷屏压过热聊（群里正在刷屏时，先别抢话；需求里的旁观档优先）。
+    优先级：点名 > 刷屏 > 连聊降温 > 热聊 > 慢聊 > 常态。
     """
     now = _数(now)
     base_min = max(0.0, _数(批最短秒))
@@ -530,16 +537,24 @@ def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=Non
     rows = list(rows or [])
     at_me = any(bool(r.get("at")) for r in rows)
     streak = max(0, int(backoff_streak or 0))
+    consec = max(0, int(consecutive_replies or 0))
+    jit = max(-JITTER_MAX, min(JITTER_MAX, _数(jitter)))
     stats = recent_stats(
         recent if recent is not None else
         [{"t": r.get("t"), "sid": r.get("sid")} for r in rows],
         now)
     最新 = max([_数(r.get("t")) for r in rows if _数(r.get("t"))] or [now])
 
-    def 结果(tier, mn, silence, mx, reason, reset=False, apply_backoff=True):
+    def 结果(tier, mn, silence, mx, reason, reset=False, apply_backoff=True,
+           apply_jitter=True, cooldown=False):
         active = bool(apply_backoff) and not reset and streak >= BACKOFF_STREAK
         if active:
             mn = min(BACKOFF_MIN_CAP_SEC, mn * BACKOFF_FACTOR)
+        if apply_jitter and jit != 0.0:
+            if mn > 0.0:
+                mn = min(BACKOFF_MIN_CAP_SEC, max(4.0, mn * (1.0 + jit)))
+            if silence > 0.0:
+                silence = max(3.5, silence * (1.0 + jit * 0.6))
         return {
             "tier": tier,
             "min": round(max(0.0, mn), 1),
@@ -549,16 +564,17 @@ def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=Non
             "backoff_streak": 0 if (reset or not apply_backoff) else streak,
             "backoff_reset": bool(reset),
             "at_me": at_me,
+            "cooldown": bool(cooldown),
             "reason": reason,
             "stats": stats,
         }
 
     if not adaptive:
         return 结果(TIER_FIXED, base_min, base_silence, base_max, "批自适应关，用基准值",
-                    apply_backoff=False)
+                    apply_backoff=False, apply_jitter=False)
 
     if at_me:
-        # 点名：跳过最短等待，只等 5 秒静默；退避同时归零（有人点名就恢复常态）
+        # 点名：跳过最短等待，只等约 5 秒静默；退避与连聊同时归零
         return 结果(TIER_MENTION, 0.0, MENTION_SILENCE_SEC, base_max,
                     "本批有人点名，静默 %.0f 秒即发" % MENTION_SILENCE_SEC, reset=True)
 
@@ -567,6 +583,12 @@ def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=Non
                     "近 %.0f 秒 %d 条 / %d 人%s" % (
                         FLOOD_WINDOW_SEC, stats["count"], stats["senders"],
                         "（高频对线）" if stats["high"] else ""))
+
+    # 连聊降温：未被点名却连续自发接话 >= 2 轮，主动退出热聊/慢聊快接，放慢留白
+    if consec >= HOT_COOLDOWN_STREAK and last_spoke_at and 0 <= now - _数(last_spoke_at) <= COOLDOWN_RESET_SEC:
+        cd_min = min(BACKOFF_MIN_CAP_SEC, max(base_min, SLOW_MIN_SEC) * COOLDOWN_FACTOR)
+        return 结果(TIER_COOLDOWN, cd_min, max(base_silence, 9.0), max(base_max, 110.0),
+                    "连续自发接话 %d 轮，主动放慢呼吸感" % consec, cooldown=True)
 
     热聊 = (last_spoke_at and 0 <= now - _数(last_spoke_at) <= HOT_WINDOW_SEC
             and 最新 > _数(last_spoke_at))

@@ -46,6 +46,7 @@ from wx_batch import (plan_packages, batch_text, hint_for, strip_silence, image_
                      resolve_takeover, batch_pacing, backoff_after, backoff_label,
                      backoff_active, pacing_summary, TIER_FIXED, TIER_MENTION,
                      BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC, FLOOD_WINDOW_SEC,
+                     HOT_WINDOW_SEC, COOLDOWN_RESET_SEC, JITTER_MAX,
                      chat_target_matches,
                      match_popout_window)
 from wx_media import (
@@ -55,14 +56,14 @@ from wx_media import (
     transcribe_voice, prepare_image_for_paste, clipboard_text_guard,
 )
 from wx_ops import (
-    HealthTracker, calc_typing_delay, cleanup_old_files, notify_windows,
+    HealthTracker, calc_typing_delay, calc_reply_pacing_delay, cleanup_old_files, notify_windows,
 )
 from wx_window import (
     enum_popout_windows, find_main_window, fix_window, get_idle_ms,
     install_cursor_guard_click, popout_display_names, put_image_dib,
     restore_window, restrict_to_wechat_processes, send_via_popout_window,
     set_clipboard_text, snapshot_window, strong_foreground,
-    wait_for_user_idle, watch_minimized, wechat_is_foreground,
+    wait_for_user_idle, wait_for_user_idle_strict, watch_minimized, wechat_is_foreground,
 )
 
 # 旧内联实现已删：发图前预处理 / 剪贴板纯文本保护统一由 wx_media 提供，
@@ -1230,8 +1231,10 @@ def main():
     def _取idle_ms():
         return get_idle_ms()
 
-    def _等用户停手():
-        wait_for_user_idle(CFG, log)
+    def _等用户停手(threshold_ms=2000, max_wait_sec=30.0):
+        return wait_for_user_idle_strict(
+            CFG, log, threshold_ms=threshold_ms, max_wait_sec=max_wait_sec,
+        )
 
     def _取引擎():
         """每次发送都问一次最新的 UIA 引擎。
@@ -1928,9 +1931,12 @@ def main():
                 except Exception:
                     pass
                 return {"ok": False, "说": "UIA 起不来，先不发（5 分钟内不再试，免得它乱点桌面）"}
-            # 方向 3：主人刚在用键鼠就先避让（最多 5 秒），再进入任何窗口操作
+            # 方向 3：主人刚在用键鼠就先避让等停手 2 秒（最多等 30 秒）；
+            # 等满 30 秒主人仍在持续打字/操作则延后重排，绝不硬抢焦点打断输入。
             if not item.get("urgent"):
-                _等用户停手()
+                _, _主人已停手 = _等用户停手(threshold_ms=2000, max_wait_sec=30.0)
+                if not _主人已停手:
+                    return {"ok": False, "defer": True, "说": "主人仍在持续打字/操作，延后发送（不抢焦点）"}
             # 方向 1：优先独立子窗直发 —— 不碰主窗、不切会话、不点搜索框
             if CFG.get("优先独立子窗", True):
                 try:
@@ -2465,13 +2471,16 @@ def main():
             except Exception:
                 log("ack 上报失败（不影响后续）：", traceback.format_exc(limit=1))
 
+        延迟待发 = []  # [{"item": item, "retries": n, "until": ts}]
+
         while True:
             if not SEND_ENABLED:
                 time.sleep(POLL_SEC)
                 continue
 
-            # 每轮重新读配置：设置页把长轮询改成 0 时 30 秒内退回短轮询
-            wait = int(CFG.get("长轮询秒", 20) or 0)
+            # 每轮重新读配置：设置页把长轮询改成 0 时 30 秒内退回短轮询；
+            # 若有因为主人打字暂缓的消息，短轮询尽快复查，不等满 20 秒长轮询。
+            wait = 0 if 延迟待发 else int(CFG.get("长轮询秒", 20) or 0)
             if wait > 0:
                 path = "/dsh-wechat-bridge/outbox?wait=%d" % wait
                 timeout = wait + 10
@@ -2495,10 +2504,24 @@ def main():
                 except Exception:
                     log("处理批反馈出错：", traceback.format_exc(limit=2))
 
+                now_loop = time.time()
+                到期延后 = []
+                剩余延后 = []
+                for entry in 延迟待发:
+                    if now_loop >= float(entry.get("until") or 0):
+                        到期延后.append(entry)
+                    else:
+                        剩余延后.append(entry)
+                延迟待发 = 剩余延后
+
+                本轮队列 = [(e["item"], int(e.get("retries") or 0)) for e in 到期延后]
+                for it in (r.get("消息") or []):
+                    本轮队列.append((it, 0))
+
                 这一批发过了 = False
                 失败组 = set()       # groupId -> 已有一条失败，剩余拆条不再发
                 组内序号 = {}        # 老宿主没给 groupIndex 时按本轮出现顺序补
-                for item in r.get("消息") or []:
+                for item, 延后次数 in 本轮队列:
                     gid = str(item.get("groupId") or "").strip()
 
                     # 同一批拆条：前一条失败 → 跳过剩余半截话，逐条上报失败
@@ -2531,6 +2554,16 @@ def main():
                         if delay > 0:
                             log("拟人停顿 %.1f 秒（拆条第 %d 条）" % (delay, index + 1))
                             time.sleep(delay)
+                    elif index == 0 and not item.get("urgent"):
+                        # 群聊首条也加轻量阅读+打字拟人停顿（带随机抖动），避免模型回完 1 秒准点秒弹
+                        if str(item.get("chat") or "") in (CFG.get("批量群") or []):
+                            first_delay = calc_reply_pacing_delay(
+                                item.get("text") or "",
+                                jitter=random.uniform(-0.25, 0.25),
+                            )
+                            if first_delay > 0:
+                                log("拟人停顿 %.1f 秒（群聊首条打字）" % first_delay)
+                                time.sleep(first_delay)
 
                     # ⭐ 发送放进子线程带超时：微信窗口被最小化/被抢焦点时，UIA 有可能一直等下去，
                     #    以前就这么把整条出站循环堵死了 —— 后面的消息全卡在这儿不发。
@@ -2554,6 +2587,13 @@ def main():
                     else:
                         res = {"ok": False, "说": str(结果盒.get("e"))}
 
+                    if res.get("defer") and 延后次数 < 3:
+                        新次 = 延后次数 + 1
+                        延迟待发.append({"item": item, "retries": 新次, "until": time.time() + 3.0})
+                        log("⏸ 主人仍在持续打字，本条暂缓发送（第 %d/3 次延后，不抢焦点）：%s" % (
+                            新次, str(item.get("chat") or "")))
+                        continue
+
                     _确认(item, res.get("ok"), res.get("说", ""), gid)
                     if res.get("ok"):
                         这一批发过了 = True
@@ -2567,7 +2607,7 @@ def main():
 
                 # 主通道真发出去的那条，把兜底游标一起推过去 —— 否则库里的时间窗一过，
                 # 兜底会把同一句再捞出来重复发一遍（就是「发图就重复」的老毛病）
-                if 这一批发过了 and (r.get("消息") or []):
+                if 这一批发过了 and 本轮队列:
                     try:
                         捞2 = 兜底捞回复()
                         if 捞2:
@@ -2577,7 +2617,7 @@ def main():
                                 log("兜底游标跟主通道同步：seq=%s" % 捞2["seq"])
                     except Exception:
                         pass
-                if not FALLBACK_OFF and not r.get("消息"):
+                if not FALLBACK_OFF and not r.get("消息") and not 延迟待发:
                     try:
                         捞 = 兜底捞回复()
                     except Exception:
@@ -3047,6 +3087,7 @@ def main():
     # 2026-11-30：方案 A + B 的运行时状态（都是内存态，重启即归零；不写用户配置）
     批近期 = {}             # chat -> [{"t": 消息时间, "sid": 发送人}] 最近 2 分钟
     批退避 = {}             # chat -> 连续 [不回] 的批数
+    批连聊 = {}             # chat -> 未被点名连续自发接话的轮数（防和群里其他 AI 无限对飙）
     批上次发言 = {}         # chat -> 小鲸鱼上次实际发言的时间
     批上次消息 = {}         # chat -> 最后收到消息的时间（算 15 分钟静默复位）
     批点名 = set()          # batchId -> 本批有人 at_me
@@ -3078,7 +3119,10 @@ def main():
         with 批锁:
             b = 批.get(chat)
             if not b:
-                b = {"rows": [], "首": now, "末": now, "id": username}
+                b = {
+                    "rows": [], "首": now, "末": now, "id": username,
+                    "jitter": random.uniform(-JITTER_MAX, JITTER_MAX),
+                }
                 批[chat] = b
             # 2026-11-29：图挂在「发图的那一行」上，不再整批一份 ——
             # 混合批把整批的图塞进主人包，群友甲的表情包就被当成主人发的（20:03 踩到）。
@@ -3098,20 +3142,23 @@ def main():
                 批退避[chat] = 0
                 退避归零 = True
             批上次消息[chat] = now
-            # 点名：立刻把 [不回] 退避归零（需求：一旦有人点名就恢复常态）
-            if at_me and int(批退避.get(chat) or 0) > 0:
-                批退避[chat] = 0
-                退避归零 = True
+            # 点名：立刻把 [不回] 退避与连聊降温都归零
+            if at_me:
+                批连聊[chat] = 0
+                if int(批退避.get(chat) or 0) > 0:
+                    批退避[chat] = 0
+                    退避归零 = True
         if 退避归零:
             log("批退避归零（%s）：群静默超过 15 分钟或有人点名" % chat)
         log("入批（%s）：%s ｜ %s" % (chat, 谁, (文 or "（图）")[:40]))
 
     def _记发言(chat, batchId=""):
-        """小鲸鱼真的在这个群开口了：热聊窗口重新计时，[不回] 退避归零。"""
+        """伙伴真的在这个群开口了：热聊窗口重新计时，[不回] 退避归零，累计连聊轮数。"""
         if not chat:
             return
         if chat not in (CFG.get("批量群") or []):
             return
+        now = time.time()
         with 批锁:
             if batchId and batchId in 批已发言:
                 return                     # ack 已经记过一次；宿主的「发言」反馈只做兜底
@@ -3120,16 +3167,26 @@ def main():
                 if len(批已发言) > 500:
                     批已发言.clear()
                     批已发言.add(batchId)
-            批上次发言[chat] = time.time()
+            旧发 = float(批上次发言.get(chat) or 0)
+            批上次发言[chat] = now
+            if batchId and batchId in 批点名:
+                批连聊[chat] = 0
+            elif 旧发 and (now - 旧发) <= COOLDOWN_RESET_SEC:
+                批连聊[chat] = int(批连聊.get(chat) or 0) + 1
+            else:
+                批连聊[chat] = 1
+            连聊 = int(批连聊.get(chat) or 0)
             旧 = int(批退避.get(chat) or 0)
             批退避[chat] = 0
         if 旧:
-            log("批反馈（%s）：小鲸鱼实际发言 → 热聊窗口 90 秒，退避归零（原连续 %d 批 [不回]）" % (chat, 旧))
+            log("批反馈（%s）：实际发言（连聊第 %d 轮）→ 热聊窗口 %.0f 秒，退避归零（原连续 %d 批 [不回]）"
+                % (chat, 连聊, HOT_WINDOW_SEC, 旧))
         else:
-            log("批反馈（%s）：小鲸鱼实际发言 → 热聊窗口 90 秒" % chat)
+            log("批反馈（%s）：实际发言（连聊第 %d 轮）→ 热聊窗口 %.0f 秒"
+                % (chat, 连聊, HOT_WINDOW_SEC))
 
     def _记不回(chat, batchId=""):
-        """宿主判定这一轮是 [不回]：按批累计，连续 2 批开始退避。"""
+        """宿主判定这一轮是 [不回]：按批累计，连续 2 批开始退避，同时重置连聊计数。"""
         if not chat or chat not in (CFG.get("批量群") or []):
             return
         with 批锁:
@@ -3147,6 +3204,7 @@ def main():
                 if len(批已记) > 500:
                     批已记.clear()
                     批已记.add(batchId)
+            批连聊[chat] = 0
             批退避[chat] = backoff_after(int(批退避.get(chat) or 0), "不回")
             新 = int(批退避.get(chat) or 0)
         if backoff_active(新):
@@ -3181,7 +3239,9 @@ def main():
                             近期 = list(批近期.get(chat) or [])
                             上次发言 = float(批上次发言.get(chat) or 0)
                             退避 = int(批退避.get(chat) or 0)
+                            连聊 = int(批连聊.get(chat) or 0)
                             上次消息 = float(批上次消息.get(chat) or 0)
+                            抖动 = float(b.get("jitter") or 0.0)
                     if not b:
                         continue
                     闲 = now - b["末"]
@@ -3192,14 +3252,22 @@ def main():
                             批退避[chat] = 0
                         退避 = 0
                         log("批退避归零（%s）：群静默超过 15 分钟" % chat)
+                    if 连聊 and 上次发言 and now - 上次发言 > COOLDOWN_RESET_SEC:
+                        with 批锁:
+                            批连聊[chat] = 0
+                        连聊 = 0
                     节奏 = batch_pacing(
                         b["rows"], now, 基准最短, 基准静默, 基准最长,
                         recent=近期, idle=闲, last_spoke_at=上次发言,
-                        backoff_streak=退避, adaptive=自适应)
-                    if 节奏.get("backoff_reset") and 退避:
+                        backoff_streak=退避, adaptive=自适应,
+                        consecutive_replies=连聊, jitter=抖动)
+                    if 节奏.get("backoff_reset"):
                         with 批锁:
-                            批退避[chat] = 0
-                        log("批反馈（%s）：本批有人点名 → [不回] 退避归零" % chat)
+                            批连聊[chat] = 0
+                            if 退避:
+                                批退避[chat] = 0
+                        if 退避:
+                            log("批反馈（%s）：本批有人点名 → [不回] 退避归零" % chat)
                     最短秒 = float(节奏["min"])
                     静默秒 = float(节奏["silence"])
                     最长秒 = float(节奏["max"])
@@ -3637,7 +3705,7 @@ def main():
         CFG["批最短秒"], CFG["批静默秒"], CFG["批最长秒"], CFG["批过期秒"],
         "开" if CFG.get("批自适应", True) else "关"))
     if CFG.get("批自适应", True):
-        log("批量自适应：点名→静默 5 秒即发｜热聊 90 秒内最短 12 秒｜刷屏(近60秒≥8条或≥3人对线)→静默 12 秒/最长 150 秒｜[不回] 连续 2 批最短×1.5(≤90 秒)")
+        log("批量自适应：点名→静默 5 秒即发｜热聊 55 秒内最短 14 秒（连聊 2 轮自动降温）｜慢聊 22 秒｜±25% 拟人抖动｜刷屏→静默 12 秒/最长 150 秒｜[不回] 连续 2 批最短×1.5(≤90 秒)")
     else:
         log("批量自适应关：严格使用配置的 最短/静默/最长，不做点名快通道、热聊、刷屏与 [不回] 退避")
     log("窗口与防抢鼠标：独立子窗直发 %s｜副屏沉底常驻 %s｜用户活跃避让 %s" % (

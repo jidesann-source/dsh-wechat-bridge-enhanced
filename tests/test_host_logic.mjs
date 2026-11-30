@@ -1219,3 +1219,13 @@ test('selectGoodbyeTargets & pickGoodbyeText：只给最近活跃聊天道别、
   assert.equal(cfg.告别活跃窗口分, 120)
   assert.equal(cfg.下线告别文案, '拜拜')
 })
+
+test('upsertPersonProfile：新发言到达时保留已有 summarizedAt 冷却时间戳', () => {
+  const t0 = 1_700_000_000_000
+  const t1 = t0 + 60_000
+  let tbl = upsertPersonProfile({}, 'wxid_demo_a', { name: '群友甲', tags: ['活跃'], summarizedAt: t0 }, t0)
+  assert.equal(tbl.wxid_demo_a.summarizedAt, t0)
+  tbl = upsertPersonProfile(tbl, 'wxid_demo_a', { name: '群友甲' }, t1)
+  assert.equal(tbl.wxid_demo_a.summarizedAt, t0)
+  assert.equal(tbl.wxid_demo_a.count, 2)
+})

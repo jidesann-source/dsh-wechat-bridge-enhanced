@@ -20,6 +20,7 @@ import time
 __all__ = [
     "cleanup_old_files",
     "calc_typing_delay",
+    "calc_reply_pacing_delay",
     "HealthTracker",
     "notify_windows",
 ]
@@ -185,6 +186,25 @@ def calc_typing_delay(text):
         return 0.0
     delay = 0.5 + len(stripped) * 0.04
     return float(min(2.2, max(0.5, delay)))
+
+
+def calc_reply_pacing_delay(text, jitter=0.0):
+    """群聊首条回复前的拟人阅读 + 打字延迟（秒）。
+
+    - 空串返回 0.0；
+    - 基准按字数线性增长：min(5.5, max(1.2, 1.2 + 字数 * 0.08))；
+    - 叠加 jitter（限幅 [-0.3, +0.3]），打破「每次模型回完 1 秒准点弹出」的机械感。
+    """
+    body = "" if text is None else str(text)
+    stripped = body.strip()
+    if not stripped:
+        return 0.0
+    base = min(5.5, max(1.2, 1.2 + len(stripped) * 0.08))
+    try:
+        j = max(-0.3, min(0.3, float(jitter)))
+    except Exception:
+        j = 0.0
+    return round(float(max(0.8, base * (1.0 + j))), 2)
 
 
 def _local_date(ts):

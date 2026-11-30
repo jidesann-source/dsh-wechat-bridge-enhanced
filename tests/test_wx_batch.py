@@ -15,8 +15,9 @@ sys.path.insert(0, BRIDGE)
 from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user  # noqa: E402
 from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,  # noqa: E402
                      backoff_label, pacing_summary, TIER_FIXED, TIER_NORMAL,
-                     TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_MENTION,
-                     BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC)
+                     TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_COOLDOWN, TIER_MENTION,
+                     BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC,
+                     HOT_WINDOW_SEC, HOT_COOLDOWN_STREAK)
 
 T0 = 1795930000
 ROW_MASTER = {"t": T0, "谁": "主人A", "文": "把驱动装上", "at": False, "sid": "wxid_master"}
@@ -416,11 +417,13 @@ def _recent(n, now=T0, step=1.0, senders=1):
 
 
 def _p(rows=None, now=T0, recent=None, idle=0.0, last_spoke=0.0, streak=0,
-       adaptive=True, base=(BASE_MIN, BASE_SILENCE, BASE_MAX)):
+       adaptive=True, base=(BASE_MIN, BASE_SILENCE, BASE_MAX),
+       consecutive_replies=0, jitter=0.0):
     return batch_pacing(
         _rows(3) if rows is None else rows, now, base[0], base[1], base[2],
         recent=recent, idle=idle, last_spoke_at=last_spoke,
-        backoff_streak=streak, adaptive=adaptive)
+        backoff_streak=streak, adaptive=adaptive,
+        consecutive_replies=consecutive_replies, jitter=jitter)
 
 
 def test_recent_stats_empty():
@@ -483,9 +486,9 @@ def test_pacing_normal_uses_base():
 def test_pacing_slow_one_or_two_rows():
     p = _p(_rows(2), now=T0 + 7, idle=7)
     assert p["tier"] == TIER_SLOW
-    assert (p["min"], p["silence"], p["max"]) == (15.0, 7.0, 90.0)
+    assert (p["min"], p["silence"], p["max"]) == (22.0, 7.0, 90.0)
     p = _p(_rows(1), now=T0 + 7, idle=7)
-    assert p["tier"] == TIER_SLOW and p["min"] == 15.0
+    assert p["tier"] == TIER_SLOW and p["min"] == 22.0
 
 
 def test_pacing_slow_requires_idle():
@@ -529,17 +532,39 @@ def test_pacing_hot_window():
     p = _p(_rows(3, t=now - 1), now=now, recent=_recent(3, now=now),
            idle=40, last_spoke=now - 10)
     assert p["tier"] == TIER_HOT
-    assert (p["min"], p["silence"], p["max"]) == (12.0, 7.0, 90.0)
+    assert (p["min"], p["silence"], p["max"]) == (14.0, 7.0, 90.0)
 
 
-def test_pacing_hot_window_90s_boundary():
+def test_pacing_hot_window_boundary():
     now = T0 + 100
     p = _p(_rows(3, t=now - 1), now=now, recent=_recent(3, now=now),
-           idle=40, last_spoke=now - 90)
+           idle=40, last_spoke=now - HOT_WINDOW_SEC)
     assert p["tier"] == TIER_HOT
     p = _p(_rows(3, t=now - 1), now=now, recent=_recent(3, now=now),
-           idle=40, last_spoke=now - 90.1)
+           idle=40, last_spoke=now - (HOT_WINDOW_SEC + 0.1))
     assert p["tier"] == TIER_NORMAL
+
+
+def test_pacing_cooldown_breaks_hot_loop():
+    now = T0 + 100
+    p = _p(_rows(1, t=now - 1), now=now, recent=_recent(1, now=now),
+           idle=10, last_spoke=now - 10, consecutive_replies=HOT_COOLDOWN_STREAK)
+    assert p["tier"] == TIER_COOLDOWN and p["cooldown"] is True
+    assert p["min"] == 42.0
+    p_at = _p(_rows(1, t=now - 1, at=True), now=now, recent=_recent(1, now=now),
+              idle=0, last_spoke=now - 10, consecutive_replies=5)
+    assert p_at["tier"] == TIER_MENTION and p_at["min"] == 0.0
+    p_old = _p(_rows(3, t=now - 1), now=now, recent=_recent(3, now=now),
+               idle=40, last_spoke=now - 200, consecutive_replies=5)
+    assert p_old["tier"] == TIER_NORMAL
+
+
+def test_pacing_jitter_varies_window_and_respects_fixed():
+    p_pos = _p(_rows(3), idle=100, jitter=0.25)
+    p_neg = _p(_rows(3), idle=100, jitter=-0.25)
+    assert p_pos["min"] == 37.5 and p_neg["min"] == 22.5
+    p_fix = _p(_rows(3), idle=100, adaptive=False, jitter=0.25)
+    assert p_fix["min"] == 30.0 and p_fix["silence"] == 7.0
 
 
 def test_pacing_hot_requires_message_after_speaking():
@@ -563,14 +588,14 @@ def test_pacing_backoff_below_threshold():
 
 def test_pacing_backoff_on_slow():
     p = _p(_rows(2), now=T0 + 7, idle=7, streak=2)
-    assert p["tier"] == TIER_SLOW and p["min"] == 22.5
+    assert p["tier"] == TIER_SLOW and p["min"] == 33.0
 
 
 def test_pacing_backoff_on_hot():
     now = T0 + 100
     p = _p(_rows(3, t=now - 1), now=now, recent=_recent(3, now=now),
            idle=40, last_spoke=now - 10, streak=2)
-    assert p["tier"] == TIER_HOT and p["min"] == 18.0
+    assert p["tier"] == TIER_HOT and p["min"] == 21.0
 
 
 def test_pacing_backoff_on_flood():
