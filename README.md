@@ -41,7 +41,7 @@
 ### 方式二：GitHub / npm 直接安装（推荐给开发者）
 在关闭 DeepSeek Harness 后，于 `%USERPROFILE%\.dsh\profiles\desktop` 目录执行：
 ```powershell
-pnpm add github:<你的用户名>/<你的仓库名>
+pnpm add github:jidesann-source/dsh-wechat-bridge-enhanced
 # 或本地安装包：
 pnpm add .\dsh-wechat-bridge-1.4.0-enhanced.2.tgz
 ```

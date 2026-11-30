@@ -46,9 +46,9 @@
   "author": "Yuuyuko-uu",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/thawline/dsh-wechat-bridge.git"
+    "url": "git+https://github.com/jidesann-source/dsh-wechat-bridge-enhanced.git"
   },
-  "homepage": "https://github.com/thawline/dsh-wechat-bridge#readme",
+  "homepage": "https://github.com/jidesann-source/dsh-wechat-bridge-enhanced#readme",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
