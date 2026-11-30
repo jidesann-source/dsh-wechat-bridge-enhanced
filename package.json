@@ -1,0 +1,62 @@
+{
+  "name": "dsh-wechat-bridge",
+  "version": "1.4.0-enhanced.1",
+  "description": "通到微信（增强版）：DSH AI 伙伴与微信 4.x 双向互通，支持独立子窗防抢鼠标、自适应攒批节奏、公众号/B站/视频号/小视频阅读、外人人物卡自动总结、群聊精简工具面、会话自动轮换与下线自动告别。",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/test_host_logic.mjs"
+  },
+  "main": "lib/host.js",
+  "exports": {
+    ".": "./lib/host.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "bridge",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "slots"
+      ],
+      "external": [
+        "react"
+      ]
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "wechat",
+    "weixin",
+    "wechatauto",
+    "bridge"
+  ],
+  "author": "Yuuyuko-uu",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thawline/dsh-wechat-bridge.git"
+  },
+  "homepage": "https://github.com/thawline/dsh-wechat-bridge#readme",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "contributors": [
+    {
+      "name": "thawline",
+      "url": "https://github.com/thawline"
+    }
+  ]
+}

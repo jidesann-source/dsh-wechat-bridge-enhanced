@@ -1,0 +1,446 @@
+# -*- coding: utf-8 -*-
+"""微信桥运维小工具：磁盘清理、健康快照、Windows 通知、拟人停顿。
+
+全部是纯逻辑 / 轻量系统调用，不碰微信窗口、不碰数据库，可独立单测：
+  - cleanup_old_files：只删过期普通文件，实时库文件永远跳过
+  - calc_typing_delay：与 Node 侧一致的打字停顿
+  - HealthTracker：心跳快照、UIA/掉线异常判定、通知冷却
+  - notify_windows：非阻塞 Windows 气泡通知，失败静默
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import subprocess
+import threading
+import time
+
+__all__ = [
+    "cleanup_old_files",
+    "calc_typing_delay",
+    "HealthTracker",
+    "notify_windows",
+]
+
+# 微信实时库 / 桥接水位文件：不管多老都不许自动删
+_PROTECTED_SUFFIXES = (
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".db-wal2",
+    "-wal",
+    "-shm",
+    ".stamp",
+)
+_PROTECTED_NAMES = {
+    "listener_watermark.json",
+}
+
+
+def _empty_stats():
+    return {"scanned": 0, "deleted": 0, "freed_bytes": 0, "errors": 0}
+
+
+def _to_timestamp(value, default=None):
+    if value is None:
+        return time.time() if default is None else float(default)
+    try:
+        if hasattr(value, "timestamp"):
+            return float(value.timestamp())
+        return float(value)
+    except Exception:
+        return time.time() if default is None else float(default)
+
+
+def _as_dirs(dirs):
+    if dirs is None:
+        return []
+    if isinstance(dirs, (str, bytes, os.PathLike)):
+        return [dirs]
+    try:
+        return list(dirs)
+    except TypeError:
+        return [dirs]
+
+
+def _is_protected(name, extra_skip=None):
+    base = os.path.basename(str(name or "")).strip()
+    low = base.casefold()
+    if low in _PROTECTED_NAMES:
+        return True
+    for suffix in _PROTECTED_SUFFIXES:
+        if low.endswith(suffix):
+            return True
+    if extra_skip and low in extra_skip:
+        return True
+    return False
+
+
+def cleanup_old_files(dirs, max_age_days=7, now=None, dry_run=False, skip_names=None):
+    """清理目录里超过 max_age_days 天的普通文件。
+
+    安全护栏：
+      - 只处理普通文件（不跟符号链接，不删目录）
+      - .db / .db-wal / .db-shm / .db-journal / listener_watermark.json / .stamp
+        等微信实时文件永远跳过；skip_names 可追加文件名（basename，忽略大小写）
+      - max_age_days <= 0 时直接返回空统计，一个文件都不碰
+
+    返回 `{"scanned": n, "deleted": m, "freed_bytes": b, "errors": e}`。
+    dry_run 时 deleted / freed_bytes 表示「本来会删多少」，磁盘不变。
+    """
+    stats = _empty_stats()
+    try:
+        days = float(max_age_days)
+    except Exception:
+        days = 0.0
+    if days <= 0:
+        return stats
+
+    ts_now = _to_timestamp(now)
+    cutoff = ts_now - days * 86400.0
+    extra_skip = set()
+    if isinstance(skip_names, (str, bytes)):
+        skip_names = [skip_names]
+    try:
+        for name in (skip_names or []):
+            name = str(name or "").strip()
+            if name:
+                extra_skip.add(os.path.basename(name).casefold())
+    except TypeError:
+        pass
+
+    seen_dirs = set()
+    for folder in _as_dirs(dirs):
+        try:
+            folder = os.fspath(folder)
+        except Exception:
+            continue
+        if not folder:
+            continue
+        try:
+            if not os.path.isdir(folder):
+                continue
+            # 同一个目录传两次不重复扫/删
+            norm = os.path.normcase(os.path.abspath(folder))
+        except Exception:
+            continue
+        if norm in seen_dirs:
+            continue
+        seen_dirs.add(norm)
+
+        def _onerror(_exc):
+            stats["errors"] += 1
+
+        try:
+            walker = os.walk(folder, followlinks=False, onerror=_onerror)
+            for root, _subdirs, files in walker:
+                for name in files:
+                    full = os.path.join(root, name)
+                    stats["scanned"] += 1
+                    try:
+                        # 符号链接不是「普通文件」，绝不顺着它删到目录外
+                        if os.path.islink(full):
+                            continue
+                        if not os.path.isfile(full):
+                            continue
+                        if _is_protected(name, extra_skip):
+                            continue
+                        st = os.stat(full, follow_symlinks=False)
+                    except OSError:
+                        stats["errors"] += 1
+                        continue
+
+                    if float(st.st_mtime) >= cutoff:
+                        continue
+
+                    size = int(getattr(st, "st_size", 0) or 0)
+                    if dry_run:
+                        stats["deleted"] += 1
+                        stats["freed_bytes"] += max(0, size)
+                        continue
+                    try:
+                        os.remove(full)
+                    except OSError:
+                        stats["errors"] += 1
+                        continue
+                    stats["deleted"] += 1
+                    stats["freed_bytes"] += max(0, size)
+        except Exception:
+            # 单个目录出错不影响其它目录
+            stats["errors"] += 1
+    return stats
+
+
+def calc_typing_delay(text):
+    """拟人打字停顿：非空正文 min(2.2, max(0.5, 0.5 + 字数*0.04)) 秒。
+
+    空串 / 纯空白返回 0.0，和 Node 侧对齐。
+    """
+    body = "" if text is None else str(text)
+    stripped = body.strip()
+    if not stripped:
+        return 0.0
+    delay = 0.5 + len(stripped) * 0.04
+    return float(min(2.2, max(0.5, delay)))
+
+
+def _local_date(ts):
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(ts))
+    except Exception:
+        return ""
+
+
+class HealthTracker:
+    """微信桥健康状态 + 心跳快照 + 异常通知节流。
+
+    属性都可直接读取；写操作统一走方法，内部用 RLock 保护，方便桥接的
+    UIA / 发送 / 清理多个线程同时更新。
+    """
+
+    BLOCK_RING = 10
+
+    def __init__(self, wechat_online=True, uia_healthy=True,
+                 popout_windows=None, now=None):
+        ts = _to_timestamp(now)
+        self._lock = threading.RLock()
+
+        self.wechat_online = bool(wechat_online)
+        self.wechat_offline_since = None if self.wechat_online else ts
+        self.uia_healthy = bool(uia_healthy)
+        self.uia_broken_since = None if self.uia_healthy else ts
+
+        self.popout_windows = []
+        self.set_popouts(popout_windows or [])
+
+        self.recent_blocks = []
+        self.sent_today = 0
+        self._sent_date = _local_date(ts)
+        self.last_cleanup = None
+        self.last_cleanup_stats = None
+        self.last_notify_ts = None
+
+        # 最近一次发送的简单上下文，方便排查（不参与快照必填字段）
+        self.last_sent_ts = None
+        self.last_sent_chat = ""
+        self.last_sent_via = ""
+
+    # -- 发送 / 拦截 --------------------------------------------------
+    def _roll_date(self, ts):
+        today = _local_date(ts)
+        if today != self._sent_date:
+            self._sent_date = today
+            self.sent_today = 0
+
+    def record_sent(self, chat, via, now=None):
+        ts = _to_timestamp(now)
+        with self._lock:
+            self._roll_date(ts)
+            self.sent_today += 1
+            self.last_sent_ts = ts
+            self.last_sent_chat = str(chat or "")
+            self.last_sent_via = str(via or "")
+            return self.sent_today
+
+    def record_block(self, chat, reason, now=None):
+        ts = _to_timestamp(now)
+        entry = {
+            "chat": str(chat or ""),
+            "reason": str(reason or ""),
+            "ts": ts,
+        }
+        with self._lock:
+            self.recent_blocks.append(entry)
+            if len(self.recent_blocks) > self.BLOCK_RING:
+                del self.recent_blocks[:-self.BLOCK_RING]
+            return dict(entry)
+
+    # -- 状态切换 ------------------------------------------------------
+    def set_uia_state(self, healthy, now=None):
+        ts = _to_timestamp(now)
+        healthy = bool(healthy)
+        with self._lock:
+            if healthy:
+                self.uia_healthy = True
+                self.uia_broken_since = None
+            else:
+                if self.uia_broken_since is None:
+                    self.uia_broken_since = ts
+                self.uia_healthy = False
+            return self.uia_healthy
+
+    def set_wechat_online(self, online, now=None):
+        ts = _to_timestamp(now)
+        online = bool(online)
+        with self._lock:
+            if online:
+                self.wechat_offline_since = None
+            elif self.wechat_offline_since is None:
+                self.wechat_offline_since = ts
+            self.wechat_online = online
+            return self.wechat_online
+
+    # 别名：上层叫法可能不同
+    set_online = set_wechat_online
+    set_wechat_state = set_wechat_online
+
+    def set_popouts(self, names):
+        out = []
+        if isinstance(names, (str, bytes)):
+            names = [names]
+        try:
+            for name in (names or []):
+                text = str(name or "").strip()
+                if text and text not in out:
+                    out.append(text)
+        except TypeError:
+            pass
+        with self._lock:
+            self.popout_windows = out
+            return list(out)
+
+    # -- 清理记录 ------------------------------------------------------
+    def mark_cleanup(self, stats=None, now=None):
+        ts = _to_timestamp(now)
+        with self._lock:
+            self.last_cleanup = ts
+            self.last_cleanup_stats = dict(stats) if isinstance(stats, dict) else stats
+            return ts
+
+    record_cleanup = mark_cleanup
+
+    def set_last_cleanup(self, ts=None, stats=None, now=None):
+        """直接设置 last_cleanup 时间戳（给心跳/外部调度器用）。"""
+        value = _to_timestamp(ts if ts is not None else now)
+        with self._lock:
+            self.last_cleanup = value
+            if stats is not None:
+                self.last_cleanup_stats = dict(stats) if isinstance(stats, dict) else stats
+            return value
+
+    # -- 异常通知 ------------------------------------------------------
+    def should_notify_anomaly(self, enabled=True, broken_threshold_sec=300,
+                              notify_cooldown_sec=1800, now=None):
+        """UIA 连续异常或微信掉线超过阈值时返回 True；30 分钟冷却防刷屏。"""
+        if not enabled:
+            return False
+        ts = _to_timestamp(now)
+        try:
+            threshold = max(0.0, float(broken_threshold_sec))
+        except Exception:
+            threshold = 300.0
+        try:
+            cooldown = max(0.0, float(notify_cooldown_sec))
+        except Exception:
+            cooldown = 1800.0
+
+        with self._lock:
+            self._roll_date(ts)
+            if not self.wechat_online and self.wechat_offline_since is None:
+                self.wechat_offline_since = ts
+
+            uia_anomaly = False
+            if not self.uia_healthy:
+                if self.uia_broken_since is None:
+                    self.uia_broken_since = ts
+                uia_anomaly = (ts - self.uia_broken_since) >= threshold
+
+            offline_anomaly = False
+            if not self.wechat_online and self.wechat_offline_since is not None:
+                offline_anomaly = (ts - self.wechat_offline_since) >= threshold
+
+            if not (uia_anomaly or offline_anomaly):
+                return False
+            if self.last_notify_ts is not None and (ts - self.last_notify_ts) < cooldown:
+                return False
+            self.last_notify_ts = ts
+            return True
+
+    # -- 快照 ----------------------------------------------------------
+    def snapshot(self, now=None):
+        """返回可直接 json.dumps 给 /heartbeat 的字典。"""
+        ts = _to_timestamp(now)
+        with self._lock:
+            self._roll_date(ts)
+
+            def _age(since):
+                if since is None:
+                    return 0.0
+                try:
+                    return round(max(0.0, float(ts) - float(since)), 1)
+                except Exception:
+                    return 0.0
+
+            blocks = []
+            for item in self.recent_blocks:
+                try:
+                    blocks.append(dict(item))
+                except Exception:
+                    continue
+
+            return {
+                "wechat_online": bool(self.wechat_online),
+                "uia_healthy": bool(self.uia_healthy),
+                "uia_broken_since": self.uia_broken_since,
+                "uia_broken_sec": _age(self.uia_broken_since),
+                "wechat_offline_since": self.wechat_offline_since,
+                "wechat_offline_sec": _age(self.wechat_offline_since),
+                "popout_windows": list(self.popout_windows),
+                "recent_blocks": blocks,
+                "sent_today": int(self.sent_today),
+                "last_cleanup": self.last_cleanup,
+                "last_notify_ts": self.last_notify_ts,
+                "ts": round(float(ts), 3),
+            }
+
+
+def _ps_quote(text):
+    return "'" + str(text or "").replace("'", "''") + "'"
+
+
+def notify_windows(title, message):
+    """非阻塞 Windows 气泡通知；起进程即返回，任何异常静默 False。
+
+    用 PowerShell + System.Windows.Forms.NotifyIcon；子进程自己展示几秒
+    后退出，调用方线程不等它，绝不阻塞微信桥主循环。
+    """
+    if os.name != "nt":
+        return False
+    title = str(title or "").strip() or "DSH 微信桥"
+    message = str(message or "").strip()
+    if not message:
+        return False
+    try:
+        exe = shutil.which("powershell") or shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not exe:
+            return False
+        script = (
+            "$ErrorActionPreference = 'SilentlyContinue'\n"
+            "Add-Type -AssemblyName System.Windows.Forms\n"
+            "Add-Type -AssemblyName System.Drawing\n"
+            "$n = New-Object System.Windows.Forms.NotifyIcon\n"
+            "$n.Icon = [System.Drawing.SystemIcons]::Information\n"
+            "$n.BalloonTipTitle = %s\n"
+            "$n.BalloonTipText = %s\n"
+            "$n.Visible = $true\n"
+            "$n.ShowBalloonTip(5000)\n"
+            "Start-Sleep -Milliseconds 6000\n"
+            "$n.Dispose()\n"
+        ) % (_ps_quote(title), _ps_quote(message))
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        subprocess.Popen(
+            [exe, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+             "-EncodedCommand", encoded],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+        return True
+    except Exception:
+        return False

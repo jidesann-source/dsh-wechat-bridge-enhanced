@@ -1,0 +1,669 @@
+# -*- coding: utf-8 -*-
+"""群批量的纯逻辑：按「是不是主人」分组、拼正文、排发送计划。
+
+从 wechat_bridge.py 里抽出来，只为能单独测 —— 那边是 2800 行的单文件。
+不放任何 I/O：不读配置、不发请求、不写日志。
+"""
+
+import os
+import time
+
+import re
+
+HINT_MENTION = "（有人点你名了，必须回。）"
+HINT_MIXED_OWNER = "（主人在这批里说了话；这几句是他说的。）"
+HINT_PLAIN = "（这一小段攒着一起给你看的。想插就插一句，最多一句，别追着说；不想接就只回 [不回]。）"
+
+# 「[不回]」的几种写法：方括号、中文六角括号，中间允许空格
+SILENCE_MARK = re.compile(r"[\[【]\s*不回\s*[\]】]")
+# 只剩标点也算沉默：整条去掉这些之后是空或「不回」
+SILENCE_KEEP = re.compile(r"[\s\[\]【】（）()<>《》,，。.!！?？~～、:：;；\"'“”‘’`*_-]")
+
+# 微信群标题末尾的人数：「群名 (12)」「群名（12）」。只剥末尾，群名中间带括号不动。
+CHAT_COUNT_TAIL = re.compile(r"\s*[\(（]\s*\d+\s*[\)）]\s*$")
+# 微信超长群名会被截断成「前缀...」或「前缀…」。
+CHAT_ELLIPSIS_TAIL = re.compile(r"(?:\.{3,}|…+)\s*$")
+
+
+def _clean_chat_title(text):
+    """会话标题规范化：去首尾空白，再剥掉末尾的人数括号。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    return CHAT_COUNT_TAIL.sub("", s).strip()
+
+
+def _chat_candidates(target_chat, aliases):
+    """目标会话名 + 别名，逐个规范化、去重、去空。"""
+    if isinstance(aliases, str):
+        values = [aliases]
+    else:
+        try:
+            values = list(aliases or [])
+        except TypeError:
+            values = []
+    out = []
+    for v in [target_chat] + values:
+        n = _clean_chat_title(v)
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
+def chat_target_matches(actual_name, target_chat, aliases=None):
+    """发送前核对「当前打开的会话」是不是目标会话。
+
+    返回 (ok, reason)：
+      - (True, "精确匹配")
+      - (True, "截断前缀匹配")：微信把超长群名截成「前缀.../…」，前缀 >= 4 字
+      - (False, "会话不匹配: ...")：明确落在另一个会话
+      - (None, "读不到当前会话名")：actual 为空，由调用方结合 open_chat 是否报错决定
+
+    aliases 是同一会话的其它显示名（备注 / 群名 / wxid 对应的显示名等）。
+    纯函数，不碰 UIA、不读库。
+    """
+    raw_actual = str(actual_name or "").strip()
+    actual = _clean_chat_title(raw_actual)
+    candidates = _chat_candidates(target_chat, aliases)
+    if not actual:
+        return None, "读不到当前会话名"
+    if actual in candidates:
+        return True, "精确匹配"
+    m = CHAT_ELLIPSIS_TAIL.search(actual)
+    if m:
+        prefix = actual[:m.start()].strip()
+        if len(prefix) >= 4 and any(c.startswith(prefix) for c in candidates):
+            return True, "截断前缀匹配"
+    return False, "会话不匹配: 实际「%s」!= 目标「%s」" % (
+        raw_actual, str(target_chat or "").strip())
+
+
+# ---------- 微信独立聊天子窗（mmui::ChatSingleWindow） ----------
+# 2026-11-30：微信 4.x 会把私聊/群聊拆成独立窗口。独立窗自带 chat_input_field，
+# 不需要主窗的搜索/会话列表，能绕开「切会话要抢前台」的最大一块。这里只做纯匹配，
+# 窗口枚举和 UIA 留在 wechat_bridge.py。
+
+POPOUT_MAIN_CLASS = "mmui::MainWindow"
+POPOUT_CLASS = "mmui::ChatSingleWindow"
+POPOUT_AID_PREFIX = "ChatSingleWindow"
+
+
+def _窗口字段(w, key):
+    """窗口 dict 里取一个字符串字段；坏数据一律当空。"""
+    try:
+        return str((w or {}).get(key) or "").strip()
+    except Exception:
+        return ""
+
+
+def _是独立聊天窗(w):
+    """只认独立聊天窗，明确排除主窗。"""
+    if not isinstance(w, dict):
+        return False
+    cls = _窗口字段(w, "class_name")
+    if cls == POPOUT_MAIN_CLASS:
+        return False
+    aid = _窗口字段(w, "automation_id")
+    return cls == POPOUT_CLASS or aid.startswith(POPOUT_AID_PREFIX)
+
+
+def match_popout_window(windows, target_chat, target_chat_id="", aliases=None):
+    """在枚举到的微信窗口里找目标会话的独立聊天子窗。
+
+    返回 (window, reason)：
+      - 先按 AutomationId 精确命中（``ChatSingleWindow + chat_id``）；
+      - 否则逐个独立窗按 input_name（优先）、title 调 ``chat_target_matches``；
+      - 没有命中返回 (None, "未找到匹配独立子窗")。
+    纯函数，不碰 UIA。
+    """
+    target_chat_id = str(target_chat_id or "").strip()
+    wins = [w for w in (windows or []) if _是独立聊天窗(w)]
+    if target_chat_id:
+        exact = POPOUT_AID_PREFIX + target_chat_id
+        for w in wins:
+            if _窗口字段(w, "automation_id") == exact:
+                return w, "AutomationId精确匹配"
+    for w in wins:
+        for field in ("input_name", "title"):
+            actual = _窗口字段(w, field)
+            if not actual:
+                continue
+            ok, why = chat_target_matches(actual, target_chat, aliases)
+            if ok is True:
+                return w, why
+    return None, "未找到匹配独立子窗"
+
+
+def should_defer_for_user(idle_ms, waited_sec, threshold_ms=1500, max_wait_sec=5.0):
+    """用户刚有输入、且还没等够上限 → 再避让一会儿。纯函数，方便单测。"""
+    try:
+        idle = float(idle_ms)
+        waited = float(waited_sec)
+        threshold = float(threshold_ms)
+        max_wait = float(max_wait_sec)
+    except (TypeError, ValueError):
+        return False
+    return idle < threshold and waited < max_wait
+
+
+def validate_image_file(path):
+    """发图前的纯文件校验：存在、是文件、大小 > 0。返回 (ok, reason)。"""
+    p = str(path or "").strip()
+    if not p:
+        return False, "图片路径为空"
+    try:
+        if not os.path.exists(p):
+            return False, "图片文件不存在"
+        if not os.path.isfile(p):
+            return False, "图片路径不是文件"
+        size = os.path.getsize(p)
+    except OSError as e:
+        return False, "图片文件读不到: %s" % e
+    if size <= 0:
+        return False, "图片是空文件"
+    return True, "ok"
+
+
+def strip_silence(text):
+    """摘掉 [不回] 沉默标记，返回 (剩下的话, 是不是沉默信号)。
+
+    - 只写标记（带不带括号/标点）：("", True)
+    - 标记混在话里：摘干净标记后的话, False
+    - 普通的话：原样, False
+
+    2026-11-29：以前两处判据不一致 —— 宿主「含标记就整条丢」（有用的话被吞），
+    桥接「整条正好等于不回才不发」（字面 [不回] 漏进群）。统一成「摘掉标记，剩下照发」。
+    """
+    t = str(text or "")
+    摘后 = SILENCE_MARK.sub("", t).strip()
+    去标点 = SILENCE_KEEP.sub("", 摘后)
+    if 去标点 == "" or 去标点 == "不回":
+        return "", True
+    return 摘后, False
+
+
+# 微信在正文里塞的机器 id（`wxid_xxx:`）看着像乱码，洗掉
+SENDER_WXID = re.compile(r"wxid_[0-9a-zA-Z_-]+[:：]?")
+# @ 某人时，微信在名字后面跟的是 U+2005（四分之一空格），不是普通空格
+AT_SPACER = "\u2005"
+
+
+def clean_text(text):
+    """群消息正文的清洗：只洗机器 id 和怪空格，**@ 的名字要留着**。
+
+    2026-11-29：以前 `_AT_TAG = @[^\\s@]{1,24}` 把所有 @名字 都删了 ——
+    她看不见 @ 的是谁；只发一句「@某个人」的消息还会被当成空消息整条丢掉。
+    """
+    t = SENDER_WXID.sub("", str(text or ""))
+    t = t.replace(AT_SPACER, " ")
+    return " ".join(t.split()).strip()
+
+
+def image_paths_for(rows, limit=3):
+    """这一组行里带的图（每人自己的图挂在自己的行上）。
+
+    2026-11-29：以前图是「整批」一份，混合批全塞进主人包 —— 群友甲发的表情包
+    被当成主人A发的（20:03 主人问「这边不是我发的图片」）。改成图跟人走。
+    """
+    out = []
+    for r in rows or []:
+        for p in (r.get("图") or []):
+            if p and p not in out and len(out) < limit:
+                out.append(p)
+    return out
+
+
+def split_by_owner(rows, is_master):
+    """按发送者是不是主人分成两组：返回 (主人行, 外人行)。"""
+    owner, other = [], []
+    for r in rows:
+        if is_master(r.get("sid") or "", r.get("谁") or ""):
+            owner.append(r)
+        else:
+            other.append(r)
+    return owner, other
+
+
+def batch_text(chat, rows, hint):
+    """一批行拼成给模型看的正文（格式与改造前一致）。"""
+    lines = []
+    for r in rows:
+        t = r.get("t") or 0
+        stamp = time.strftime("%H:%M", time.localtime(t)) if t else "??:??"
+        lines.append("[%s] %s：%s" % (stamp, r.get("谁") or "某人", (r.get("文") or "（图）").strip()))
+    return "（「%s」刚才在聊：\n%s\n）\n%s" % (chat, "\n".join(lines), hint)
+
+
+def hint_for(pkg, mixed):
+    """这一包的提示句：点名最优先，其次「混合批里的主人包」。"""
+    if pkg.get("at_me"):
+        return HINT_MENTION
+    if mixed and pkg.get("owner"):
+        return HINT_MIXED_OWNER
+    return HINT_PLAIN
+
+
+def plan_packages(rows, is_master):
+    """把一批行排成要发出去的包。
+
+    - 只有一边：一包（行为与改造前一致）
+    - 两边都有：主人包；外人那组有人点名时再补一包（工具关，排在后面）
+    返回：[{"rows": [...], "owner": bool, "at_me": bool}, ...]
+    """
+    rows = list(rows or [])
+    if not rows:
+        return []
+    owner, other = split_by_owner(rows, is_master)
+    if not owner:
+        return [{"rows": other, "owner": False, "at_me": any(r.get("at") for r in other)}]
+    if not other:
+        return [{"rows": owner, "owner": True, "at_me": any(r.get("at") for r in owner)}]
+    pkgs = [{"rows": owner, "owner": True, "at_me": any(r.get("at") for r in owner)}]
+    if any(r.get("at") for r in other):
+        pkgs.append({"rows": other, "owner": False, "at_me": True})
+    return pkgs
+
+
+# ---------- 群名片 → 个人昵称 ----------
+# 2026-11-29：群里 @ 用的是**群名片**（「@群名片乙」），我们给她的署名是备注/个人昵称
+# （「群友乙」）。同一个人两个名字，她会对不上号。做法：署名不动，只把正文里的
+# @群名片 翻成 @个人昵称，这样她看到的名字始终只有一套。
+
+AT_BOUNDARY = r"(?=$|[\s,，。.!！?？、:：;；)）】\]》）])"
+
+
+def translate_at_names(text, mapping):
+    """把正文里的 @群名片 换成 @个人昵称（mapping: 群名片 -> 个人昵称）。
+
+    - 长名字先换（「群友甲」不会被「猫」抢先切开）
+    - 不在 mapping 里的 @名字 原样留着
+    - 名字后面必须跟空白/标点/结尾，避免把「@群友甲2」当成「@群友甲」
+    """
+    t = str(text or "")
+    if not t or not mapping or "@" not in t:
+        return t
+    keys = sorted((k for k in mapping if k), key=len, reverse=True)
+    if not keys:
+        return t
+    pattern = re.compile("@(?:" + "|".join(re.escape(k) for k in keys) + ")" + AT_BOUNDARY)
+    return pattern.sub(lambda m: "@" + mapping.get(m.group(0)[1:], m.group(0)[1:]), t)
+
+
+def parse_room_ext(buf):
+    """微信 4 的 chat_room.ext_buffer：一串 protobuf 成员条目 → [(wxid, 群名片)]。
+
+    结构（实测）：外层 field1(0x0a) 串起每个成员，成员内 field1=wxid、field2=群名片、field3=1。
+    群名片为空表示这人没设群名片（用个人昵称）。解析不了就返回 []，调用方原样显示。
+    """
+    data = bytes(buf or b"")
+    out = []
+
+    def varint(b, i):
+        v = 0
+        shift = 0
+        while i < len(b):
+            x = b[i]
+            i += 1
+            v |= (x & 0x7f) << shift
+            if not (x & 0x80):
+                return v, i
+            shift += 7
+        return v, i
+
+    i = 0
+    while i < len(data):
+        if data[i] != 0x0a:
+            break
+        i += 1
+        ln, i = varint(data, i)
+        chunk = data[i:i + ln]
+        i += ln
+        wxid = ""
+        name = ""
+        j = 0
+        while j < len(chunk):
+            tag = chunk[j]
+            j += 1
+            l, j = varint(chunk, j)
+            val = chunk[j:j + l]
+            j += l
+            if tag == 0x0a:
+                wxid = val.decode("utf-8", "replace")
+            elif tag == 0x12:
+                name = val.decode("utf-8", "replace")
+        out.append((wxid, name))
+    return out
+
+def build_name_map(pairs, personal):
+    """[(wxid, 群名片)] + {wxid: 个人昵称} → {群名片: 个人昵称}。
+
+    跳过：群名片为空、同一群名片对应多个 wxid、群名片撞上别人的个人昵称。
+    同一个人重复出现（群主常被列两次）不算歧义。
+    """
+    by_name = {}
+    for wxid, gname in pairs or []:
+        if not wxid:
+            continue
+        if gname:
+            by_name.setdefault(gname, set()).add(wxid)
+    昵称集 = set((personal or {}).values())
+    mp = {}
+    for gname, wxids in by_name.items():
+        if len(wxids) != 1:
+            continue
+        wxid = next(iter(wxids))
+        pname = (personal or {}).get(wxid) or ""
+        if not pname or gname == pname:
+            continue
+        if gname in 昵称集 and gname != pname:
+            continue
+        # 目标昵称本身也是某个人的群名片：翻过去会跟那条 @ 撞名，干脆保留原文
+        if pname in by_name and pname != gname:
+            continue
+        mp[gname] = pname
+    return mp
+
+# ---------- 群名片持久表 ----------
+# 2026-11-29：微信的 chat_room.ext_buffer 只是缓存，会自己重写、经常缺人 ——
+# 现读现用的话，名字一被微信抹掉就翻不了。所以学到就存下来：按 wxid 存，
+# 改名=覆盖同一个 wxid 的「群名片」，旧名自然消失。
+
+ROOM_NAME_TTL = 7 * 86400      # 7 天没在缓存里见到才删（缓存抽风不等于退群）
+
+
+def merge_room_names(entries, pairs, personal, now):
+    """把一次读到的 [(wxid, 群名片)] 并进已有的表（按 wxid 合并、改名覆盖）。"""
+    out = {k: dict(v) for k, v in (entries or {}).items()}
+    for wxid, gname in pairs or []:
+        if not wxid:
+            continue
+        旧 = out.get(wxid) or {}
+        新 = dict(旧)
+        新["群名片"] = gname if gname else (旧.get("群名片") or "")
+        新["昵称"] = (personal or {}).get(wxid) or (旧.get("昵称") or "")
+        新["见过"] = now
+        out[wxid] = 新
+    return out
+
+
+def prune_room_names(entries, now, ttl_sec=ROOM_NAME_TTL):
+    """删掉太久没见过的成员（防止表无限长）。"""
+    return {k: v for k, v in (entries or {}).items()
+            if now - float((v or {}).get("见过") or 0) <= ttl_sec}
+
+
+def name_map_from_table(entries):
+    """{群名片: 个人昵称}，规则同 build_name_map：空名 / 重名 / 撞别人昵称都不翻。"""
+    by_name = {}
+    personal = {}
+    for wxid, e in (entries or {}).items():
+        if not wxid:
+            continue
+        personal[wxid] = (e or {}).get("昵称") or wxid
+        g = ((e or {}).get("群名片") or "").strip()
+        if g:
+            by_name.setdefault(g, set()).add(wxid)
+    昵称集 = set(personal.values())
+    mp = {}
+    for g, wxids in by_name.items():
+        if len(wxids) != 1:
+            continue
+        wxid = next(iter(wxids))
+        pname = personal.get(wxid) or ""
+        if not pname or g == pname:
+            continue
+        if g in 昵称集 and g != pname:
+            continue
+        # 目标昵称本身也是某个人的群名片：翻过去会跟那条 @ 撞名，干脆保留原文
+        if pname in by_name and pname != g:
+            continue
+        mp[g] = pname
+    return mp
+
+
+AT_NAME = re.compile(r"@([^\s@,，。.!！?？、:：;；()（）\[\]【】<>《》\"'“”‘’]+)")
+
+
+def at_names(text):
+    """正文里出现的 @ 名字（去重、保序）。用来判断要不要去刷缓存。"""
+    out = []
+    for m in AT_NAME.finditer(str(text or "")):
+        n = m.group(1)
+        if n and n not in out:
+            out.append(n)
+    return out
+
+# ---------- 批量节奏自适应（方案 A + B）----------
+# 2026-11-30：批量群不再只有一套固定节奏。按「本批实时活跃度」分档，再叠加
+# 「点名快通道」「热聊追问窗口」「[不回] 临时退避」。全部是纯计算，方便单测；
+# 不读配置、不发请求、不写日志。基准参数仍由调用方从配置里传进来，**绝不改**
+# 用户持久化的批最短秒 / 批静默秒 / 批最长秒。
+
+TIER_FIXED = "固定"              # 批自适应关掉：严格用基准值
+TIER_NORMAL = "常态"             # 本批 3~6 条
+TIER_SLOW = "慢聊"               # 本批 1~2 条，且已静默 >= 批静默秒
+TIER_FLOOD = "密群刷屏"           # 近 60 秒 >= 8 条，或 >= 3 人高频对线
+TIER_HOT = "热聊追问"             # 小鲸鱼刚发言后的 90 秒内有人接话
+TIER_MENTION = "点名快通道"        # 本批有人 at_me
+
+SLOW_MIN_SEC = 15.0              # 慢聊：最短等待缩到 15 秒（区间 15~20）
+HOT_MIN_SEC = 12.0               # 热聊：最短等待缩到 12 秒（区间 12~15）
+HOT_WINDOW_SEC = 90.0            # 小鲸鱼发言后 90 秒内算热聊
+MENTION_SILENCE_SEC = 5.0        # 点名：只要静默 5 秒就发
+FLOOD_WINDOW_SEC = 60.0          # 刷屏看最近 60 秒
+FLOOD_MSG_COUNT = 8              # 近 60 秒 >= 8 条 = 刷屏
+FLOOD_SENDERS = 3                # 或 >= 3 人 …
+FLOOD_SENDER_MSGS = 2            # … 每人至少 2 条 = 高频对线
+FLOOD_SILENCE_SEC = 12.0         # 刷屏档：静默拉到 12 秒（区间 10~12）
+FLOOD_MAX_SEC = 150.0            # 刷屏档：上限拉到 150 秒（区间 120~150）
+BACKOFF_STREAK = 2               # 连续 2 批 [不回] 开始退避（需求允许 2~3）
+BACKOFF_FACTOR = 1.5             # 最短等待 ×1.5
+BACKOFF_MIN_CAP_SEC = 90.0       # 退避后的最短等待最多 90 秒
+BACKOFF_IDLE_RESET_SEC = 15 * 60  # 群静默超过 15 分钟自动归零
+
+
+def _数(v, 默认=0.0):
+    try:
+        return float(v)
+    except Exception:
+        return float(默认)
+
+
+def recent_stats(recent, now, window=FLOOD_WINDOW_SEC):
+    """最近 window 秒的活跃度：条数、发言人数、是否「>=3 人高频对线」。
+
+    recent 是 [{"t": 消息时间, "sid": 发送人}, ...]；也接受 (t, sid) 元组。
+    「高频对线」= 最近 window 秒里至少 3 个人，且每个人至少 2 条。
+    """
+    now = _数(now)
+    人数 = {}
+    条数 = 0
+    for item in recent or []:
+        if isinstance(item, dict):
+            t = _数(item.get("t"))
+            sid = str(item.get("sid") or item.get("谁") or "")
+        else:
+            try:
+                t, sid = item[0], item[1]
+            except Exception:
+                continue
+            t = _数(t)
+            sid = str(sid or "")
+        龄 = now - t
+        if t and 0 <= 龄 <= window:
+            条数 += 1
+            人数[sid] = 人数.get(sid, 0) + 1
+    对线 = len(人数) >= FLOOD_SENDERS and all(
+        n >= FLOOD_SENDER_MSGS for n in 人数.values())
+    return {
+        "count": 条数,
+        "senders": len(人数),
+        "high": 对线,
+        "flood": 条数 >= FLOOD_MSG_COUNT or 对线,
+    }
+
+
+def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=None,
+                 idle=0.0, last_spoke_at=0.0, backoff_streak=0, adaptive=True):
+    """算这一批「现在」该用的节奏。
+
+    参数：
+      rows          本批行（带 t / at / sid）
+      now           当前时间
+      批最短秒/批静默秒/批最长秒  用户配置的基准值（只读，不改）
+      recent        最近收到的消息（调用方维护；不给就从 rows 推）
+      idle          本批最后一条消息到现在静默了多少秒
+      last_spoke_at 小鲸鱼上次在这个群实际发言的时间（0 = 没发过）
+      backoff_streak 连续 [不回] 的批数
+      adaptive      False = 严格退回基准值
+
+    返回 dict：tier / min / silence / max / backoff / backoff_streak /
+              backoff_reset / at_me / reason / stats
+
+    优先级：点名 > 刷屏 > 热聊 > 慢聊 > 常态。点名时跳过最短等待；
+    刷屏压过热聊（群里正在刷屏时，先别抢话；需求里的旁观档优先）。
+    """
+    now = _数(now)
+    base_min = max(0.0, _数(批最短秒))
+    base_silence = max(0.0, _数(批静默秒))
+    base_max = max(0.0, _数(批最长秒))
+    rows = list(rows or [])
+    at_me = any(bool(r.get("at")) for r in rows)
+    streak = max(0, int(backoff_streak or 0))
+    stats = recent_stats(
+        recent if recent is not None else
+        [{"t": r.get("t"), "sid": r.get("sid")} for r in rows],
+        now)
+    最新 = max([_数(r.get("t")) for r in rows if _数(r.get("t"))] or [now])
+
+    def 结果(tier, mn, silence, mx, reason, reset=False, apply_backoff=True):
+        active = bool(apply_backoff) and not reset and streak >= BACKOFF_STREAK
+        if active:
+            mn = min(BACKOFF_MIN_CAP_SEC, mn * BACKOFF_FACTOR)
+        return {
+            "tier": tier,
+            "min": round(max(0.0, mn), 1),
+            "silence": round(max(0.0, silence), 1),
+            "max": round(max(0.0, mx), 1),
+            "backoff": active,
+            "backoff_streak": 0 if (reset or not apply_backoff) else streak,
+            "backoff_reset": bool(reset),
+            "at_me": at_me,
+            "reason": reason,
+            "stats": stats,
+        }
+
+    if not adaptive:
+        return 结果(TIER_FIXED, base_min, base_silence, base_max, "批自适应关，用基准值",
+                    apply_backoff=False)
+
+    if at_me:
+        # 点名：跳过最短等待，只等 5 秒静默；退避同时归零（有人点名就恢复常态）
+        return 结果(TIER_MENTION, 0.0, MENTION_SILENCE_SEC, base_max,
+                    "本批有人点名，静默 %.0f 秒即发" % MENTION_SILENCE_SEC, reset=True)
+
+    if stats["flood"]:
+        return 结果(TIER_FLOOD, base_min, FLOOD_SILENCE_SEC, FLOOD_MAX_SEC,
+                    "近 %.0f 秒 %d 条 / %d 人%s" % (
+                        FLOOD_WINDOW_SEC, stats["count"], stats["senders"],
+                        "（高频对线）" if stats["high"] else ""))
+
+    热聊 = (last_spoke_at and 0 <= now - _数(last_spoke_at) <= HOT_WINDOW_SEC
+            and 最新 > _数(last_spoke_at))
+    if 热聊:
+        return 结果(TIER_HOT, min(base_min, HOT_MIN_SEC), base_silence, base_max,
+                    "上次发言 %.0f 秒前，之后有人接话" % (now - _数(last_spoke_at)))
+
+    if len(rows) <= 2 and idle >= base_silence:
+        return 结果(TIER_SLOW, min(base_min, SLOW_MIN_SEC), base_silence, base_max,
+                    "本批 %d 条，已静默 %.0f 秒" % (len(rows), idle))
+
+    return 结果(TIER_NORMAL, base_min, base_silence, base_max,
+                "本批 %d 条" % len(rows))
+
+
+def backoff_after(streak, event, idle_sec=0.0,
+                  idle_reset=BACKOFF_IDLE_RESET_SEC):
+    """推进 [不回] 连续计数。
+
+    event: "不回" 加一；"发言" / "点名" 归零；其它事件保持。
+    群静默超过 idle_reset 秒也归零（少打扰：别再带着旧账）。
+    """
+    if _数(idle_sec) >= idle_reset:
+        return 0
+    ev = str(event or "").strip()
+    if ev in ("发言", "点名", "speak", "mention"):
+        return 0
+    if ev in ("不回", "silence"):
+        return min(999, max(0, int(streak or 0)) + 1)
+    return max(0, int(streak or 0))
+
+
+def backoff_active(streak, threshold=BACKOFF_STREAK):
+    return int(streak or 0) >= threshold
+
+
+def backoff_label(streak, threshold=BACKOFF_STREAK):
+    n = max(0, int(streak or 0))
+    if n <= 0:
+        return "无"
+    return "连续%d批[不回]%s" % (n, "（生效）" if n >= threshold else "（未生效）")
+
+
+def pacing_summary(pacing):
+    """一批的日志摘要：档位 / 退避 / 生效的最短、静默、最长秒数。"""
+    p = pacing or {}
+    return "档位=%s｜退避=%s｜最短 %.1f 秒｜静默 %.1f 秒｜最长 %.1f 秒｜%s" % (
+        p.get("tier") or TIER_NORMAL,
+        backoff_label(p.get("backoff_streak") or 0),
+        _数(p.get("min")), _数(p.get("silence")), _数(p.get("max")),
+        p.get("reason") or "",
+    )
+
+
+TAKEOVER_CONFIRM = 2      # 名字被另一个 wxid 接手：连续看到这么多次才清旧归属
+
+
+def resolve_takeover(entries, pairs, pending, now):
+    """同一个群名片换了主人时，清掉旧归属 —— 但要连续看到两次才动手。
+
+    为什么不是一次：ext_buffer 只是缓存，偶尔会给歪（名字临时挂错人）。
+    一次就改，表会跟着错半小时；两次确认，歪一次就自然回正。
+
+    返回 (新的表, 新的待定)。
+    """
+    table = {k: dict(v) for k, v in (entries or {}).items()}
+    pend = {k: dict(v) for k, v in (pending or {}).items()}
+
+    owner_of = {}
+    for w, e in table.items():
+        g = ((e or {}).get("群名片") or "").strip()
+        if g:
+            owner_of.setdefault(g, set()).add(w)
+
+    seen = {}
+    for w, g in pairs or []:
+        g = (g or "").strip()
+        if w and g:
+            seen.setdefault(g, set()).add(w)
+
+    for g, ws in seen.items():
+        olds = [w for w in owner_of.get(g, set()) if w not in ws]
+        if not olds or len(ws) != 1:
+            pend.pop(g, None)          # 没冲突 / 现在有歧义 → 待定作废
+            continue
+        w = next(iter(ws))
+        p = pend.get(g) or {}
+        if p.get("wxid") == w:
+            p = {"wxid": w, "次数": int(p.get("次数") or 0) + 1}
+        else:
+            p = {"wxid": w, "次数": 1}
+        if int(p.get("次数") or 0) >= TAKEOVER_CONFIRM:
+            for old in olds:
+                e = dict(table.get(old) or {})
+                e["群名片"] = ""
+                table[old] = e
+            pend.pop(g, None)
+        else:
+            pend[g] = p
+    return table, pend

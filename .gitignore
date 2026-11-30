@@ -1,0 +1,16 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.tgz
+*.zip
+.DS_Store
+Thumbs.db
+wechat-bridge-config.json
+wechat-profiles.json
+wechat-affinity.json
+wechat-vision-cache.json
+.env
+*.bak*
