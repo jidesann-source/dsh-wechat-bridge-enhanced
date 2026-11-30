@@ -52,18 +52,23 @@ from wx_batch import (plan_packages, batch_text, hint_for, strip_silence, image_
 from wx_media import (
     RecentMessageCache, parse_appmsg_xml, format_card_content,
     download_media_thumb, parse_video_meta, analyze_local_video,
+    is_video_file_card,
     parse_system_event, parse_voice_meta,
     transcribe_voice, prepare_image_for_paste, clipboard_text_guard,
 )
 from wx_ops import (
-    HealthTracker, calc_typing_delay, calc_reply_pacing_delay, cleanup_old_files, notify_windows,
+    HealthTracker, calc_typing_delay, calc_reply_pacing_delay, calc_defer_retry,
+    cleanup_old_files, notify_windows,
 )
 from wx_window import (
+    detect_fullscreen_app, detect_ime_active, draft_has_content,
     enum_popout_windows, find_main_window, fix_window, get_idle_ms,
-    install_cursor_guard_click, popout_display_names, put_image_dib,
-    restore_window, restrict_to_wechat_processes, send_via_popout_window,
-    set_clipboard_text, snapshot_window, strong_foreground,
-    wait_for_user_idle, wait_for_user_idle_strict, watch_minimized, wechat_is_foreground,
+    install_cursor_guard_click, popout_display_names,
+    put_image_dib, restore_window, restrict_to_wechat_processes,
+    send_via_popout_window, set_clipboard_text, should_defer_fastpath,
+    snapshot_window, strong_foreground, wait_for_user_idle,
+    wait_for_user_idle_strict, watch_minimized, wechat_is_foreground,
+    window_belongs_to_wechat,
 )
 
 # 旧内联实现已删：发图前预处理 / 剪贴板纯文本保护统一由 wx_media 提供，
@@ -241,6 +246,7 @@ CFG = {
     "优先独立子窗": True,
     "副屏常驻": True,
     "用户活跃避让": True,
+    "全屏护航": True,
     # 2026-11-30 第二波：长轮询 / 自动清理 / 异常桌面通知 / 语音转文字
     "长轮询秒": 20,
     "自动清理天数": 7,
@@ -407,10 +413,11 @@ def refresh_config():
             "批过期秒": max(0.0, float(c.get("批过期秒") or 120)),
             # 2026-11-30：批自适应总开关（默认开）。关掉 = 严格用上面四个基准值。
             "批自适应": bool(c.get("批自适应", True)),
-            # 2026-11-30：独立子窗直发 / 副屏沉底常驻 / 用户活跃避让（默认都开）
+            # 2026-11-30：独立子窗直发 / 副屏沉底常驻 / 用户活跃避让 / 全屏护航（默认都开）
             "优先独立子窗": bool(c.get("优先独立子窗", True)),
             "副屏常驻": bool(c.get("副屏常驻", True)),
             "用户活跃避让": bool(c.get("用户活跃避让", True)),
+            "全屏护航": bool(c.get("全屏护航", True)),
             # 2026-11-30 第二波：长轮询、清理、通知与语音
             "长轮询秒": int(_浮点(c.get("长轮询秒"), 20, 120)),
             "自动清理天数": _浮点(
@@ -1159,7 +1166,11 @@ def main():
         if gui_box["gui"] is None:
             _固定窗口(强制=True)
             gui_box["gui"] = WeChatGUI()
-            log("WeChatGUI 已就绪")
+            # 静音 wechatauto 的 ensure_visible / bring_to_front / _minimize_blockers：
+            # 防止发送时它偷偷最小化遮挡窗口、硬抢前台。图片/切会话的显式前台路径
+            # 由本文件自己控制，不受这三个空操作影响。
+            静音窗口操作(gui_box["gui"])
+            log("WeChatGUI 已就绪（窗口操作已静音）")
         return gui_box["gui"]
 
     def _强设前台(hwnd):
@@ -1231,9 +1242,64 @@ def main():
     def _取idle_ms():
         return get_idle_ms()
 
-    def _等用户停手(threshold_ms=2000, max_wait_sec=30.0):
+    def _打字保护阈值():
+        """非快通道路径的停手阈值，默认 4000ms（选词/思考停顿不再误判）。"""
+        try:
+            return max(0, int(CFG.get("打字保护毫秒", 4000)))
+        except Exception:
+            return 4000
+
+    def _快通道打字阈值():
+        """纯后台快通道门禁阈值，默认 4000ms。"""
+        try:
+            return max(0, int(CFG.get("快通道打字保护毫秒", _打字保护阈值())))
+        except Exception:
+            return 4000
+
+    def _快通道非微信打字阈值():
+        """前台不是微信时只防连续猛打字的短间隙，默认 1500ms。"""
+        try:
+            return max(0, int(CFG.get("快通道非微信打字毫秒", 1500)))
+        except Exception:
+            return 1500
+
+    def _ime状态():
+        try:
+            active, why = detect_ime_active(log)
+            return bool(active), str(why or "")
+        except Exception as e:
+            log("IME 检测异常（按未激活放行）：", repr(e))
+            return False, ""
+
+    def _前台窗口():
+        try:
+            import ctypes
+
+            return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        except Exception:
+            return 0
+
+    def _发送遥测(阶段, fg_before=0):
+        """发送前后记录 fg / ime / idle；前台被快通道切到微信时明确告警。"""
+        try:
+            fg_now = _前台窗口()
+            ime_now, ime_why = _ime状态()
+            log("🔍 %s：fg=%s ime=%s idle=%sms%s" % (
+                阶段, fg_now, ime_now, _取idle_ms(),
+                ("（%s）" % ime_why) if ime_why else ""))
+            if fg_before and fg_now != fg_before and window_belongs_to_wechat(fg_now):
+                log("⚠ 纯后台快通道触发了前台变化：fg_before=%s → fg_after=%s（微信窗口）" % (
+                    fg_before, fg_now))
+            return fg_now
+        except Exception:
+            return 0
+
+    def _等用户停手(threshold_ms=None, max_wait_sec=30.0):
         return wait_for_user_idle_strict(
-            CFG, log, threshold_ms=threshold_ms, max_wait_sec=max_wait_sec,
+            CFG, log,
+            threshold_ms=_打字保护阈值() if threshold_ms is None else threshold_ms,
+            max_wait_sec=max_wait_sec,
+            ime_fn=detect_ime_active,
         )
 
     def _取引擎():
@@ -1563,6 +1629,10 @@ def main():
         for 第 in range(3):
             if 第 > 0:
                 # 外层刚发完文字、窗口多半是好的；只有真探测不到时才重新摆窗口
+                _ime_active, _ime_why = detect_ime_active(log)
+                if _ime_active:
+                    log("⏸ 发图重试前输入法仍活跃（%s），放弃抢前台" % (_ime_why or "IME"))
+                    return False
                 try:
                     _ensure_wechat_ready(前台=True)
                 except Exception:
@@ -1759,7 +1829,7 @@ def main():
         """
         try:
             框 = _框里的字()
-            if 框 is not None and not 框.strip():
+            if 框 is not None and not draft_has_content(框):
                 return True
             gui = get_gui()
             uia = _取引擎()
@@ -1791,6 +1861,38 @@ def main():
                 return False
         except Exception:
             return False
+
+    def _主窗有主人草稿(chat, text):
+        """主窗输入框是否可能是主人草稿；返回 ``(有草稿, 原因)``。
+
+        只有精确等于本次待发段、或库里确认已发送过的残留才允许清掉；
+        placeholder / 零宽字符 / 读不到值都按「不能硬清」处理。
+        """
+        try:
+            框 = _框里的字()
+        except Exception:
+            框 = None
+        if 框 is None:
+            return True, "读不到输入框内容，无法确认是否主人草稿"
+        if not draft_has_content(框):
+            return False, ""
+        pending = set()
+        try:
+            if text:
+                pending.update(拆条(text))
+                pending.add(str(text))
+        except Exception:
+            pass
+        if 框 in pending:
+            return False, "自身待发残留"
+        try:
+            # 只认「本进程确实发过」的内存记录；绝不拿 _already_sent 误认
+            # 对方刚发来的同文消息（那会把主人草稿当成自己的残留清掉）。
+            if _段已发过(框):
+                return False, "已发残留"
+        except Exception:
+            pass
+        return True, "输入框有非空草稿"
 
     def _kick_enter(最多=3):
         """把卡在输入框里的话踹出去，返回 True 表示框已空。
@@ -1882,6 +1984,19 @@ def main():
         text = re.sub(r"\[表情:\s*([^\]]+)\]", _repl, text).strip()
         images = 表情图 + images
 
+        def _ime_defer(阶段):
+            """非快速路径执行抢焦点动作前再确认输入法；命中返回 defer 结果。"""
+            if item.get("urgent") or not CFG.get("用户活跃避让", True):
+                return None
+            active, why = _ime状态()
+            if not active:
+                return None
+            log("⏸ %s前输入法仍活跃（%s），延后：%s" % (阶段, why or "IME", chat))
+            return {
+                "ok": False, "defer": True, "defer_kind": "ime",
+                "说": "输入法仍在组合/选词（%s），延后%s" % (why or "IME", 阶段),
+            }
+
         # 兜底：DSH 那边没摘干净的 markdown 图片（只认本机地址），这里再摘一次，
         # 免得微信里收到一串 "![xxx](http://127.0.0.1:...)" 的文字。
         def _摘图(m):
@@ -1936,6 +2051,32 @@ def main():
             # ValuePattern + 纯后台 PostMessage 回车（不碰焦点/鼠标/剪贴板），主人边打字/打游戏也不受打扰；
             # 只有纯后台没吃下、或者要发图/回退主窗时，才进入下面的停手避让。
             if CFG.get("优先独立子窗", True) and text and not images:
+                _快fg前 = _前台窗口()
+                _快fg是微信 = False
+                try:
+                    _快fg是微信 = bool(window_belongs_to_wechat(_快fg前))
+                except Exception:
+                    _快fg是微信 = False
+                # 快通道不再盲目免避让：进入纯后台写入前，先过「输入法 / 打字」联合门禁。
+                # 前台非微信只在 idle < 1.5s 时让路，刷网页/看视频动鼠标不会卡满 180 秒；
+                # 前台是微信才用 4s 阈值。
+                if CFG.get("用户活跃避让", True) and not item.get("urgent"):
+                    _快ime, _快ime原因 = _ime状态()
+                    _快idle = _取idle_ms()
+                    _在打字, _打字原因 = should_defer_fastpath(
+                        _快ime, _快idle, _快fg是微信,
+                        fast_idle_ms=_快通道非微信打字阈值(),
+                        wechat_idle_ms=_快通道打字阈值(),
+                    )
+                    if _在打字:
+                        log("⏸ 快通道门禁命中（%s｜ime=%s idle=%sms｜fg是微信=%s），"
+                            "本条延后，绝不 SetValue/PostMessage：%s" % (
+                                _打字原因, _快ime, _快idle, _快fg是微信, chat))
+                        return {
+                            "ok": False, "defer": True, "defer_kind": "typing",
+                            "说": "主人正在打字/输入法组合（%s），延后发送（零抢焦点）" % _打字原因,
+                        }
+                _发送遥测("快通道遥测 前", _快fg前)
                 try:
                     _快子窗们 = _枚举微信独立子窗()
                 except Exception:
@@ -1945,6 +2086,10 @@ def main():
                     _快结果 = _独立子窗发送(
                         _快窗, text, [], chat, chat_id, allow_focus_fallback=False,
                     )
+                    _发送遥测("快通道遥测 后", _快fg前)
+                    if (_快结果 or {}).get("defer"):
+                        log("⏸ 纯后台快通道写入门禁延后，不落回抢焦点路径：%s" % chat)
+                        return _快结果
                     if (_快结果 or {}).get("ok"):
                         log("✅ 独立子窗纯后台已发（免避让｜%s｜%s）：%s" % (
                             chat, _快原因, text[:40]))
@@ -1956,12 +2101,30 @@ def main():
                     log("ℹ 纯后台快通道未直接吃下（%s），转常规停手避让流程：%s" % (
                         (_快结果 or {}).get("说") or "需焦点", chat))
 
-            # 方向 3：主人刚在用键鼠就先避让等停手 2 秒（最多等 30 秒）；
-            # 等满 30 秒主人仍在持续打字/操作则延后重排，绝不硬抢焦点打断输入。
+            # 全屏游戏/应用自动护航：独立子窗纯后台文字已先放行；走到这里代表需要焦点（发图/主窗/按键），
+            # 若前台是全屏游戏或全屏应用，绝不切屏打断，温柔延后。
+            if not item.get("urgent") and CFG.get("全屏护航", True):
+                _is_fs, _fs_app = detect_fullscreen_app(log)
+                if _is_fs:
+                    log("🎮 检测到全屏应用（%s），暂缓需要焦点的发送（独立子窗纯文字不受影响）：%s" % (
+                        _fs_app or "全屏窗口", chat))
+                    return {"ok": False, "defer": True, "defer_kind": "fullscreen",
+                            "说": "全屏应用运行中（%s），暂缓抢焦点发送" % (_fs_app or "全屏")}
+
+            # 方向 3：主人刚在用键鼠 / 输入法还在组合就先避让等停手（默认 4 秒，最多等 30 秒）；
+            # 等满 30 秒仍不满足则延后重排，绝不硬抢焦点打断输入。
             if not item.get("urgent"):
-                _, _主人已停手 = _等用户停手(threshold_ms=2000, max_wait_sec=30.0)
+                _, _主人已停手 = _等用户停手(max_wait_sec=30.0)
                 if not _主人已停手:
-                    return {"ok": False, "defer": True, "说": "主人仍在持续打字/操作，延后发送（不抢焦点）"}
+                    return {"ok": False, "defer": True, "defer_kind": "typing",
+                            "说": "主人仍在持续打字/输入法组合，延后发送（不抢焦点）"}
+            # 主窗回退 / 未开独立子窗前，再确认一次输入法不活跃；命中直接 defer，不抢焦点
+            if not item.get("urgent") and CFG.get("用户活跃避让", True):
+                _主ime, _主ime原因 = _ime状态()
+                if _主ime:
+                    log("⏸ 主窗路径前输入法仍活跃（%s），延后：%s" % (_主ime原因 or "IME", chat))
+                    return {"ok": False, "defer": True, "defer_kind": "ime",
+                            "说": "输入法仍在组合/选词，延后切主窗发送"}
             # 方向 1：优先独立子窗直发 —— 不碰主窗、不切会话、不点搜索框
             if CFG.get("优先独立子窗", True):
                 try:
@@ -1974,6 +2137,10 @@ def main():
                     log("⚡ 独立子窗直发（跳过主窗切会话）：%s (%s)" % (chat, 子窗原因))
                     独立前图时 = _last_image_ts(chat)
                     独立结果 = _独立子窗发送(窗, text, images, chat, chat_id)
+                    if (独立结果 or {}).get("defer"):
+                        log("⏸ 独立子窗写入门禁延后，不落回主窗：%s（%s）" % (
+                            chat, (独立结果 or {}).get("说") or "打字/草稿/输入法"))
+                        return 独立结果
                     if (独立结果 or {}).get("ok"):
                         log("✅ 独立子窗已发（%s）：%s" % (chat, (text or "（图）")[:40]))
                         try:
@@ -2007,6 +2174,8 @@ def main():
                         except Exception:
                             pass
                         return {"ok": True}
+            _主fg前 = _前台窗口()
+            _发送遥测("主窗遥测 前", 0)
             _固定窗口()          # 每次发之前校验一下：窗口被挪走/改大小就摆回来（差 2px 以内不动）
             窗口快照 = _快照窗口()
             守护 = _守护最小化(窗口快照.get("hwnd")) if 窗口快照.get("iconic") else None
@@ -2026,12 +2195,7 @@ def main():
                     except Exception:
                         pass
                     return {"ok": False, "说": "UIA 不可用，已中止发送以防乱点鼠标"}
-                # 发之前先清干净输入框：上一次失败的字留在里面，
-                # 这一次回车会把它一起带出去（同一句话发两遍的根源）
-                try:
-                    _清空输入框()
-                except Exception:
-                    pass
+                # 输入框清空已移到目标会话确认 + 草稿门禁之后（M4），绝不误清主人草稿。
                 # 已经在目标会话里就别再搜一次 —— open_chat 要点搜索框、输入名字，
                 # 这些动作会把最小化的微信拉到前面来（主人就看见窗口突然蹦出来）
                 当前会话 = None
@@ -2044,6 +2208,9 @@ def main():
                 切了会话 = 当前会话 != chat
                 if 切了会话:
                     # 切会话这一下躲不掉：得让窗口在前，open_chat 才点得到搜索框
+                    _defer = _ime_defer("切主窗")
+                    if _defer:
+                        return _defer
                     _ensure_wechat_ready(前台=True)
                     gui = get_gui()
                     _引擎 = _取引擎()
@@ -2112,6 +2279,24 @@ def main():
                 if ok_target is None:
                     # UIA 偶发读不到名字，不能因此全线罢工；open_chat 也没报错就告警放行。
                     log("⚠ 防发错群：读不到当前会话名，open_chat 没报错，先放行（目标：%s）" % chat)
+                # M4：真正写入前最后一步才清框；先读框，主人真草稿/读不到都延后，
+                # 只有空框、placeholder、自身待发残留或库里确认已发残留才允许清。
+                _defer = _ime_defer("主窗发送")
+                if _defer:
+                    return _defer
+                _有草稿, _草稿原因 = _主窗有主人草稿(chat, text)
+                if _有草稿:
+                    log("⏸ 主窗写入门禁：%s，延后：%s" % (_草稿原因, chat))
+                    return {"ok": False, "defer": True, "defer_kind": "typing",
+                            "说": "主窗输入框有非空草稿/无法确认，延后发送"}
+                try:
+                    _框已清 = _清空输入框()
+                except Exception:
+                    _框已清 = False
+                if not _框已清:
+                    log("⏸ 主窗输入框清不空，延后以免发重：%s" % chat)
+                    return {"ok": False, "defer": True, "defer_kind": "typing",
+                            "说": "主窗输入框清不空，延后发送"}
                 发了 = False
 
                 def 带超时(动作, 超时=25):
@@ -2171,7 +2356,12 @@ def main():
                             if 第 == 0:
                                 _recover_uia("发送失败")
                             else:
-                                _ensure_wechat_ready(前台=True)
+                                _ime_active, _ime_why = detect_ime_active(log)
+                                if not _ime_active:
+                                    _ensure_wechat_ready(前台=True)
+                                else:
+                                    log("⏸ 发送重试前输入法仍活跃（%s），不抢前台" % (
+                                        _ime_why or "IME"))
                             time.sleep(0.6)
                     return False
 
@@ -2201,6 +2391,9 @@ def main():
                         if not ok:
                             # UIA 彻底没发出去：先走键盘通道（Ctrl+F 搜会话→粘贴→回车→查库）。
                             # 这条通道也用剪贴板，发完把主人的纯文本剪贴板还回去。
+                            _defer = _ime_defer("键盘通道")
+                            if _defer:
+                                return _defer
                             try:
                                 with _clipboard_text_guard():
                                     kb_ok = _keyboard_send(一, chat)
@@ -2211,6 +2404,9 @@ def main():
                                 ok = True
                         if not ok:
                             # 最后再抢一次前台重试
+                            _defer = _ime_defer("前台重试")
+                            if _defer:
+                                return _defer
                             try:
                                 _ensure_wechat_ready(前台=True)
                                 time.sleep(0.5)
@@ -2253,6 +2449,9 @@ def main():
 
                 try:
                     for p in images:
+                        _defer = _ime_defer("发图")
+                        if _defer:
+                            return _defer
                         p = 取图(p)
                         if not p:
                             log("⚠ 图拿不到，跳过")
@@ -2301,6 +2500,9 @@ def main():
                             # 第一次多半是窗口被抢/被挡 —— 重建窗口再来一次，别直接把图丢掉
                             log("✗ 发图失败，重建窗口重试一次：%s" % p)
                             gui_box["gui"] = None
+                            _defer = _ime_defer("重试发图")
+                            if _defer:
+                                return _defer
                             try:
                                 _ensure_wechat_ready(前台=True)
                                 time.sleep(0.5)
@@ -2348,6 +2550,10 @@ def main():
                 _取消置顶()
                 # 后台发送的收尾：原来最小化的继续最小化，前台还给主人原来那个窗口
                 _还原窗口(窗口快照)
+                _主fg后 = _发送遥测("主窗遥测 后", 0)
+                if _主fg前 and _主fg后 != _主fg前 and window_belongs_to_wechat(_主fg后):
+                    log("⚠ 常规发送后前台变成微信（%s → %s），请检查是否抢了焦点" % (
+                        _主fg前, _主fg后))
 
     # ---------- 兜底：DSH 那边的会话事件没送到时，直接读会话文件把回复捞出来 ----------
     # 起因：2026-10-27 晚，DSH 重启后 host.js 的 session/event 不再触发，
@@ -2481,8 +2687,12 @@ def main():
 
         threading.Thread(target=_预热, daemon=True).start()
 
-        def _确认(item, ok, 说, group_id=""):
-            """ack 带上 id / groupId，宿主才能取消同批剩余拆条并决定私聊重试。"""
+        def _确认(item, ok, 说, group_id="", drop=False):
+            """ack 带上 id / groupId，宿主才能取消同批剩余拆条并决定私聊重试。
+
+            ``drop=True`` 用于「同组头条已放弃」的尾巴：用 ok=True + dropped=True
+            标记为已处理，避免宿主把它当成私聊失败再重试，发出残句。
+            """
             payload = {
                 "id": item.get("id") or "",
                 "ok": bool(ok),
@@ -2491,14 +2701,25 @@ def main():
                 "groupId": group_id or item.get("groupId") or "",
                 "说": 说 or "",
             }
+            if drop:
+                payload.update({
+                    "ok": True, "dropped": True, "chat": "", "batchId": "",
+                })
             try:
                 http_json("/dsh-wechat-bridge/outbox/ack", payload)
             except Exception:
                 log("ack 上报失败（不影响后续）：", traceback.format_exc(limit=1))
 
-        延迟待发 = []  # [{"item": item, "retries": n, "until": ts}]
+        延迟待发 = []  # [{"item": item, "retries": n, "first_defer_at": ts, "until": ts}]
+        # 头条延后超限后被整组放弃的 groupId（跨轮记忆，避免后续尾巴残句漏发）
+        已放弃组 = {}
 
         while True:
+            # 已放弃组只记 10 分钟，防止 groupId 复用后误伤
+            _now_gc = time.time()
+            for _gid in list(已放弃组.keys()):
+                if _now_gc - float(已放弃组.get(_gid) or 0) > 600:
+                    已放弃组.pop(_gid, None)
             if not SEND_ENABLED:
                 time.sleep(POLL_SEC)
                 continue
@@ -2539,15 +2760,64 @@ def main():
                         剩余延后.append(entry)
                 延迟待发 = 剩余延后
 
-                本轮队列 = [(e["item"], int(e.get("retries") or 0)) for e in 到期延后]
+                # 仍在延后的 groupId：新拉到的同组拆条必须排在原头条后面等待
+                组等待 = {}
+                for e in 剩余延后:
+                    _gid = str((e.get("item") or {}).get("groupId") or "").strip()
+                    if not _gid or _gid in 已放弃组:
+                        continue
+                    _until = float(e.get("until") or 0)
+                    _info = 组等待.setdefault(_gid, {"until": _until})
+                    _info["until"] = max(float(_info.get("until") or 0), _until)
+
+                本轮队列 = [
+                    (e["item"], int(e.get("retries") or 0), float(e.get("first_defer_at") or 0.0))
+                    for e in 到期延后
+                ]
                 for it in (r.get("消息") or []):
-                    本轮队列.append((it, 0))
+                    _gid = str(it.get("groupId") or "").strip()
+                    if _gid and _gid in 已放弃组:
+                        log("⏸ 同组头条延后超时已放弃，跳过剩余（groupId=%s）：%s" % (
+                            _gid, str(it.get("text") or "")[:30]))
+                        _确认(it, False, "同组头条延后超时，放弃剩余", _gid,
+                              drop=True)
+                        continue
+                    if _gid and _gid in 组等待:
+                        _until = float(组等待[_gid].get("until") or 0)
+                        延迟待发.append({
+                            "item": it, "retries": 0,
+                            "first_defer_at": 0.0, "until": _until,
+                        })
+                        log("⏸ 同组前条仍在延后，按原顺序排队（groupId=%s）：%s" % (
+                            _gid, str(it.get("text") or "")[:30]))
+                        continue
+                    本轮队列.append((it, 0, 0.0))
 
                 这一批发过了 = False
                 失败组 = set()       # groupId -> 已有一条失败，剩余拆条不再发
+                本轮延后组 = {}      # groupId -> 头条本轮延后的下一次 until
                 组内序号 = {}        # 老宿主没给 groupIndex 时按本轮出现顺序补
-                for item, 延后次数 in 本轮队列:
+                for item, 延后次数, 首次延后 in 本轮队列:
                     gid = str(item.get("groupId") or "").strip()
+
+                    # 同组头条已延后超限放弃：后续拆条一并 ack 失败，绝不发残句
+                    if gid and gid in 已放弃组:
+                        log("⏸ 同组头条已放弃，跳过剩余拆条（groupId=%s）：%s" % (
+                            gid, str(item.get("text") or "")[:30]))
+                        _确认(item, False, "同组头条延后超时，放弃剩余", gid,
+                              drop=True)
+                        continue
+
+                    # 同组头条本轮仍在延后：后续拆条绝不抢跑，按序追加回延迟队列
+                    if gid and gid in 本轮延后组:
+                        _until = float(本轮延后组[gid].get("until") or 0)
+                        延迟待发.append({
+                            "item": item, "retries": 0,
+                            "first_defer_at": 0.0, "until": _until,
+                        })
+                        log("⏸ 同组头条仍在延后，后续拆条按序等待（groupId=%s）：%s" % (
+                            gid, str(item.get("text") or "")[:30]))
+                        continue
 
                     # 同一批拆条：前一条失败 → 跳过剩余半截话，逐条上报失败
                     if gid and gid in 失败组:
@@ -2612,11 +2882,54 @@ def main():
                     else:
                         res = {"ok": False, "说": str(结果盒.get("e"))}
 
-                    if res.get("defer") and 延后次数 < 3:
-                        新次 = 延后次数 + 1
-                        延迟待发.append({"item": item, "retries": 新次, "until": time.time() + 3.0})
-                        log("⏸ 主人仍在持续打字，本条暂缓发送（第 %d/3 次延后，不抢焦点）：%s" % (
-                            新次, str(item.get("chat") or "")))
+                    if res.get("defer"):
+                        # 渐进退避防丢：3s → 4s → 5s → 6s → 8s 封顶，
+                        # 默认最多等 180 秒 / 30 次；绝不再 3 次 ×3 秒就丢消息。
+                        _now = time.time()
+                        _first = 首次延后 or _now
+                        _plan = calc_defer_retry(
+                            延后次数 + 1, _now - _first,
+                            str(res.get("defer_kind") or "typing"),
+                        )
+                        if _plan["retry"]:
+                            _new = 延后次数 + 1
+                            _until = _now + float(_plan["delay"])
+                            延迟待发.append({
+                                "item": item, "retries": _new,
+                                "first_defer_at": _first,
+                                "until": _until,
+                            })
+                            if gid:
+                                # 同组后续拆条统一等这个时间点，绝不抢跑
+                                本轮延后组[gid] = {"until": _until}
+                            log("⏸ 本条暂缓发送（第 %d 次延后｜累计 %.0fs｜%.0fs 后重试｜%s）：%s" % (
+                                _new, _now - _first, float(_plan["delay"]),
+                                res.get("defer_kind") or "typing",
+                                str(item.get("chat") or "")))
+                            continue
+                        log("⚠ 延后已超上限，放弃本条并告警（累计 %.0fs/%d 次｜%s）：%s" % (
+                            _now - _first, 延后次数 + 1,
+                            res.get("说") or res.get("defer_kind") or "延后",
+                            str(item.get("chat") or "")))
+                        _确认(item, False,
+                              "延后超时（累计 %.0fs，%d 次）：%s" % (
+                                  _now - _first, 延后次数 + 1,
+                                  res.get("说") or "打字/输入法/全屏护航"),
+                              gid)
+                        if gid:
+                            # 整组放弃：清掉已排队的尾巴，并跨轮记住，避免残句
+                            已放弃组[gid] = _now
+                            _keep = []
+                            for _e in 延迟待发:
+                                _egid = str((_e.get("item") or {}).get("groupId") or "").strip()
+                                if _egid == gid:
+                                    _确认(_e["item"], False,
+                                          "同组头条延后超时，放弃剩余", gid,
+                                          drop=True)
+                                else:
+                                    _keep.append(_e)
+                            延迟待发 = _keep
+                            失败组.add(gid)
                         continue
 
                     _确认(item, res.get("ok"), res.get("说", ""), gid)
@@ -2822,9 +3135,13 @@ def main():
         try:
             path = _保存语音(msg, username)
             if path:
-                文, 原因 = transcribe_voice(path, CFG)
+                # 语音接口留空时自动以 local 走本机离线 faster-whisper 听写；填了接口地址则走云端
+                vcfg = dict(CFG)
+                if not str(vcfg.get("语音接口") or "").strip():
+                    vcfg["语音接口"] = "local"
+                文, 原因 = transcribe_voice(path, vcfg)
                 if 文:
-                    log("语音转文字成功（%d 字）" % len(文))
+                    log("语音转文字成功（%d 字，通道=%s）" % (len(文), vcfg.get("语音接口")))
                 else:
                     log("语音转文字降级（%s）" % (原因 or "无结果"))
         except Exception:
@@ -2955,6 +3272,117 @@ def main():
             on_message(m2, listener, _重投=True)
         except Exception:
             log("视频解析结果投递失败：", traceback.format_exc(limit=2))
+
+    def _保存视频文件(msg, username, filename=""):
+        """微信视频文件附件（type=6 的 .mp4/.mov/.mkv 等）：先走 MediaDownloader.download_file，再兜底扫 msg/file。"""
+        if 媒体["导入失败"]:
+            return None
+        folder = os.path.join(INBOUND_DIR, "videos")
+        os.makedirs(folder, exist_ok=True)
+        local_id = int(msg.get("local_id") or 0)
+        fname = str(filename or "").strip()
+
+        def _扫微信文件目录():
+            if not fname:
+                return None
+            try:
+                acc_dir = getattr(db, "account_dir", "") or ""
+                fbase = os.path.join(acc_dir, "msg", "file") if acc_dir else ""
+                if not fbase or not os.path.isdir(fbase):
+                    return None
+                stem, ext = os.path.splitext(fname)
+                low_name = fname.lower()
+                low_ext = ext.lower()
+                cands = []
+                for froot, _, ffiles in os.walk(fbase):
+                    for fn in ffiles:
+                        if fn.lower() == low_name:
+                            cands.append(os.path.join(froot, fn))
+                            continue
+                        s2, e2 = os.path.splitext(fn)
+                        if low_ext and e2.lower() == low_ext:
+                            if s2 == stem or re.sub(r"\s*[\(（]\d+[\)）]$", "", s2) == stem:
+                                cands.append(os.path.join(froot, fn))
+                if not cands:
+                    return None
+                cands.sort(key=os.path.getmtime, reverse=True)
+                return cands[0]
+            except Exception:
+                return None
+
+        def _取一次():
+            try:
+                if 媒体["下载器"] is None:
+                    from wechatauto.media import MediaDownloader
+                    媒体["下载器"] = MediaDownloader(db)
+                if local_id and hasattr(媒体["下载器"], "download_file"):
+                    p = 媒体["下载器"].download_file(
+                        username, local_id, save_dir=folder, shard=msg.get("shard"),
+                    )
+                    if p and os.path.isdir(p):
+                        subs = sorted(
+                            [os.path.join(p, f) for f in os.listdir(p) if os.path.isfile(os.path.join(p, f))],
+                            key=os.path.getmtime, reverse=True,
+                        )
+                        p = subs[0] if subs else None
+                    if p and os.path.isfile(p) and os.path.getsize(p) > 0:
+                        return p
+            except Exception:
+                pass
+            return _扫微信文件目录()
+
+        path = _取一次()
+        if not path:
+            for _ in range(5):
+                time.sleep(2.0)
+                path = _取一次()
+                if path:
+                    break
+        return path
+
+    def _视频文件解析线程(msg, listener, card):
+        """后台解析微信视频文件附件（type=6 .mp4 等）：抽帧拼图 + 本机听写，失败退回普通文件卡片提示。"""
+        username = msg.get("username") or ""
+        fname = str((card or {}).get("title") or "视频文件").strip()
+        fallback = format_card_content(card) if isinstance(card, dict) else f"[文件] {fname}"
+        attach_img = ""
+        attach_type = ""
+        content = fallback
+        try:
+            vpath = _保存视频文件(msg, username, fname)
+            if vpath and os.path.isfile(vpath):
+                log("视频文件落盘：%s" % os.path.basename(vpath))
+                folder = os.path.join(INBOUND_DIR, "videos")
+                res = analyze_local_video(vpath, folder, enable_asr=True)
+                sheet = res.get("sheet_path") or ""
+                tr = str(res.get("transcript") or "").strip()
+                dur = int(round(float(res.get("duration_sec") or 0)))
+                head = f"[视频文件 {fname}（{dur}秒）]" if dur > 0 else f"[视频文件 {fname}]"
+                if sheet:
+                    attach_img = sheet
+                    attach_type = "视频画面拼图"
+                    log("视频文件抽帧拼图成功：%s" % os.path.basename(sheet))
+                if tr:
+                    content = f"{head}（已抽取关键帧拼图）\n视频里说：{tr}" if sheet else f"{head}\n视频里说：{tr}"
+                    log("视频文件本机听写成功（%d 字）" % len(tr))
+                elif sheet:
+                    note = str(res.get("note") or "").strip()
+                    tail = f"，{note}" if note else ""
+                    content = f"{head}（已抽取关键帧拼图{tail}）"
+            else:
+                log("视频文件暂未落盘，降级普通文件提示：%s" % fname)
+        except Exception:
+            log("视频文件解析线程出错（降级普通文件）：", traceback.format_exc(limit=2))
+        try:
+            m2 = dict(msg)
+            m2["type"] = "文本"
+            m2["content"] = content
+            if attach_img:
+                m2["_attach_image"] = attach_img
+                m2["_attach_image_type"] = attach_type or "图片"
+            on_message(m2, listener, _重投=True)
+        except Exception:
+            log("视频文件解析结果投递失败：", traceback.format_exc(limit=2))
 
     # ---------- 看图：老宿主自己看，新宿主交给它看 ----------
 
@@ -3393,6 +3821,7 @@ def main():
             语音meta = None
             视频待解析 = False
             视频meta = None
+            视频文件待解析 = None
             if _重投 and msg.get("_attach_image"):
                 引用图路径 = str(msg.get("_attach_image") or "")
                 图片类型 = str(msg.get("_attach_image_type") or "图片")
@@ -3449,6 +3878,8 @@ def main():
                     引用, 引用指纹 = 引用正文(raw)
                     if 卡片 and 卡片.get("kind") != "quote":
                         content = format_card_content(卡片)
+                        if not _重投 and is_video_file_card(卡片):
+                            视频文件待解析 = 卡片
                         if 卡片.get("kind") == "finder" and 卡片.get("cover_url"):
                             try:
                                 _fdir = os.path.join(INBOUND_DIR, "finder")
@@ -3580,6 +4011,14 @@ def main():
                 threading.Thread(
                     target=_视频解析线程,
                     args=(msg, listener, 视频meta or parse_video_meta(raw)),
+                    daemon=True,
+                ).start()
+                return
+
+            if 视频文件待解析:
+                threading.Thread(
+                    target=_视频文件解析线程,
+                    args=(msg, listener, 视频文件待解析),
                     daemon=True,
                 ).start()
                 return

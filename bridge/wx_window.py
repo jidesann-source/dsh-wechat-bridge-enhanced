@@ -26,7 +26,7 @@ import types
 import unicodedata
 from contextlib import nullcontext
 
-from wx_batch import match_popout_window, should_defer_for_user
+from wx_batch import match_popout_window
 
 __all__ = [
     "WECHAT_PROCESS_NAMES",
@@ -54,7 +54,17 @@ __all__ = [
     "get_idle_ms",
     "wait_for_user_idle",
     "wait_for_user_idle_strict",
+    "is_ime_candidate_window",
+    "detect_ime_active",
+    "has_typing_activity",
+    "should_defer_fastpath",
+    "draft_has_content",
+    "foreground_is_popout",
+    "popout_has_draft",
+    "window_belongs_to_wechat",
     "post_enter_background",
+    "is_fullscreen_rect",
+    "detect_fullscreen_app",
     "restrict_to_wechat_processes",
     "set_clipboard_text",
     "put_image_dib",
@@ -63,6 +73,53 @@ __all__ = [
 
 WECHAT_PROCESS_NAMES = ("weixin.exe", "wechat.exe")
 WECHAT_MAIN_TITLES = ("微信", "Weixin", "WeChat")
+
+# ---------------------------------------------------------------------------
+# 输入法 / 打字活跃联合门禁常量
+# ---------------------------------------------------------------------------
+GUI_INCOMPOSITION = 0x0040
+WM_IME_CONTROL = 0x0283
+IMC_GETOPENSTATUS = 0x0005
+GCS_COMPSTR = 0x0008
+SMTO_ABORTIFHUNG = 0x0002
+_IME_SEND_TIMEOUT_MS = 50
+
+# 系统输入法宿主：只在类名命中且尺寸确实像候选/组字悬浮窗时才认
+_IME_SYSTEM_PROCS = frozenset({"textinputhost.exe", "chsime.exe"})
+_IME_SYSTEM_CLASSES = frozenset({
+    "windows.ui.core.corewindow",
+    "microsoft.ui.content.desktopchildsitebridge",
+    "applicationframewindow",
+})
+# 专属输入法进程前缀（精确到输入法自身，避免误伤搜狗浏览器等）
+_IME_DEDICATED_PROC_PREFIXES = (
+    "sogoupy", "sogouinput", "sogoucloud", "sgtool",
+    "wetype", "qqpy", "baiduime", "baidupinyin",
+    "iflytek", "xunfei", "weasel",
+)
+# 专属输入法候选 / 组字窗类名（大小写不敏感前缀）
+_IME_EXPLICIT_CLASS_PREFIXES = (
+    "sopy_", "sogou_candidate", "sogoupy", "sogou_comp", "sogoucomp",
+    "sogoucandidate", "wetype", "qqpy", "baiduime", "baidupinyin",
+    "iflytek", "xunfei", "skime", "weasel",
+)
+# 输入法状态栏 / 设置 / 工具栏不是候选窗，绝不能因为常驻可见就永久误判
+_IME_STATUS_HINTS = (
+    "status", "toolbar", "tool_bar", "config", "setting", "menu",
+    "skin", "update", "install", "floatbar", "statusbar",
+)
+# 微信输入框常见 placeholder：不算主人草稿
+_DRAFT_PLACEHOLDERS = frozenset({
+    "输入消息", "输入", "发消息", "发送消息", "按住鼠标 语音输入文字",
+})
+# 候选 / 组字悬浮窗的合理尺寸上限：普通应用窗口 / 全屏一律排除
+_IME_MAX_WIDTH = 1200
+_IME_MAX_HEIGHT = 800
+_IME_MAX_AREA = 960000
+# 同一轮发送里 200ms 内复用检测结果，避免反复枚举全部顶层窗口
+_IME_CACHE_TTL = 0.2
+_IME_CACHE = {"ts": 0.0, "result": (False, "")}
+DWMWA_CLOAKED = 14
 
 _PID_CACHE = {"ts": 0.0, "pids": set(), "ttl": 5.0}
 
@@ -137,6 +194,438 @@ def _hwnd_belongs_to_wechat(hwnd, pids):
         # 查不到就放行：宁可多认一个窗口，也别把真微信挡在外面
         return True
     return pid in pids
+
+
+def _process_name_of_pid(pid):
+    """按 PID 查进程名；psutil 不可用时用 QueryFullProcessImageNameW 兜底。"""
+    try:
+        import psutil
+
+        return str(psutil.Process(int(pid)).name() or "")
+    except Exception:
+        pass
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenProcess.restype = wt.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wt.DWORD(len(buf))
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value or "")
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return ""
+
+
+def _window_pid(hwnd):
+    """取窗口 PID；取不到返回 0。"""
+    try:
+        import win32process
+
+        return int(win32process.GetWindowThreadProcessId(hwnd)[1] or 0)
+    except Exception:
+        pass
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        pid = wt.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(
+            wt.HWND(int(hwnd)), ctypes.byref(pid))
+        return int(pid.value or 0)
+    except Exception:
+        return 0
+
+
+def window_belongs_to_wechat(hwnd):
+    """严格判断窗口是否属于 Weixin.exe / WeChat.exe。
+
+    与 ``_hwnd_belongs_to_wechat`` 不同：查不到进程名时返回 False，
+    绝不因为「未知」就误认成微信 —— 还焦点前必须确认当前前台真是微信。
+    """
+    try:
+        handle = int(hwnd or 0)
+        if not handle:
+            return False
+        pid = _window_pid(handle)
+        if not pid:
+            return False
+        return is_wechat_process_name(_process_name_of_pid(pid))
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 输入法 / 打字活跃联合门禁
+# ---------------------------------------------------------------------------
+
+def _ime_rect_plausible(rect):
+    """候选 / 组字悬浮窗尺寸是否合理（普通应用大窗、全屏、屏外一律不认）。"""
+    try:
+        left, top, right, bottom = (int(v) for v in rect)
+    except Exception:
+        return False
+    width = right - left
+    height = bottom - top
+    if left <= -10000 or top <= -10000:
+        return False
+    if width <= 0 or height <= 0:
+        return False
+    if width > _IME_MAX_WIDTH or height > _IME_MAX_HEIGHT:
+        return False
+    return width * height <= _IME_MAX_AREA
+
+
+def is_ime_candidate_window(class_name, process_name, rect=None, visible=True,
+                            cloaked=False):
+    """纯函数：判断一个窗口是不是输入法候选 / 组字窗。
+
+    规则：
+      * 不可见 / 被 DWM cloak 的窗口永远不算；
+      * 给了 rect 就必须符合候选悬浮窗的尺寸特征（排除普通大窗 / 全屏 / 屏外）；
+      * 搜狗 / 微信输入法 / QQ 拼音 / 百度 / 讯飞 / 小狼毫的专属类名或进程名直接命中；
+      * ``TextInputHost.exe`` / ``ChsIME.exe`` 这类系统宿主必须同时命中
+        Windows 输入法宿主类名，且 rect 必须真实存在并足够小；
+      * 不再对任意进程的 ``"IME"`` / ``"MSCTFIME UI"`` 放行，避免 TSF 隐式窗口误判。
+    """
+    if not visible or cloaked:
+        return False
+    cls = str(class_name or "").strip()
+    cls_low = cls.casefold()
+    proc_low = os.path.basename(str(process_name or "").strip()).casefold()
+    if not cls_low and not proc_low:
+        return False
+    rect_ok = None
+    if rect is not None:
+        rect_ok = _ime_rect_plausible(rect)
+        if not rect_ok:
+            return False
+
+    explicit_proc = any(proc_low.startswith(p) for p in _IME_DEDICATED_PROC_PREFIXES)
+    explicit_class = any(cls_low.startswith(p) for p in _IME_EXPLICIT_CLASS_PREFIXES)
+    if any(hint in cls_low for hint in _IME_STATUS_HINTS):
+        # 状态栏 / 设置 / 皮肤 / 更新窗口常年可见，不能当成正在输入
+        return False
+    if explicit_class or explicit_proc:
+        return True
+
+    if proc_low in _IME_SYSTEM_PROCS:
+        # 系统宿主的类名很通用，必须同时命中 Windows 输入法宿主类名 + 小窗矩形
+        return rect_ok is True and cls_low in _IME_SYSTEM_CLASSES
+    return False
+
+
+def _ime_composition_length(imm32, focus_hwnd):
+    """只读查询当前输入法组合串长度；异常/无组合返回 0。"""
+    try:
+        hwnd = int(focus_hwnd or 0)
+        if not hwnd:
+            return 0
+        h_imc = imm32.ImmGetContext(hwnd)
+        if not h_imc:
+            return 0
+        try:
+            length = int(imm32.ImmGetCompositionStringW(h_imc, GCS_COMPSTR, None, 0))
+        finally:
+            try:
+                imm32.ImmReleaseContext(hwnd, h_imc)
+            except Exception:
+                pass
+        return max(0, length)
+    except Exception:
+        return 0
+
+
+def detect_ime_active(log=None):
+    """多信号只读检测输入法是否正在组合 / 选词，返回 ``(active, reason)``。
+
+    全程只读：绝不调用 SetForegroundWindow / AttachThreadInput / ShowWindow /
+    keybd_event 等会抢焦点或影响前台窗口的 API。异常保守返回 ``(False, "")``。
+
+    信号：
+      1. 前台线程 ``GetGUIThreadInfo`` 的 ``GUI_INCOMPOSITION``；
+      2. ``ImmGetDefaultIMEWnd`` + 50ms 超时的 ``SendMessageTimeoutW``
+         查 IME 开启状态，开启时再看组合串是否非空；
+      3. 枚举可见顶层窗口，命中 ``is_ime_candidate_window``。
+
+    注意：信号 2 里「输入法开着」本身不算活跃 —— 中文用户常年开着，
+    只有组合串非空才算正在打字，否则会造成永久误判。
+    """
+    log = log or _noop
+
+    def _cached(value):
+        try:
+            _IME_CACHE["ts"] = time.time()
+            _IME_CACHE["result"] = value
+        except Exception:
+            pass
+        return value
+
+    try:
+        if time.time() - float(_IME_CACHE.get("ts") or 0) < _IME_CACHE_TTL:
+            return _IME_CACHE.get("result") or (False, "")
+    except Exception:
+        pass
+
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.windll.user32
+
+        class GUITHREADINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wt.DWORD),
+                ("flags", wt.DWORD),
+                ("hwndActive", wt.HWND),
+                ("hwndFocus", wt.HWND),
+                ("hwndCapture", wt.HWND),
+                ("hwndMenuOwner", wt.HWND),
+                ("hwndMoveSize", wt.HWND),
+                ("hwndCaret", wt.HWND),
+                ("rcCaret", wt.RECT),
+            ]
+
+        try:
+            user32.GetForegroundWindow.restype = wt.HWND
+            user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wt.DWORD
+            user32.GetGUIThreadInfo.argtypes = [wt.DWORD, ctypes.POINTER(GUITHREADINFO)]
+            user32.GetGUIThreadInfo.restype = wt.BOOL
+        except Exception:
+            pass
+
+        fg = int(user32.GetForegroundWindow() or 0)
+        if not fg:
+            return _cached((False, ""))
+        focus = 0
+
+        # 信号 1：前台 GUI 线程正在 IME 组合
+        try:
+            pid = wt.DWORD()
+            tid = int(user32.GetWindowThreadProcessId(fg, ctypes.byref(pid)) or 0)
+            if tid:
+                info = GUITHREADINFO()
+                info.cbSize = ctypes.sizeof(info)
+                if user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+                    focus = int(info.hwndFocus or 0)
+                    if int(info.flags or 0) & GUI_INCOMPOSITION:
+                        return _cached((True, "输入法组合中（GUI_INCOMPOSITION）"))
+        except Exception:
+            focus = 0
+
+        # 信号 2：ImmGetDefaultIMEWnd + 安全超时；只有组合串非空才判活跃
+        if focus:
+            try:
+                imm32 = ctypes.windll.imm32
+                imm32.ImmGetDefaultIMEWnd.argtypes = [wt.HWND]
+                imm32.ImmGetDefaultIMEWnd.restype = wt.HWND
+                imm32.ImmGetContext.argtypes = [wt.HWND]
+                imm32.ImmGetContext.restype = wt.HANDLE
+                imm32.ImmGetCompositionStringW.argtypes = [
+                    wt.HANDLE, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+                ]
+                imm32.ImmGetCompositionStringW.restype = wt.LONG
+                imm32.ImmReleaseContext.argtypes = [wt.HWND, wt.HANDLE]
+                ime_wnd = int(imm32.ImmGetDefaultIMEWnd(focus) or 0)
+                if ime_wnd:
+                    user32.SendMessageTimeoutW.argtypes = [
+                        wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
+                        wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t),
+                    ]
+                    user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+                    opened = ctypes.c_size_t(0)
+                    sent = user32.SendMessageTimeoutW(
+                        ime_wnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0,
+                        SMTO_ABORTIFHUNG, _IME_SEND_TIMEOUT_MS,
+                        ctypes.byref(opened))
+                    if sent and int(opened.value or 0):
+                        if _ime_composition_length(imm32, focus) > 0:
+                            return _cached((
+                                True, "输入法组合串非空（ImmGetCompositionString）"))
+            except Exception:
+                pass
+
+        # 信号 3：枚举可见顶层窗，找候选 / 组字悬浮窗
+        try:
+            hits = []
+            proc_cache = {}
+            user32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(
+                wt.BOOL, wt.HWND, wt.LPARAM), wt.LPARAM]
+            user32.IsWindowVisible.argtypes = [wt.HWND]
+            user32.IsIconic.argtypes = [wt.HWND]
+            user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+            user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+            try:
+                dwmapi = ctypes.windll.dwmapi
+                dwmapi.DwmGetWindowAttribute.argtypes = [
+                    wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+                ]
+                dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+            except Exception:
+                dwmapi = None
+
+            def _enum_proc(hwnd, _lparam):
+                try:
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    # 最小化窗口不可能是正在显示的候选窗
+                    try:
+                        if user32.IsIconic(hwnd):
+                            return True
+                    except Exception:
+                        pass
+                    # Win11 的 TextInputHost 会留下 cloak 的隐身 CoreWindow
+                    if dwmapi is not None:
+                        try:
+                            cloaked = ctypes.c_int(0)
+                            ret = dwmapi.DwmGetWindowAttribute(
+                                hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked),
+                                ctypes.sizeof(cloaked))
+                            if ret == 0 and int(cloaked.value or 0) != 0:
+                                return True
+                        except Exception:
+                            pass
+                    rect = wt.RECT()
+                    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                    width = int(rect.right) - int(rect.left)
+                    height = int(rect.bottom) - int(rect.top)
+                    # 屏外 / 坐标异常 / 退化矩形直接跳过
+                    if int(rect.left) <= -10000 or int(rect.top) <= -10000:
+                        return True
+                    if width <= 0 or height <= 0:
+                        return True
+                    cls_buf = ctypes.create_unicode_buffer(256)
+                    user32.GetClassNameW(hwnd, cls_buf, 256)
+                    pid = _window_pid(hwnd)
+                    if pid not in proc_cache:
+                        proc_cache[pid] = _process_name_of_pid(pid) if pid else ""
+                    proc_name = proc_cache.get(pid, "")
+                    if is_ime_candidate_window(
+                            cls_buf.value, proc_name,
+                            (rect.left, rect.top, rect.right, rect.bottom), True):
+                        hits.append("%s/%s" % (proc_name or "?", cls_buf.value or "?"))
+                        return False
+                except Exception:
+                    return True
+                return True
+
+            callback = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)(_enum_proc)
+            user32.EnumWindows(callback, 0)
+            if hits:
+                return _cached((True, "IME 候选/组字窗：" + hits[0]))
+        except Exception:
+            pass
+        return _cached((False, ""))
+    except Exception as exc:
+        try:
+            log("IME 检测异常（按未激活放行）：", repr(exc))
+        except Exception:
+            pass
+        return _cached((False, ""))
+
+
+def has_typing_activity(idle_ms, ime_active, threshold_ms=4000):
+    """纯函数：输入法活跃或离上次键鼠输入不足 threshold_ms → 正在打字。"""
+    if ime_active:
+        return True, "输入法正在组合/选词"
+    try:
+        idle = int(idle_ms)
+    except Exception:
+        return False, ""
+    try:
+        threshold = max(0.0, float(threshold_ms))
+    except Exception:
+        threshold = 4000.0
+    if idle < threshold:
+        return True, "键鼠仍在活动（idle %dms < %.0fms）" % (idle, threshold)
+    return False, ""
+
+
+def should_defer_fastpath(ime_active, idle_ms, fg_is_wechat,
+                          fast_idle_ms=1500, wechat_idle_ms=4000):
+    """纯函数：快通道是否应让路（H1）。
+
+    规则：
+      1. IME 正在组合/选词 → 立刻延后；
+      2. 前台是微信且 idle < 4000ms → 延后（主人正在微信里活动）；
+      3. 前台是其他程序且 idle < 1500ms → 延后（只防连续猛打字的短间隙，
+         刷网页/看视频动鼠标的停顿通常 > 1.5s，不会卡满 180 秒）。
+    """
+    if ime_active:
+        return True, "输入法正在组合/选词"
+    try:
+        idle = float(idle_ms)
+    except Exception:
+        return False, ""
+    try:
+        fast = max(0.0, float(fast_idle_ms))
+    except Exception:
+        fast = 1500.0
+    try:
+        wechat = max(fast, float(wechat_idle_ms))
+    except Exception:
+        wechat = 4000.0
+    if fg_is_wechat and idle < wechat:
+        return True, "用户正在微信中活动（idle %dms < %.0fms）" % (idle, wechat)
+    if not fg_is_wechat and idle < fast:
+        return True, "前台连续猛打字（idle %dms < %.0fms）" % (idle, fast)
+    return False, ""
+
+
+def draft_has_content(value):
+    """纯函数：输入框值是否算「真实草稿」。
+
+    剥离零宽控制字符、空白，并忽略微信常见 placeholder 与「读不到」（None）。
+    """
+    if value is None:
+        return False
+    try:
+        text = re.sub(r"[\u200b-\u200f\ufeff\u2060]", "", str(value)).strip()
+    except Exception:
+        return False
+    if not text:
+        return False
+    return text not in _DRAFT_PLACEHOLDERS
+
+
+def foreground_is_popout(hwnd, foreground=None):
+    """当前前台是否正好是目标独立子窗；foreground 可注入便于单测。"""
+    try:
+        target = int(hwnd or 0)
+        if not target:
+            return False
+        if foreground is None:
+            import ctypes
+
+            foreground = ctypes.windll.user32.GetForegroundWindow()
+        return int(foreground or 0) == target
+    except Exception:
+        return False
+
+
+def popout_has_draft(edit):
+    """独立子窗输入框是否已有真实草稿；读不到值/placeholder/零宽字符均视为无。"""
+    try:
+        value = read_control_value(edit)
+    except Exception:
+        return False
+    return draft_has_content(value)
 
 
 def _window_area(hwnd):
@@ -369,10 +858,18 @@ def restore_window(snap, cfg=None, log=None):
             return
         if cfg.get("副屏常驻", True):
             sink_window(hwnd, log)
+            # 原本最小化的微信：沉底后继续保持最小化，绝不因 sink 露出脸
+            if snap.get("iconic"):
+                try:
+                    win32gui.ShowWindow(hwnd, 6)      # SW_MINIMIZE
+                except Exception:
+                    pass
             fg = snap.get("foreground")
             try:
                 current = ctypes.windll.user32.GetForegroundWindow()
-                if fg and fg != current and ctypes.windll.user32.IsWindow(fg):
+                # 只有当前前台仍是微信时才还焦点；主人已经切去别的窗口打字就绝不拽回来
+                if fg and fg != current and ctypes.windll.user32.IsWindow(fg) \
+                        and window_belongs_to_wechat(current):
                     ctypes.windll.user32.SetForegroundWindow(fg)
             except Exception:
                 pass
@@ -385,7 +882,8 @@ def restore_window(snap, cfg=None, log=None):
             return
         fg = snap.get("foreground")
         current = ctypes.windll.user32.GetForegroundWindow()
-        if fg and fg != current and ctypes.windll.user32.IsWindow(fg):
+        if fg and fg != current and ctypes.windll.user32.IsWindow(fg) \
+                and window_belongs_to_wechat(current):
             try:
                 ctypes.windll.user32.SetForegroundWindow(fg)
             except Exception:
@@ -601,7 +1099,16 @@ def read_control_value(edit):
 
 
 def clear_popout_input(edit):
-    """把独立子窗输入框清空；清不干净返回 False（宁可放弃也不发重）。"""
+    """把独立子窗输入框清空；读不到值/清不干净返回 False（宁可放弃也不发重）。
+
+    读不到内容时绝不 Ctrl+A/Delete 硬清 —— 无法区分主人草稿和残留，
+    直接放弃这一条更安全。
+    """
+    value = read_control_value(edit)
+    if value is None:
+        return False
+    if not draft_has_content(value):
+        return True
     try:
         pattern = edit.GetValuePattern()
         if pattern is not None:
@@ -610,7 +1117,9 @@ def clear_popout_input(edit):
         pass
     time.sleep(0.05)
     value = read_control_value(edit)
-    if value is not None and not value.strip():
+    if value is None:
+        return False
+    if not draft_has_content(value):
         return True
     keyboard_cleared = False
     try:
@@ -619,12 +1128,11 @@ def clear_popout_input(edit):
         keyboard_cleared = True
     except Exception:
         pass
-    if value is None:
-        # 读不到值就没法验证；键盘清空成功就继续，失败就宁可放弃
-        return keyboard_cleared
+    if not keyboard_cleared:
+        return False
     time.sleep(0.1)
     value = read_control_value(edit)
-    return value is None or not value.strip()
+    return value is not None and not draft_has_content(value)
 
 
 # ---------------------------------------------------------------------------
@@ -714,42 +1222,61 @@ def get_idle_ms():
 
 
 def wait_for_user_idle(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None,
-                       threshold_ms=1500, max_wait_sec=5.0):
+                       threshold_ms=1500, max_wait_sec=5.0, ime_fn=None):
     """用户正在用电脑时先避让，默认最多等 5 秒再动微信窗口。返回实际等待秒数。"""
     waited, _ = wait_for_user_idle_strict(
         cfg=cfg, log=log, idle_ms_fn=idle_ms_fn, sleep_fn=sleep_fn,
-        threshold_ms=threshold_ms, max_wait_sec=max_wait_sec,
+        threshold_ms=threshold_ms, max_wait_sec=max_wait_sec, ime_fn=ime_fn,
     )
     return waited
 
 
 def wait_for_user_idle_strict(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None,
-                              threshold_ms=2000, max_wait_sec=30.0):
+                              threshold_ms=4000, max_wait_sec=30.0, ime_fn=None):
     """严格避让：等用户停手 threshold_ms 毫秒，最多等 max_wait_sec 秒。
 
+    ``ime_fn`` 默认接 ``detect_ime_active``：只要它返回 True，即使键鼠 idle
+    已达标也绝不放行，继续等或由调用方延后重排。
+
     返回 ``(waited_sec, is_idle)``：
-      - ``is_idle=True``：用户已停手（或未开启避让），可以安全发消息；
-      - ``is_idle=False``：等满上限用户仍在持续打字/操作，调用方可选择延后重排而不硬抢焦点。
+      - ``is_idle=True``：用户已停手且输入法不在组合（或未开启避让），可以安全发消息；
+      - ``is_idle=False``：等满上限用户仍在持续打字/选词/操作，调用方应延后重排而不硬抢焦点。
     """
     log = log or _noop
     cfg = cfg if isinstance(cfg, dict) else {}
     if not cfg.get("用户活跃避让", True):
         return 0.0, True
     idle_fn = idle_ms_fn or get_idle_ms
+    ime_check = ime_fn or detect_ime_active
     sleeper = sleep_fn or time.sleep
     waited = 0.0
     reported = False
     while True:
+        ime_active = False
+        ime_reason = ""
+        try:
+            ime_result = ime_check()
+            if isinstance(ime_result, tuple):
+                ime_active = bool(ime_result[0])
+                ime_reason = str(ime_result[1] or "")
+            else:
+                ime_active = bool(ime_result)
+        except Exception:
+            ime_active = False
         try:
             idle = int(idle_fn())
         except Exception:
             idle = 10 ** 9
-        if idle >= float(threshold_ms):
+        if not ime_active and idle >= float(threshold_ms):
             return waited, True
-        if not should_defer_for_user(idle, waited, threshold_ms=threshold_ms, max_wait_sec=max_wait_sec):
+        if waited >= float(max_wait_sec):
             return waited, False
         if not reported:
-            log("⏸ 主人正在打字/用电脑，先避让等停手再发（最多 %.0f 秒）" % float(max_wait_sec))
+            if ime_active:
+                log("⏸ 输入法正在组合/选词（%s），先避让等停手再发（最多 %.0f 秒）" % (
+                    ime_reason or "IME", float(max_wait_sec)))
+            else:
+                log("⏸ 主人正在打字/用电脑，先避让等停手再发（最多 %.0f 秒）" % float(max_wait_sec))
             reported = True
         sleeper(0.5)
         waited += 0.5
@@ -787,6 +1314,105 @@ def post_enter_background(hwnd, edit=None):
         return ok1 and ok2
     except Exception:
         return False
+
+
+_FULLSCREEN_IGNORE_PROCS = frozenset({
+    "explorer.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "lockapp.exe",
+    "dwm.exe",
+    "weixin.exe",
+    "wechat.exe",
+})
+_FULLSCREEN_IGNORE_CLASSES = frozenset({
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+})
+
+
+def is_fullscreen_rect(win_rect, mon_rect, process_name="", class_name="", tolerance=6):
+    """纯函数：判断窗口矩形是否铺满所在显示器（排除桌面壳与微信自身）。
+
+    win_rect / mon_rect 为 (left, top, right, bottom) 四元组。
+    """
+    proc = str(process_name or "").strip().lower()
+    cls = str(class_name or "").strip()
+    if proc in _FULLSCREEN_IGNORE_PROCS or cls in _FULLSCREEN_IGNORE_CLASSES:
+        return False
+    try:
+        wl, wt, wr, wb = (int(v) for v in win_rect)
+        ml, mt, mr, mb = (int(v) for v in mon_rect)
+    except Exception:
+        return False
+    mw = mr - ml
+    mh = mb - mt
+    if mw <= 0 or mh <= 0:
+        return False
+    tol = max(0, int(tolerance))
+    return (
+        wl <= ml + tol
+        and wt <= mt + tol
+        and wr >= mr - tol
+        and wb >= mb - tol
+    )
+
+
+def detect_fullscreen_app(log=None):
+    """检测当前前台是否为全屏游戏或全屏应用。返回 ``(is_fullscreen, process_name)``。"""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        import win32gui
+        import win32process
+
+        user32 = ctypes.windll.user32
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd or not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            return False, ""
+        cls = str(win32gui.GetClassName(hwnd) or "")
+        win_rect = win32gui.GetWindowRect(hwnd)
+
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        proc_name = ""
+        try:
+            import psutil
+
+            proc_name = str(psutil.Process(int(pid)).name() or "")
+        except Exception:
+            proc_name = ""
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wt.DWORD),
+                ("rcMonitor", wt.RECT),
+                ("rcWork", wt.RECT),
+                ("dwFlags", wt.DWORD),
+            ]
+
+        MONITOR_DEFAULTTONEAREST = 2
+        hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return False, ""
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return False, ""
+        mon_rect = (
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+        )
+        is_fs = is_fullscreen_rect(win_rect, mon_rect, process_name=proc_name, class_name=cls)
+        return is_fs, (proc_name if is_fs else "")
+    except Exception as exc:
+        if log:
+            log("全屏检测异常（按非全屏放行）：", repr(exc))
+        return False, ""
 
 
 def restrict_to_wechat_processes(u, log=None):
@@ -949,12 +1575,19 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                            last_image_ts=None, has_new_image=None,
                            clipboard_guard=None, set_clipboard=None,
                            put_image_dib_fn=None, sleep=None,
-                           post_enter_fn=None, allow_focus_fallback=True):
+                           post_enter_fn=None, allow_focus_fallback=True,
+                           ime_active_fn=None, idle_ms_fn=None,
+                           typing_threshold_ms=None, foreground_fn=None,
+                           draft_fn=None):
     """直接给独立聊天子窗发文字/图，不切主窗会话。
 
     返回 ``{"ok", "说", "文字已发", "图已发"}``。文字走
     ``ValuePattern.SetValue`` 回读确认 → 回车；不可用才退回剪贴板保护粘贴。
     确认以调用方注入的查库回调为准。
+
+    纯后台模式（``allow_focus_fallback=False``）下，每次 SetValue 前都会检查
+    「目标子窗在前台 / 输入框已有草稿 / 输入法正在组合」，命中任一立即返回
+    ``{"ok": False, "defer": True, ...}``，绝不覆盖写入、绝不落回抢焦点路径。
 
     注入回调约定（都只针对本会话，避免把 chat 参数传来传去）：
       - ``split_text(text) -> [段]``
@@ -967,7 +1600,22 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
       - ``last_image_ts() -> float`` / ``has_new_image(since) -> bool``
       - ``clipboard_guard() -> contextmanager`` / ``set_clipboard(text) -> bool``
       - ``put_image_dib_fn(path) -> bool``
+      - ``ime_active_fn() -> (bool, str)`` / ``idle_ms_fn() -> int``
+      - ``foreground_fn(hwnd) -> bool`` / ``draft_fn(edit) -> bool``
     """
+    log = log or _noop
+    cfg = cfg if isinstance(cfg, dict) else {}
+    sleep = sleep or time.sleep
+    ime_check = ime_active_fn or detect_ime_active
+    idle_check = idle_ms_fn or get_idle_ms
+    fg_check = foreground_fn or foreground_is_popout
+    draft_check = draft_fn or popout_has_draft
+    try:
+        typing_threshold = float(
+            typing_threshold_ms if typing_threshold_ms is not None
+            else cfg.get("快通道打字保护毫秒", 4000))
+    except Exception:
+        typing_threshold = 4000.0
     log = log or _noop
     cfg = cfg if isinstance(cfg, dict) else {}
     sleep = sleep or time.sleep
@@ -1024,13 +1672,38 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
 
     temp_images = []
     prepared_images = []
-    previous_foreground = None
-    try:
-        import ctypes
 
-        previous_foreground = ctypes.windll.user32.GetForegroundWindow() or None
-    except Exception:
-        previous_foreground = None
+    def _ime_now():
+        try:
+            value = ime_check()
+            if isinstance(value, tuple):
+                return bool(value[0]), str(value[1] or "")
+            return bool(value), ""
+        except Exception:
+            return False, ""
+
+    def _fg_now():
+        try:
+            import ctypes
+
+            return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        except Exception:
+            return 0
+
+    def _idle_now():
+        try:
+            return int(idle_check())
+        except Exception:
+            return 10 ** 9
+
+    fg_before = _fg_now()
+    ime_before, ime_before_reason = _ime_now()
+    idle_before = _idle_now()
+    log("🔍 独立子窗遥测 前：fg=%s ime=%s idle=%sms%s" % (
+        fg_before, ime_before, idle_before,
+        ("（%s）" % ime_before_reason) if ime_before_reason else ""))
+
+    previous_foreground = fg_before or None
 
     def _restore_foreground_now():
         """按完发送键后立刻把焦点还给主人原来的窗口，不等查库落库完。"""
@@ -1038,11 +1711,57 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             import ctypes
 
             current = ctypes.windll.user32.GetForegroundWindow()
+            # 只有当前前台仍属于微信时才还焦点；主人已切去别的窗口就绝不拽回
             if previous_foreground and current != previous_foreground \
-                    and ctypes.windll.user32.IsWindow(previous_foreground):
+                    and ctypes.windll.user32.IsWindow(previous_foreground) \
+                    and window_belongs_to_wechat(current):
                 ctypes.windll.user32.SetForegroundWindow(previous_foreground)
         except Exception:
             pass
+
+    def _set_defer(kind, why):
+        result["ok"] = False
+        result["defer"] = True
+        result["defer_kind"] = kind
+        result["说"] = why
+        log("⏸ 独立子窗写入门禁命中（%s）：%s" % (kind, why))
+
+    # 本次调用里已经写入输入框的待发段原文（精确比对，绝不删空白误判）
+    _written = {"seg": ""}
+
+    def _background_guard(edit_ctrl, background):
+        """写入前检查；命中返回 (kind, 说明)，否则 None。
+
+        纯后台模式额外检查「目标子窗正在前台」；草稿与输入法组合无论哪种模式
+        都绝不覆盖写入。只有输入框内容精确等于「本次已写入待发段原文」时
+        才视为自身残留，允许清掉后重写；读不到内容时一律不冒险写入。
+        """
+        if background:
+            try:
+                if fg_check(hwnd):
+                    return "typing", "目标独立子窗正在前台，主人可能正在输入，延后发送"
+            except Exception:
+                pass
+        try:
+            has_draft = bool(draft_check(edit_ctrl))
+        except Exception:
+            has_draft = False
+        current = read_control_value(edit_ctrl)
+        if current is None:
+            return "typing", "读不到输入框内容，无法确认是否主人草稿，绝不冒险写入"
+        if has_draft or draft_has_content(current):
+            if bool(_written["seg"]) and current == _written["seg"]:
+                # 只清「本次确实由我们写入」的原文残留，绝不用删空白的 _norm
+                try:
+                    clear_popout_input(edit_ctrl)
+                except Exception:
+                    pass
+            else:
+                return "typing", "输入框已有非空草稿，绝不覆盖写入，延后发送"
+        active, why = _ime_now()
+        if active:
+            return "ime", "输入法正在组合/选词（%s），绝不写入，延后发送" % (why or "IME")
+        return None
 
     try:
         if not win32gui.IsWindow(hwnd):
@@ -1099,6 +1818,12 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             return result
 
         def _send_segment(seg):
+            # 0) 写入前最后一次联合门禁：命中直接 defer=True，
+            #    绝不 SetValue / PostMessage，也绝不落回抢焦点失败路径。
+            guarded = _background_guard(edit, not allow_focus_fallback)
+            if guarded:
+                _set_defer(*guarded)
+                return False
             # 1) UIA ValuePattern：不碰剪贴板、不动鼠标
             value_ok = False
             try:
@@ -1109,6 +1834,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     value = read_control_value(edit)
                     if value is not None and _norm(value) == _norm(seg):
                         value_ok = True
+                        _written["seg"] = seg
             except Exception as exc:
                 log("独立子窗 ValuePattern 不可用（转粘贴）：%r" % (exc,))
             if value_ok:
@@ -1161,6 +1887,11 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 result["need_focus"] = True
                 return False
             # 2) 剪贴板保护粘贴兜底
+            #    真正清框前再查一次：防止守卫通过后主人刚好开始输入/贴草稿
+            guarded = _background_guard(edit, not allow_focus_fallback)
+            if guarded:
+                _set_defer(*guarded)
+                return False
             if not clear_popout_input(edit):
                 log("⚠ 独立子窗输入框清不空，放弃这条以免发重")
                 return False
@@ -1170,6 +1901,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                         log("⚠ 独立子窗写剪贴板失败")
                         return False
                     sleep(0.1)
+                    _written["seg"] = seg
                     edit.SendKeys("{Ctrl}v{Enter}", waitTime=0.05)
                     # 等微信读完剪贴板再恢复主人的文本，免得粘成空
                     sleep(0.35)
@@ -1179,6 +1911,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             finally:
                 _restore_foreground_now()
             if wait_text_landed(seg, 6.0):
+                _written["seg"] = ""
                 return True
             try:
                 edit.SendKeys("{Enter}", waitTime=0.05)
@@ -1187,7 +1920,10 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 pass
             finally:
                 _restore_foreground_now()
-            return wait_text_landed(seg, 3.0)
+            if wait_text_landed(seg, 3.0):
+                _written["seg"] = ""
+                return True
+            return False
 
         if text:
             for segment in split_text(text):
@@ -1199,14 +1935,17 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     result["文字已发"] += 1
                     continue
                 if not _send_segment(segment):
-                    result["说"] = "文字没发出去"
+                    if not result.get("defer"):
+                        result["说"] = "文字没发出去"
                     return result
                 mark_sent(segment)
                 on_text_sent(segment)
                 result["文字已发"] += 1
                 sleep(0.25)
 
+        attempted_images = 0
         for path in images:
+            attempted_images += 1
             local = localize_image(path)
             if local and local != path:
                 temp_images.append(local)
@@ -1218,6 +1957,12 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 continue
             if prepared:
                 prepared_images.append(prepared)
+            # 每张图粘贴前都过写入门禁：主人草稿/输入法组合时绝不把草稿和图片一起发出去；
+            # 仅纯后台模式（allow_focus_fallback=False）额外拦截“目标窗在前台”
+            guarded = _background_guard(edit, not allow_focus_fallback)
+            if guarded:
+                _set_defer(*guarded)
+                return result
             before = last_image_ts()
             try:
                 with clipboard_guard():
@@ -1252,6 +1997,11 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             on_image_sent(local)
             sleep(0.25)
 
+        if images and attempted_images > 0 and int(result.get("图已发") or 0) == 0:
+            result["ok"] = False
+            result["说"] = "图片全部不可用"
+            return result
+
         result["ok"] = True
         result["说"] = "独立子窗已发（查库确认）"
         return result
@@ -1270,3 +2020,17 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         # 纯后台模式未碰过任何焦点，不做额外前台切换；否则兜底再还一次给主人原来的窗口
         if allow_focus_fallback:
             _restore_foreground_now()
+        # 发送后遥测：纯后台快通道若把微信顶到前台，必须留下明确现场
+        try:
+            fg_after = _fg_now()
+            ime_after, ime_after_reason = _ime_now()
+            idle_after = _idle_now()
+            log("🔍 独立子窗遥测 后：fg=%s ime=%s idle=%sms%s" % (
+                fg_after, ime_after, idle_after,
+                ("（%s）" % ime_after_reason) if ime_after_reason else ""))
+            if not allow_focus_fallback and fg_after != fg_before:
+                if fg_after == hwnd or window_belongs_to_wechat(fg_after):
+                    log("⚠ 纯后台快通道触发了前台变化：fg_before=%s → fg_after=%s（微信窗口）" % (
+                        fg_before, fg_after))
+        except Exception:
+            pass

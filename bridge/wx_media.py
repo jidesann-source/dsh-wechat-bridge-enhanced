@@ -936,8 +936,65 @@ def _convert_to_wav(path: str):
     return None
 
 
-def transcribe_voice(audio_path, cfg, http_post=None):
-    """可插拔语音转文字。
+_LOCAL_VOICE_ENDPOINTS = frozenset({"local", "offline", "whisper", "faster-whisper", "本地", "本机"})
+_VIDEO_FILE_EXTS = frozenset({".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"})
+
+
+def is_video_file_card(card) -> bool:
+    """判断 parse_appmsg_xml 返回的文件卡片是不是常见视频文件（如 .mp4/.mov/.mkv）。"""
+    if not isinstance(card, dict):
+        return False
+    if str(card.get("kind") or "").strip().lower() != "file":
+        return False
+    ext = str(card.get("file_ext") or "").strip().lower().lstrip(".")
+    if ext and ("." + ext) in _VIDEO_FILE_EXTS:
+        return True
+    title = str(card.get("title") or "").strip()
+    if title:
+        _, tail = os.path.splitext(title)
+        if tail.lower() in _VIDEO_FILE_EXTS:
+            return True
+    return False
+
+
+def transcribe_local_voice(
+    audio_path,
+    work_dir=None,
+    ffmpeg_bin=None,
+    asr_python=None,
+    asr_model=None,
+    asr_script=None,
+    max_seconds=120,
+    timeout=45.0,
+    runner=None,
+):
+    """使用本机离线 faster-whisper 听写微信语音条，返回 ``(text, "ok")`` 或 ``(None, reason)``。"""
+    path = _as_text(audio_path).strip()
+    if not path or not os.path.isfile(path):
+        return None, "音频文件不存在"
+    wd = work_dir or os.path.dirname(os.path.abspath(path))
+    py = asr_python or _DEFAULT_ASR_PYTHON
+    md = asr_model or _DEFAULT_ASR_MODEL
+    sc = asr_script or _DEFAULT_ASR_SCRIPT
+    ff = ffmpeg_bin or shutil.which("ffmpeg") or "ffmpeg"
+    text, note = transcribe_local_video_audio(
+        path,
+        wd,
+        ffmpeg_bin=ff,
+        asr_python=py,
+        asr_model=md,
+        asr_script=sc,
+        max_seconds=max_seconds,
+        timeout=timeout,
+        runner=runner,
+    )
+    if text:
+        return text, "ok"
+    return None, note or "本机听写无结果"
+
+
+def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None):
+    """可插拔语音转文字（支持云端 OpenAI 兼容 STT，或 endpoint=local 走本机离线 faster-whisper）。
 
     返回 `(识别文本, "ok")` 或 `(None, 错误原因)`。任何未启用 / 没文件都会
     立即返回 `(None, "未启用或无文件")`，调用方直接使用 parse_voice_meta 的
@@ -959,6 +1016,13 @@ def transcribe_voice(audio_path, cfg, http_post=None):
             return None, "未启用或无文件"
     except OSError:
         return None, "未启用或无文件"
+
+    if endpoint.strip().lower() in _LOCAL_VOICE_ENDPOINTS:
+        fn = local_fn if callable(local_fn) else transcribe_local_voice
+        try:
+            return fn(path)
+        except Exception as exc:
+            return None, "本机听写异常: %s" % exc
 
     temp_path = None
     try:
@@ -1212,6 +1276,7 @@ def _resolve_default_asr_paths():
     script = os.environ.get("DSH_ASR_SCRIPT") or ""
     if not script:
         for cand in (
+            os.path.join(dsh_home, "wechat-bridge-runtime", "asr.py"),
             os.path.join(home, "Documents", "deepseek-harness", "default-workspace", "fish-watch", "lib", "asr.py"),
             os.path.join(dsh_home, "fish-watch", "lib", "asr.py"),
         ):

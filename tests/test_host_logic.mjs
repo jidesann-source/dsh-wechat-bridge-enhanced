@@ -1026,8 +1026,44 @@ test('isAllowedForeignTool：外人轮仅放行 wx_say / 公众号 / B 站只读
 test('buildMediaToolHint：仅在含公众号或 B 站链接时给提示，普通聊天零开销', () => {
   assert.equal(buildMediaToolHint('晚上吃啥'), '')
   assert.match(buildMediaToolHint('看这个 https://mp.weixin.qq.com/s/abc123'), /wx_read_article/)
-  assert.match(buildMediaToolHint('看视频 https://b23.tv/wY9NCzx'), /her_transcript/)
+  // 默认（bili_humanism_*）
+  assert.match(buildMediaToolHint('看视频 https://b23.tv/wY9NCzx'), /bili_humanism_read/)
   assert.match(buildMediaToolHint('BV1ds11zQEJo 太乐了'), /不要用 bili_watch/)
+  // 旧版 her_* 工具
+  assert.match(buildMediaToolHint('看视频 https://b23.tv/wY9NCzx', { biliTool: 'her' }), /her_transcript/)
+  // 没装看片工具：不提示 B 站，但公众号提示不受影响
+  assert.equal(buildMediaToolHint('BV1ds11zQEJo', { biliTool: false }), '')
+  assert.equal(buildMediaToolHint('BV1ds11zQEJo', { hasBiliWatch: false }), '')
+  assert.match(buildMediaToolHint('BV1ds11zQEJo https://mp.weixin.qq.com/s/x', { biliTool: false }), /wx_read_article/)
+})
+
+test('readGroupMemoryExcerpt：按日期取最近几天精华并限长', () => {
+  const { readGroupMemoryExcerpt } = 宿主逻辑
+  assert.equal(readGroupMemoryExcerpt(''), '')
+  assert.equal(readGroupMemoryExcerpt('# 标题\n没有日期段'), '')
+  const md = [
+    '# 示例群A',
+    '## 2026-11-25',
+    '- 第一天',
+    '## 2026-11-27',
+    '- 第三天',
+    '<!-- 注释 -->',
+    '## 2026-11-26',
+    '- 第二天',
+    '## 2026-11-28',
+  ].join('\n')
+  const got = readGroupMemoryExcerpt(md, 2, 900)
+  assert.equal(got, '[2026-11-26]\n- 第二天\n\n[2026-11-27]\n- 第三天')
+  const long = '## 2026-11-30\n' + Array.from({ length: 80 }, (_, i) => `- 条目${i} ${'很长'.repeat(5)}`).join('\n')
+  const cut = readGroupMemoryExcerpt(long, 5, 200)
+  assert.ok(cut.startsWith('…\n'))
+  assert.ok(cut.length <= 202)
+  assert.match(cut, /条目79/)
+})
+
+test('normalizeConfig：全屏护航默认开、能被关掉', () => {
+  assert.equal(normalizeConfig({}, { ...默认配置, 全屏护航: true }).全屏护航, true)
+  assert.equal(normalizeConfig({ 全屏护航: false }, { ...默认配置, 全屏护航: true }).全屏护航, false)
 })
 
 test('shouldAutoRotateSession：群聊/私聊阈值、关闭、报错不换与冷却防抖', () => {
@@ -1228,4 +1264,47 @@ test('upsertPersonProfile：新发言到达时保留已有 summarizedAt 冷却�
   tbl = upsertPersonProfile(tbl, 'wxid_demo_a', { name: '群友甲' }, t1)
   assert.equal(tbl.wxid_demo_a.summarizedAt, t0)
   assert.equal(tbl.wxid_demo_a.count, 2)
+})
+
+test('shouldInjectProfileHint：同一会话里同一人连续发言只注入一次，变了 / 隔久了才重发', () => {
+  const { shouldInjectProfileHint } = 宿主逻辑
+  const t0 = 1_700_000_000_000
+  const 画像 = '（熟人画像：群友甲｜标签：爱发猫图）'
+
+  // 首次：注入
+  const a = shouldInjectProfileHint(null, 画像, { turn: 1, now: t0 })
+  assert.equal(a.inject, true)
+  assert.equal(a.reason, 'first')
+
+  // 紧接着几轮：不重复
+  const b = shouldInjectProfileHint(a.next, 画像, { turn: 2, now: t0 + 60_000 })
+  assert.equal(b.inject, false)
+  assert.equal(b.reason, 'recent')
+  assert.equal(b.next, a.next)
+
+  // 画像内容变了：立即重发
+  const c = shouldInjectProfileHint(a.next, '（熟人画像：群友甲｜标签：爱发猫图、夜猫子）', { turn: 3, now: t0 + 120_000 })
+  assert.equal(c.inject, true)
+  assert.equal(c.reason, 'changed')
+
+  // 隔满 20 轮：补发
+  const d = shouldInjectProfileHint(a.next, 画像, { turn: 21, now: t0 + 5 * 60_000 })
+  assert.equal(d.inject, true)
+  assert.equal(d.reason, 'turns')
+
+  // 隔满 60 分钟：补发
+  const e = shouldInjectProfileHint(a.next, 画像, { turn: 5, now: t0 + 60 * 60_000 })
+  assert.equal(e.inject, true)
+  assert.equal(e.reason, 'time')
+
+  // 自定义间隔
+  assert.equal(shouldInjectProfileHint(a.next, 画像, { turn: 4, now: t0, everyTurns: 3 }).inject, true)
+
+  // 空画像：不注入，也不冲掉旧记录
+  const f = shouldInjectProfileHint(a.next, '', { turn: 9, now: t0 })
+  assert.equal(f.inject, false)
+  assert.equal(f.next, a.next)
+
+  // 计数回退（进程重启 / 会话轮换后状态异常）：保守重发
+  assert.equal(shouldInjectProfileHint({ hint: 画像, turn: 50, at: t0 }, 画像, { turn: 1, now: t0 }).inject, true)
 })

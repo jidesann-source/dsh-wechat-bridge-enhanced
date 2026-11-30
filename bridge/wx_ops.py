@@ -21,9 +21,16 @@ __all__ = [
     "cleanup_old_files",
     "calc_typing_delay",
     "calc_reply_pacing_delay",
+    "calc_defer_retry",
     "HealthTracker",
     "notify_windows",
 ]
+
+# 因打字 / 输入法 / 全屏护航延后的渐进退避：3s → 4s → 5s → 6s → 8s 封顶。
+# 默认最多等 180 秒 / 30 次；只有超过上限才放弃，绝不 3 次就丢消息。
+DEFER_BACKOFF_SEC = (3.0, 4.0, 5.0, 6.0, 8.0)
+DEFER_MAX_WAIT_SEC = 180.0
+DEFER_MAX_ATTEMPTS = 30
 
 # 微信实时库 / 桥接水位文件：不管多老都不许自动删
 _PROTECTED_SUFFIXES = (
@@ -205,6 +212,60 @@ def calc_reply_pacing_delay(text, jitter=0.0):
     except Exception:
         j = 0.0
     return round(float(max(0.8, base * (1.0 + j))), 2)
+
+
+def calc_defer_retry(attempt, elapsed_sec, reason="",
+                     max_wait_sec=DEFER_MAX_WAIT_SEC,
+                     max_attempts=DEFER_MAX_ATTEMPTS):
+    """纯函数：因打字/输入法/全屏护航延后时的渐进退避决策。
+
+    ``attempt`` 为「本次将是第几次延后」（从 1 开始），``elapsed_sec`` 为从
+    第一次延后到现在的累计秒数。返回::
+
+        {"retry": bool, "give_up": bool, "delay": float,
+         "attempt": int, "elapsed": float, "reason": str, "说": str}
+
+    退避 3s → 4s → 5s → 6s → 8s 封顶；只有累计等待达到 ``max_wait_sec``
+    （默认 180s）或次数超过 ``max_attempts``（默认 30）才放弃。若剩余时间
+    不足一个退避档位，则把 delay 截到剩余秒数，下一轮再判超时。
+    """
+    try:
+        n = max(1, int(attempt))
+    except Exception:
+        n = 1
+    try:
+        elapsed = max(0.0, float(elapsed_sec))
+    except Exception:
+        elapsed = 0.0
+    try:
+        max_wait = max(0.0, float(max_wait_sec))
+    except Exception:
+        max_wait = DEFER_MAX_WAIT_SEC
+    try:
+        max_tries = max(1, int(max_attempts))
+    except Exception:
+        max_tries = DEFER_MAX_ATTEMPTS
+    why = str(reason or "typing")
+
+    def _give_up(message):
+        return {
+            "retry": False, "give_up": True, "delay": 0.0,
+            "attempt": n, "elapsed": round(elapsed, 2),
+            "reason": why, "说": message,
+        }
+
+    if n > max_tries:
+        return _give_up("延后次数已达上限（%d 次）" % max_tries)
+    remaining = max_wait - elapsed
+    if remaining <= 0:
+        return _give_up("累计延后已达上限（%.0f 秒）" % max_wait)
+    delay = DEFER_BACKOFF_SEC[min(n - 1, len(DEFER_BACKOFF_SEC) - 1)]
+    delay = round(float(min(delay, remaining)), 2)
+    return {
+        "retry": True, "give_up": False, "delay": delay,
+        "attempt": n, "elapsed": round(elapsed, 2),
+        "reason": why, "说": "第 %d 次延后，%.1f 秒后重试" % (n, delay),
+    }
 
 
 def _local_date(ts):

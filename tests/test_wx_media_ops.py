@@ -1149,6 +1149,7 @@ def test_wx_window_wait_for_user_idle_strict_idle_and_timeout():
         {"用户活跃避让": True},
         idle_ms_fn=lambda: next(vals),
         sleep_fn=lambda s: sleeps.append(s),
+        ime_fn=lambda: (False, ""),
         threshold_ms=2000,
         max_wait_sec=30.0,
     )
@@ -1159,6 +1160,7 @@ def test_wx_window_wait_for_user_idle_strict_idle_and_timeout():
         {"用户活跃避让": True},
         idle_ms_fn=lambda: 200,
         sleep_fn=lambda s: sleeps2.append(s),
+        ime_fn=lambda: (False, ""),
         threshold_ms=2000,
         max_wait_sec=30.0,
     )
@@ -1234,6 +1236,9 @@ def test_wx_window_send_via_popout_background_post_enter_zero_focus():
             wait_text_landed=lambda _seg, _t: True,
             sleep=lambda _s: None,
             post_enter_fn=fake_post_enter,
+            ime_active_fn=lambda: (False, ""),
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
         )
     assert res["ok"] is True
     assert bg_calls == [777]
@@ -1254,6 +1259,9 @@ def test_wx_window_send_via_popout_background_post_enter_zero_focus():
             sleep=lambda _s: None,
             post_enter_fn=lambda _h, _e: False,
             allow_focus_fallback=False,
+            ime_active_fn=lambda: (False, ""),
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
         )
     assert res_no_focus["ok"] is False
     assert res_no_focus["need_focus"] is True
@@ -1387,6 +1395,8 @@ def test_wx_window_send_via_popout_valuepattern_and_hooks():
             mark_sent=lambda seg: None,
             on_text_sent=lambda seg: sent.append(seg),
             sleep=lambda _sec: None,
+            ime_active_fn=lambda: (False, ""),
+            draft_fn=lambda _e: False,
         )
     assert result["ok"] is True
     assert result["文字已发"] == 2
@@ -1555,6 +1565,593 @@ def test_transcribe_local_video_audio_and_analyze_flow():
 # ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
+
+def test_is_video_file_card():
+    assert wx_media.is_video_file_card({"kind": "file", "title": "a.MP4"}) is True
+    assert wx_media.is_video_file_card({"kind": "file", "file_ext": "mkv", "title": "x"}) is True
+    assert wx_media.is_video_file_card({"kind": "file", "title": "报告.pdf"}) is False
+    assert wx_media.is_video_file_card({"kind": "link", "title": "a.mp4"}) is False
+    assert wx_media.is_video_file_card(None) is False
+
+
+def test_transcribe_voice_local_endpoint():
+    with tempfile.TemporaryDirectory() as d:
+        p = _write(os.path.join(d, "v.silk"), b"abc")
+        cfg = {"语音转文字": True, "语音接口": "local"}
+        got = wx_media.transcribe_voice(p, cfg, local_fn=lambda path: ("你好", "ok"))
+        assert got == ("你好", "ok")
+        cfg2 = {"语音转文字": True, "语音接口": " 本机 "}
+        got2 = wx_media.transcribe_voice(p, cfg2, local_fn=lambda path: (None, "无结果"))
+        assert got2 == (None, "无结果")
+
+        def boom(path):
+            raise RuntimeError("炸了")
+
+        t, why = wx_media.transcribe_voice(p, cfg, local_fn=boom)
+        assert t is None and "本机听写异常" in why
+        # 本地听写函数不存在的音频
+        assert wx_media.transcribe_local_voice(os.path.join(d, "nope.wav")) == (None, "音频文件不存在")
+
+
+def test_default_asr_paths_are_portable():
+    # 发布版不能写死某台机器的用户目录
+    src = Path(wx_media.__file__).read_text(encoding="utf-8")
+    assert 'r"C:\\Users\\' not in src
+    assert "_resolve_default_asr_paths()" in src
+
+
+def test_is_fullscreen_rect():
+    mon = (0, 0, 2560, 1440)
+    assert wx_window.is_fullscreen_rect((0, 0, 2560, 1440), mon, "game.exe") is True
+    assert wx_window.is_fullscreen_rect((-3, -3, 2563, 1443), mon, "game.exe") is True
+    assert wx_window.is_fullscreen_rect((0, 0, 2560, 1400), mon, "chrome.exe") is False
+    assert wx_window.is_fullscreen_rect((0, 0, 2560, 1440), mon, "explorer.exe") is False
+    assert wx_window.is_fullscreen_rect((0, 0, 2560, 1440), mon, "Weixin.exe") is False
+    assert wx_window.is_fullscreen_rect((0, 0, 2560, 1440), mon, "", "WorkerW") is False
+    assert wx_window.is_fullscreen_rect((-2560, 0, 0, 1440), (-2560, 0, 0, 1440), "game.exe") is True
+    assert wx_window.is_fullscreen_rect("坏", mon) is False
+    assert wx_window.is_fullscreen_rect((0, 0, 1, 1), (0, 0, 0, 0)) is False
+
+
+# ---------------------------------------------------------------------------
+# IME 防打断门禁 / 写入门禁 / 延后退避
+# ---------------------------------------------------------------------------
+
+def test_wx_window_is_ime_candidate_window_common_imes():
+    # 微软拼音（TextInputHost / ChsIME）只在小型悬浮窗类名 + 合理尺寸时命中
+    assert wx_window.is_ime_candidate_window(
+        "Windows.UI.Core.CoreWindow", "TextInputHost.exe", (100, 100, 520, 260)) is True
+    assert wx_window.is_ime_candidate_window(
+        "Microsoft.UI.Content.DesktopChildSiteBridge", "TextInputHost.exe",
+        (300, 200, 900, 520)) is True
+    assert wx_window.is_ime_candidate_window(
+        "ApplicationFrameWindow", "ChsIME.exe", (50, 50, 450, 300)) is True
+    # 搜狗 / 微信输入法 / QQ 拼音 / 小狼毫
+    assert wx_window.is_ime_candidate_window(
+        "SoPY_Comp", "SogouPY.exe", (10, 10, 300, 200)) is True
+    assert wx_window.is_ime_candidate_window(
+        "Sogou_Candidate", "SogouInput.exe", (10, 10, 300, 200)) is True
+    assert wx_window.is_ime_candidate_window(
+        "WeTypeCandidate", "WeType.exe", (10, 10, 260, 180)) is True
+    assert wx_window.is_ime_candidate_window(
+        "QQPYCandidate", "QQPY.exe", (10, 10, 260, 180)) is True
+    assert wx_window.is_ime_candidate_window(
+        "WeaselPanel", "WeaselServer.exe", (10, 10, 260, 180)) is True
+    # 专属类名即使没给 rect 也能认；系统宿主没 rect 则保守不认
+    assert wx_window.is_ime_candidate_window("SoPY_Comp", "SogouPY.exe", None) is True
+    assert wx_window.is_ime_candidate_window(
+        "Windows.UI.Core.CoreWindow", "TextInputHost.exe", None) is False
+
+
+def test_wx_window_is_ime_candidate_window_no_false_positives():
+    # 全屏 / 普通大窗口 / 隐藏窗口 / 普通应用进程都不算
+    assert wx_window.is_ime_candidate_window(
+        "Windows.UI.Core.CoreWindow", "TextInputHost.exe", (0, 0, 2560, 1440)) is False
+    assert wx_window.is_ime_candidate_window(
+        "SoPY_Comp", "SogouPY.exe", (0, 0, 1920, 1080)) is False
+    assert wx_window.is_ime_candidate_window(
+        "Windows.UI.Core.CoreWindow", "TextInputHost.exe", (100, 100, 520, 260),
+        visible=False) is False
+    assert wx_window.is_ime_candidate_window(
+        "Chrome_WidgetWin_1", "chrome.exe", (0, 0, 1600, 900)) is False
+    assert wx_window.is_ime_candidate_window(
+        "ApplicationFrameWindow", "ApplicationFrameHost.exe", (0, 0, 800, 600)) is False
+    assert wx_window.is_ime_candidate_window(
+        "IME", "powershell.exe", (10, 10, 200, 40)) is False
+    assert wx_window.is_ime_candidate_window(
+        "Windows.UI.Core.CoreWindow", "TextInputHost.exe", (10, 10, 10, 10)) is False
+    # Win11 cloak / 屏外 / 搜狗浏览器进程
+    assert wx_window.is_ime_candidate_window(
+        "Windows.UI.Core.CoreWindow", "TextInputHost.exe", (100, 100, 520, 260),
+        cloaked=True) is False
+    assert wx_window.is_ime_candidate_window(
+        "Windows.UI.Core.CoreWindow", "TextInputHost.exe",
+        (-32000, -32000, -31600, -31700)) is False
+    assert wx_window.is_ime_candidate_window(
+        "SogouExplorerMainWnd", "sogouexplorer.exe", (10, 10, 300, 200)) is False
+    # 输入法常驻状态栏不是候选窗，不能永久误判
+    assert wx_window.is_ime_candidate_window(
+        "Sogou_Status", "SogouPY.exe", (0, 0, 200, 30)) is False
+    assert wx_window.is_ime_candidate_window(
+        "WeTypeStatus", "WeType.exe", (0, 0, 200, 30)) is False
+    assert wx_window.is_ime_candidate_window("", "", None) is False
+
+
+def test_wx_window_should_defer_fastpath():
+    # 非微信前台动鼠标 2 秒：放行；连续猛打字 1 秒：暂缓
+    assert wx_window.should_defer_fastpath(False, 2000, False) == (False, "")
+    active, why = wx_window.should_defer_fastpath(False, 1000, False)
+    assert active is True and "猛打字" in why
+    # 输入法活跃：无论 idle 多大都让路
+    assert wx_window.should_defer_fastpath(True, 99999, False)[0] is True
+    # 前台是微信：3 秒仍暂缓，超过 4 秒放行
+    assert wx_window.should_defer_fastpath(False, 3000, True)[0] is True
+    assert wx_window.should_defer_fastpath(False, 4500, True)[0] is False
+    # 自定义阈值与非法 idle
+    assert wx_window.should_defer_fastpath(
+        False, 1499, False, fast_idle_ms=1500)[0] is True
+    assert wx_window.should_defer_fastpath(False, "坏", False) == (False, "")
+
+
+def test_wx_window_has_typing_activity():
+    assert wx_window.has_typing_activity(99999, True) == (True, "输入法正在组合/选词")
+    active, why = wx_window.has_typing_activity(3999, False, threshold_ms=4000)
+    assert active is True and "idle" in why
+    assert wx_window.has_typing_activity(4000, False, threshold_ms=4000) == (False, "")
+    assert wx_window.has_typing_activity(99999, False) == (False, "")
+    assert wx_window.has_typing_activity("坏", False) == (False, "")
+
+
+def test_wx_window_wait_for_user_idle_strict_ime_blocks_even_when_idle():
+    sleeps = []
+    waited, is_idle = wx_window.wait_for_user_idle_strict(
+        {"用户活跃避让": True},
+        idle_ms_fn=lambda: 99999,
+        sleep_fn=lambda s: sleeps.append(s),
+        ime_fn=lambda: (True, "输入法组合"),
+        threshold_ms=4000,
+        max_wait_sec=1.0,
+    )
+    assert is_idle is False and waited == 1.0 and len(sleeps) == 2
+
+    seq = iter([True, True, False])
+    sleeps2 = []
+    waited2, is_idle2 = wx_window.wait_for_user_idle_strict(
+        {"用户活跃避让": True},
+        idle_ms_fn=lambda: 99999,
+        sleep_fn=lambda s: sleeps2.append(s),
+        ime_fn=lambda: (next(seq), "输入法组合"),
+        threshold_ms=4000,
+        max_wait_sec=30.0,
+    )
+    assert is_idle2 is True and waited2 == 1.0 and len(sleeps2) == 2
+
+
+def test_wx_window_foreground_is_popout_and_draft():
+    assert wx_window.foreground_is_popout(7, foreground=7) is True
+    assert wx_window.foreground_is_popout(7, foreground=8) is False
+    assert wx_window.foreground_is_popout(0, foreground=0) is False
+
+    class FakeVP:
+        def __init__(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        def __init__(self, value):
+            self.value = value
+
+        def GetValuePattern(self):
+            return FakeVP(self.value)
+
+    assert wx_window.popout_has_draft(FakeEdit("")) is False
+    assert wx_window.popout_has_draft(FakeEdit("   ")) is False
+    assert wx_window.popout_has_draft(FakeEdit("\u200b\u200c\ufeff")) is False
+    assert wx_window.popout_has_draft(FakeEdit("输入消息")) is False
+    assert wx_window.popout_has_draft(FakeEdit("在吗")) is True
+
+    class NoneEdit:
+        def GetValuePattern(self):
+            return None
+
+    assert wx_window.popout_has_draft(NoneEdit()) is False
+    assert wx_window.draft_has_content(None) is False
+    assert wx_window.draft_has_content("\u200b") is False
+    assert wx_window.draft_has_content("输入消息") is False
+    assert wx_window.draft_has_content("在吗") is True
+    assert wx_window.popout_has_draft(object()) is False
+
+
+def test_wx_window_send_via_popout_background_guard_defers_without_writes():
+    import types
+
+    class FakeVP:
+        def __init__(self, value=""):
+            self.Value = value
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self, value=""):
+            self.pattern = FakeVP(value)
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, edit):
+            self._edit = edit
+
+        def EditControl(self, AutomationId=None):
+            return self._edit if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+        def IsWindow(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, _hwnd):
+            raise AssertionError("纯后台门禁不该抢前台")
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=FakeUser32()))
+    fake_win32con = types.SimpleNamespace(SW_SHOWNOACTIVATE=4)
+    fake_win32gui = types.SimpleNamespace(
+        IsWindow=lambda _h: True,
+        IsIconic=lambda _h: False,
+        IsWindowVisible=lambda _h: True,
+        GetWindowText=lambda _h: "示例测试群",
+        ShowWindow=lambda *_a: None,
+    )
+
+    def _run(initial, ime_active, fg_active, draft_active):
+        edit = FakeEdit(initial)
+        root = FakeRoot(edit)
+        post_calls = []
+        fake_auto = types.SimpleNamespace(ControlFromHandle=lambda _h: root)
+        with mock.patch.dict(sys.modules, {
+            "uiautomation": fake_auto,
+            "win32con": fake_win32con,
+            "win32gui": fake_win32gui,
+            "ctypes": fake_ctypes,
+        }):
+            res = wx_window.send_via_popout_window(
+                {"hwnd": 777, "title": "示例测试群",
+                 "class_name": "mmui::ChatSingleWindow"},
+                "门禁测试正文", [], "示例测试群", "",
+                allow_focus_fallback=False,
+                split_text=lambda _text: ["门禁测试正文"],
+                wait_text_landed=lambda _seg, _t: True,
+                sleep=lambda _s: None,
+                log=lambda *_a: None,
+                ime_active_fn=lambda: (ime_active, "测试输入法组合"),
+                foreground_fn=lambda _h: fg_active,
+                draft_fn=lambda _e: draft_active,
+                post_enter_fn=lambda h, _e: post_calls.append(h) or True,
+            )
+        return res, edit, post_calls
+
+    # 目标子窗在前台
+    res, edit, posts = _run("", False, True, False)
+    assert res["ok"] is False and res.get("defer") is True
+    assert res.get("defer_kind") == "typing"
+    assert edit.pattern.Value == "" and posts == []
+
+    # 输入框已有主人草稿：绝不覆盖
+    res, edit, posts = _run("主人正在写的草稿", False, False, True)
+    assert res["ok"] is False and res.get("defer") is True
+    assert edit.pattern.Value == "主人正在写的草稿" and posts == []
+
+    # 输入法仍在组合：即使子窗不在前台也延后
+    res, edit, posts = _run("", True, False, False)
+    assert res["ok"] is False and res.get("defer") is True
+    assert res.get("defer_kind") == "ime"
+    assert edit.pattern.Value == "" and posts == []
+
+
+def test_wx_window_restore_window_never_yanks_user_back():
+    import types
+
+    calls = []
+
+    class FakeUser32:
+        current = 0
+
+        def GetForegroundWindow(self):
+            return self.current
+
+        def IsWindow(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, hwnd):
+            calls.append(hwnd)
+
+    user32 = FakeUser32()
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=user32))
+
+    class FakeWin32Gui:
+        @staticmethod
+        def ShowWindow(*_a):
+            raise AssertionError("可见未最小化的窗口不该被 ShowWindow")
+
+    snap = {"hwnd": 555, "foreground": 321, "visible": True, "iconic": False}
+    with mock.patch.dict(sys.modules, {
+        "ctypes": fake_ctypes,
+        "win32gui": FakeWin32Gui,
+    }), mock.patch.object(wx_window, "window_belongs_to_wechat",
+                          lambda h: h == 1001):
+        # 用户已经切去别的窗口：绝不拽回
+        user32.current = 2002
+        wx_window.restore_window(snap, {"副屏常驻": False})
+        assert calls == []
+        # 当前前台仍是微信：还焦点给原来的窗口
+        user32.current = 1001
+        wx_window.restore_window(snap, {"副屏常驻": False})
+        assert calls == [321]
+
+
+def test_wx_ops_calc_defer_retry_backoff_and_limits():
+    assert wx_ops.calc_defer_retry(1, 0)["delay"] == 3.0
+    assert wx_ops.calc_defer_retry(2, 0)["delay"] == 4.0
+    assert wx_ops.calc_defer_retry(3, 0)["delay"] == 5.0
+    assert wx_ops.calc_defer_retry(4, 0)["delay"] == 6.0
+    assert wx_ops.calc_defer_retry(5, 0)["delay"] == 8.0
+    assert wx_ops.calc_defer_retry(9, 0)["delay"] == 8.0
+
+    near = wx_ops.calc_defer_retry(5, 175)
+    assert near["retry"] is True and near["give_up"] is False
+    assert near["delay"] == 5.0  # 截到剩余 5 秒
+
+    timeout = wx_ops.calc_defer_retry(1, 180)
+    assert timeout["retry"] is False and timeout["give_up"] is True
+    assert timeout["delay"] == 0.0
+
+    too_many = wx_ops.calc_defer_retry(31, 0)
+    assert too_many["retry"] is False and too_many["give_up"] is True
+
+    zero_window = wx_ops.calc_defer_retry(1, 0, max_wait_sec=0)
+    assert zero_window["give_up"] is True
+
+    fullscreen = wx_ops.calc_defer_retry(2, 0, "fullscreen")
+    assert fullscreen["retry"] is True and fullscreen["reason"] == "fullscreen"
+
+
+def test_wx_window_popout_image_guard_defers_on_draft():
+    import contextlib
+    import types
+
+    class FakeVP:
+        def __init__(self, value=""):
+            self.Value = value
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self, value="主人正在写的草稿"):
+            self.pattern = FakeVP(value)
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, edit):
+            self._edit = edit
+
+        def EditControl(self, AutomationId=None):
+            return self._edit if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+        def IsWindow(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, _hwnd):
+            raise AssertionError("发图门禁不该抢前台")
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=FakeUser32()))
+    fake_win32con = types.SimpleNamespace(SW_SHOWNOACTIVATE=4)
+    fake_win32gui = types.SimpleNamespace(
+        IsWindow=lambda _h: True,
+        IsIconic=lambda _h: False,
+        IsWindowVisible=lambda _h: True,
+        GetWindowText=lambda _h: "示例测试群",
+        ShowWindow=lambda *_a: None,
+    )
+    edit = FakeEdit()
+    pasted = []
+    fake_auto = types.SimpleNamespace(ControlFromHandle=lambda _h: FakeRoot(edit))
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "", ["a.png"], "示例测试群", "",
+            allow_focus_fallback=True,
+            cfg={"副屏常驻": False},
+            localize_image=lambda p: p,
+            prepare_image=lambda p: (p, None),
+            put_image_dib_fn=lambda p: pasted.append(p) or True,
+            clipboard_guard=contextlib.nullcontext,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+            ime_active_fn=lambda: (False, ""),
+            draft_fn=lambda _e: True,
+            foreground_fn=lambda _h: False,
+        )
+    assert res["ok"] is False and res.get("defer") is True
+    assert res.get("defer_kind") == "typing"
+    assert pasted == []
+    assert edit.pattern.Value == "主人正在写的草稿"
+    assert edit.keys == []
+
+
+def test_wx_window_popout_all_images_unavailable_returns_false():
+    import contextlib
+    import types
+
+    class FakeVP:
+        def __init__(self):
+            self.Value = ""
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP()
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, edit):
+            self._edit = edit
+
+        def EditControl(self, AutomationId=None):
+            return self._edit if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+        def IsWindow(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, _hwnd):
+            raise AssertionError("不该抢前台")
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=FakeUser32()))
+    fake_win32con = types.SimpleNamespace(SW_SHOWNOACTIVATE=4)
+    fake_win32gui = types.SimpleNamespace(
+        IsWindow=lambda _h: True,
+        IsIconic=lambda _h: False,
+        IsWindowVisible=lambda _h: True,
+        GetWindowText=lambda _h: "示例测试群",
+        ShowWindow=lambda *_a: None,
+    )
+    edit = FakeEdit()
+    fake_auto = types.SimpleNamespace(ControlFromHandle=lambda _h: FakeRoot(edit))
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "", ["a.png", "b.png"], "示例测试群", "",
+            allow_focus_fallback=True,
+            cfg={"副屏常驻": False},
+            localize_image=lambda _p: None,
+            prepare_image=lambda p: (p, None),
+            put_image_dib_fn=lambda _p: (_ for _ in ()).throw(
+                AssertionError("全不可用不该碰剪贴板")),
+            clipboard_guard=contextlib.nullcontext,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+            ime_active_fn=lambda: (False, ""),
+            draft_fn=lambda _e: False,
+            foreground_fn=lambda _h: False,
+        )
+    assert res["ok"] is False
+    assert res["说"] == "图片全部不可用"
+    assert res["图已发"] == 0
+
+
+def test_wx_window_restore_window_sink_keeps_iconic():
+    import types
+
+    calls = []
+
+    class FakeWin32Gui:
+        @staticmethod
+        def ShowWindow(hwnd, cmd):
+            calls.append((hwnd, cmd))
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 2002
+
+        def IsWindow(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, _hwnd):
+            raise AssertionError("用户已切走，不该还焦点")
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=FakeUser32()))
+    with mock.patch.dict(sys.modules, {
+        "ctypes": fake_ctypes,
+        "win32gui": FakeWin32Gui,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: True), \
+            mock.patch.object(wx_window, "window_belongs_to_wechat", lambda _h: False):
+        wx_window.restore_window(
+            {"hwnd": 555, "foreground": 321, "visible": True, "iconic": True},
+            {"副屏常驻": True},
+        )
+    assert calls == [(555, 6)]
+
 
 if __name__ == "__main__":
     import traceback
