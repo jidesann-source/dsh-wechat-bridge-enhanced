@@ -949,7 +949,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                            last_image_ts=None, has_new_image=None,
                            clipboard_guard=None, set_clipboard=None,
                            put_image_dib_fn=None, sleep=None,
-                           post_enter_fn=None):
+                           post_enter_fn=None, allow_focus_fallback=True):
     """直接给独立聊天子窗发文字/图，不切主窗会话。
 
     返回 ``{"ok", "说", "文字已发", "图已发"}``。文字走
@@ -1002,7 +1002,11 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     if post_enter_fn is None:
         post_enter_fn = post_enter_background
 
-    result = {"ok": False, "说": "", "文字已发": 0, "图已发": 0}
+    result = {"ok": False, "说": "", "文字已发": 0, "图已发": 0, "need_focus": False}
+    if not allow_focus_fallback and images:
+        result["need_focus"] = True
+        result["说"] = "含图片发送需要焦点，需等主人停手"
+        return result
     try:
         import uiautomation as auto
         import win32con
@@ -1045,6 +1049,10 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             result["说"] = "独立子窗已不存在"
             return result
         if win32gui.IsIconic(hwnd) or not win32gui.IsWindowVisible(hwnd):
+            if not allow_focus_fallback:
+                result["need_focus"] = True
+                result["说"] = "独立子窗已最小化或隐藏，需等空闲再恢复"
+                return result
             # 无激活显示：把窗口摆出来，但绝不抢前台
             win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
             sleep(0.5)
@@ -1118,6 +1126,16 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     bg_sent = False
                 if bg_sent:
                     return True
+                if not allow_focus_fallback:
+                    # 纯后台模式下绝不触碰 SetFocus / SendKeys / 剪贴板，尝试清掉残留并交回上层等空闲
+                    try:
+                        p_clr = edit.GetValuePattern()
+                        if p_clr is not None:
+                            p_clr.SetValue("")
+                    except Exception:
+                        pass
+                    result["need_focus"] = True
+                    return False
                 # 1b) 后台消息未被 Qt 吃下：改走 SendKeys 回车，并在 80ms 后极速归还前台焦点
                 try:
                     edit.SendKeys("{Enter}", waitTime=0.05)
@@ -1139,6 +1157,9 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     _restore_foreground_now()
                 if wait_text_landed(seg, 3.0):
                     return True
+            if not allow_focus_fallback:
+                result["need_focus"] = True
+                return False
             # 2) 剪贴板保护粘贴兜底
             if not clear_popout_input(edit):
                 log("⚠ 独立子窗输入框清不空，放弃这条以免发重")
@@ -1244,7 +1265,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 os.unlink(path)
             except Exception:
                 pass
-        if cfg.get("副屏常驻", True):
+        if cfg.get("副屏常驻", True) and allow_focus_fallback:
             sink_window(hwnd, log)
-        # SetFocus/按键可能把前台抢过来，发完兜底再还一次给主人原来的窗口
-        _restore_foreground_now()
+        # 纯后台模式未碰过任何焦点，不做额外前台切换；否则兜底再还一次给主人原来的窗口
+        if allow_focus_fallback:
+            _restore_foreground_now()

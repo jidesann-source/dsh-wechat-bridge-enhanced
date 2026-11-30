@@ -1656,7 +1656,7 @@ def main():
                 return False
             time.sleep(0.4)
 
-    def _独立子窗发送(win_info, text, images, chat, chat_id):
+    def _独立子窗发送(win_info, text, images, chat, chat_id, allow_focus_fallback=True):
         """给 wx_window.send_via_popout_window 注入本程序的查库/剪贴板回调。"""
         def _已发(seg, within=60):
             return _already_sent(seg, chat, within=within)
@@ -1691,6 +1691,7 @@ def main():
             clipboard_guard=_clipboard_text_guard,
             set_clipboard=_设置剪贴板文本,
             put_image_dib_fn=_put_image_dib,
+            allow_focus_fallback=allow_focus_fallback,
         )
 
     def _uia_保活线程():
@@ -1931,6 +1932,30 @@ def main():
                 except Exception:
                     pass
                 return {"ok": False, "说": "UIA 起不来，先不发（5 分钟内不再试，免得它乱点桌面）"}
+            # 方向 0（零抢焦点免避让通道）：纯文字 + 命中独立聊天子窗时，先直接走
+            # ValuePattern + 纯后台 PostMessage 回车（不碰焦点/鼠标/剪贴板），主人边打字/打游戏也不受打扰；
+            # 只有纯后台没吃下、或者要发图/回退主窗时，才进入下面的停手避让。
+            if CFG.get("优先独立子窗", True) and text and not images:
+                try:
+                    _快子窗们 = _枚举微信独立子窗()
+                except Exception:
+                    _快子窗们 = []
+                _快窗, _快原因 = match_popout_window(_快子窗们, chat, chat_id, _会话别名(chat))
+                if _快窗 is not None:
+                    _快结果 = _独立子窗发送(
+                        _快窗, text, [], chat, chat_id, allow_focus_fallback=False,
+                    )
+                    if (_快结果 or {}).get("ok"):
+                        log("✅ 独立子窗纯后台已发（免避让｜%s｜%s）：%s" % (
+                            chat, _快原因, text[:40]))
+                        try:
+                            health.record_sent(chat, "popout")
+                        except Exception:
+                            pass
+                        return {"ok": True}
+                    log("ℹ 纯后台快通道未直接吃下（%s），转常规停手避让流程：%s" % (
+                        (_快结果 or {}).get("说") or "需焦点", chat))
+
             # 方向 3：主人刚在用键鼠就先避让等停手 2 秒（最多等 30 秒）；
             # 等满 30 秒主人仍在持续打字/操作则延后重排，绝不硬抢焦点打断输入。
             if not item.get("urgent"):

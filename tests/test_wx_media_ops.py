@@ -1239,6 +1239,34 @@ def test_wx_window_send_via_popout_background_post_enter_zero_focus():
     assert bg_calls == [777]
     assert edit.keys == []
 
+    edit2 = FakeEdit()
+    root2 = FakeRoot(edit2)
+    fake_auto2 = types.SimpleNamespace(ControlFromHandle=lambda _h: root2)
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto2,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+    }):
+        res_no_focus = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+            "后台未吃下时绝不抢焦点", [], "示例测试群", "",
+            wait_text_landed=lambda _seg, _t: False,
+            sleep=lambda _s: None,
+            post_enter_fn=lambda _h, _e: False,
+            allow_focus_fallback=False,
+        )
+    assert res_no_focus["ok"] is False
+    assert res_no_focus["need_focus"] is True
+    assert edit2.keys == []
+    assert edit2.pattern.Value == ""
+
+    res_img = wx_window.send_via_popout_window(
+        {"hwnd": 777, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+        "", ["a.png"], "示例测试群", "",
+        allow_focus_fallback=False,
+    )
+    assert res_img["ok"] is False and res_img["need_focus"] is True
+
 
 def test_wx_window_get_idle_ms_returns_non_negative_int():
     value = wx_window.get_idle_ms()
