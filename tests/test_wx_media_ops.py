@@ -9,6 +9,7 @@ r"""wx_media / wx_ops 的纯逻辑单测。
 """
 
 import base64
+import html
 import json
 import os
 import sys
@@ -50,6 +51,40 @@ def _make_png(path, mode="RGB", color=(255, 0, 0), size=(8, 8)):
     im = Image.new(mode, size, color)
     im.save(path, format="PNG")
     return path
+
+
+class _FakeShortResponse:
+    """只带 Location 头的最小响应，确保实现不会读正文。"""
+
+    def __init__(self, location="", url=""):
+        self.headers = {"Location": location} if location else {}
+        self._url = url
+        self.closed = False
+
+    def geturl(self):
+        return self._url
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeShortOpener:
+    """按顺序回放 b23.tv 的 3xx Location，并记录每次请求。"""
+
+    def __init__(self, locations):
+        self.locations = list(locations)
+        self.calls = []
+
+    def open(self, req, timeout=None):
+        self.calls.append({
+            "url": req.full_url,
+            "method": req.get_method(),
+            "timeout": timeout,
+        })
+        if not self.locations:
+            raise AssertionError("unexpected extra request")
+        return _FakeShortResponse(
+            location=self.locations.pop(0), url=req.full_url)
 
 
 # ---------------------------------------------------------------------------
@@ -297,11 +332,13 @@ def test_pat_at_me_true_and_clean_template():
         "</pat></sysmsg>"
     )
     res = wx_media.parse_system_event(raw, "pat", None, self_names=["小鲸鱼", "wxid_self"])
-    assert res == {
-        "kind": "pat",
-        "text": '[拍一拍] "群名片乙" 拍了拍 "小鲸鱼" 的狗头',
-        "at_me": True,
-    }
+    assert res["kind"] == "pat"
+    assert res["text"] == '[拍一拍] "群名片乙" 拍了拍 "小鲸鱼" 的狗头'
+    assert res["at_me"] is True
+    assert res["from_wxid"] == "wxid_a"
+    assert res["from_name"] == "群名片乙"
+    assert res["patted_wxid"] == "wxid_self"
+    assert res["patted_name"] == "小鲸鱼"
 
 
 def test_pat_self_names_as_third_positional_argument():
@@ -328,11 +365,11 @@ def test_pat_at_me_false_when_other_person():
 
 def test_pat_textual_system_message_default_self_names():
     res = wx_media.parse_system_event("群友 拍了拍 小鲸鱼", "10000")
-    assert res == {
-        "kind": "pat",
-        "text": "[拍一拍] 群友 拍了拍 小鲸鱼",
-        "at_me": True,
-    }
+    assert res["kind"] == "pat"
+    assert res["text"] == "[拍一拍] 群友 拍了拍 小鲸鱼"
+    assert res["at_me"] is True
+    assert res["from_name"] == "群友"
+    assert res["patted_name"] == "小鲸鱼"
 
 
 def test_pat_strips_html_tags_and_detects_wo():
@@ -349,6 +386,209 @@ def test_pat_strips_html_tags_and_detects_wo():
 def test_pat_default_names_include_xiaojingyu():
     res = wx_media.parse_system_event("某乙 拍了拍 小鲸鱼", "", None)
     assert res["kind"] == "pat" and res["at_me"] is True
+
+
+def test_pat_appmsg_type62_resolves_wxid_placeholder_and_self_wxid():
+    raw = (
+        '<msg><appmsg><type>62</type><patinfo>'
+        "<fromusername>wxid_demo_a</fromusername>"
+        "<chatusername>demo@chatroom</chatusername>"
+        "<pattedusername>wxid_demo_self</pattedusername>"
+        "<patsuffix>的头</patsuffix>"
+        '<template><![CDATA["${wxid_demo_a}" 拍了拍 "${wxid_demo_self}" 的头]]></template>'
+        "</patinfo></appmsg></msg>"
+    )
+    names = {"wxid_demo_a": "群友甲", "wxid_demo_self": "小鲸鱼"}
+    res = wx_media.parse_system_event(
+        raw, "", None, self_names=["小鲸鱼", "自己"],
+        name_resolver=names.get, self_wxids=["wxid_demo_self"])
+    assert res["kind"] == "pat"
+    assert res["text"] == '[拍一拍] "群友甲" 拍了拍 "小鲸鱼" 的头'
+    assert res["from_wxid"] == "wxid_demo_a"
+    assert res["from_name"] == "群友甲"
+    assert res["patted_wxid"] == "wxid_demo_self"
+    assert res["patted_name"] == "小鲸鱼"
+    assert res["chat_wxid"] == "demo@chatroom"
+    assert res["at_me"] is True
+    assert "${" not in res["text"] and "wxid_demo" not in res["text"]
+
+
+def test_pat_template_html_tags_and_wxid_placeholder_cleaned():
+    raw = (
+        '<sysmsg type="pat"><pat>'
+        "<fromusername>wxid_demo_a</fromusername>"
+        "<pattedusername>wxid_demo_self</pattedusername>"
+        "<template><![CDATA["
+        "<_wc_custom_link_>${wxid_demo_a}</_wc_custom_link_> 拍了拍 "
+        "<_wc_custom_link_>${wxid_demo_self}</_wc_custom_link_> 的猫粮"
+        "]]></template>"
+        "</pat></sysmsg>"
+    )
+    names = {"wxid_demo_a": "群友甲", "wxid_demo_self": "小鲸鱼"}
+    res = wx_media.parse_system_event(
+        raw, "", None, self_names=["小鲸鱼"],
+        name_resolver=names.get, self_wxids=["wxid_demo_self"])
+    assert res["from_name"] == "群友甲"
+    assert res["patted_name"] == "小鲸鱼"
+    assert res["text"] == "[拍一拍] 群友甲 拍了拍 小鲸鱼 的猫粮"
+    assert res["at_me"] is True
+    assert "wxid_demo" not in res["text"] and "<_wc_custom_link_" not in res["text"]
+
+
+def test_pat_appmsg_readable_title_wins_over_placeholder_template():
+    raw = (
+        '<msg><appmsg><type>62</type>'
+        '<title><![CDATA["群友甲" 拍了拍 "小鲸鱼" 的狗头]]></title>'
+        "<patinfo>"
+        "<fromusername>wxid_demo_a</fromusername>"
+        "<pattedusername>wxid_demo_self</pattedusername>"
+        '<template><![CDATA["${wxid_demo_a}" 拍了拍 "${wxid_demo_self}" 的狗头]]></template>'
+        "</patinfo></appmsg></msg>"
+    )
+    res = wx_media.parse_system_event(
+        raw, "", None, self_names=["小鲸鱼"], self_wxids=["wxid_demo_self"])
+    assert res["text"] == '[拍一拍] "群友甲" 拍了拍 "小鲸鱼" 的狗头'
+    assert res["from_name"] == "群友甲"
+    assert res["patted_name"] == "小鲸鱼"
+    assert res["at_me"] is True
+    assert "${" not in res["text"] and "wxid_demo" not in res["text"]
+
+
+def test_pat_plain_text_quotes_and_self_markers():
+    cases = [
+        ('"张三" 拍了拍我', "张三", "我", True),
+        ("“张三”拍了拍“小鲸鱼”的头", "张三", "小鲸鱼", True),
+        ("张三拍了拍你的肩膀", "张三", "你", True),
+        ('你拍了拍"李四"', "你", "李四", False),
+    ]
+    for raw, want_from, want_patted, want_at_me in cases:
+        res = wx_media.parse_system_event(
+            raw, "10000", None, self_names=["小鲸鱼", "自己"])
+        assert res["kind"] == "pat"
+        assert res["from_name"] == want_from, raw
+        assert res["patted_name"] == want_patted, raw
+        assert res["at_me"] is want_at_me, raw
+
+
+def test_pat_plain_text_bare_wxid_translated_by_resolver():
+    res = wx_media.parse_system_event(
+        "wxid_demo_a 拍了拍 小鲸鱼", "10000", None,
+        self_names=["小鲸鱼"],
+        name_resolver={"wxid_demo_a": "群友甲"}.get,
+        self_wxids=["wxid_demo_self"])
+    assert res["from_wxid"] == "wxid_demo_a"
+    assert res["from_name"] == "群友甲"
+    assert res["text"] == "[拍一拍] 群友甲 拍了拍 小鲸鱼"
+    assert res["at_me"] is True
+
+
+def test_pat_self_patting_other_is_not_at_me():
+    raw = (
+        '<sysmsg type="pat"><pat>'
+        "<fromusername>wxid_demo_self</fromusername>"
+        "<pattedusername>wxid_demo_b</pattedusername>"
+        '<template><![CDATA["小鲸鱼" 拍了拍 "群友甲"]]></template>'
+        "</pat></sysmsg>"
+    )
+    res = wx_media.parse_system_event(
+        raw, "", None, self_names=["小鲸鱼"], self_wxids=["wxid_demo_self"])
+    assert res["from_wxid"] == "wxid_demo_self"
+    assert res["patted_name"] == "群友甲"
+    assert res["at_me"] is False
+
+
+def test_pat_name_resolver_failure_degrades_without_leaking_placeholder():
+    raw = (
+        '<sysmsg type="pat"><pat>'
+        "<fromusername>wxid_demo_a</fromusername>"
+        "<pattedusername>wxid_demo_b</pattedusername>"
+        "<template><![CDATA[${wxid_demo_a} 拍了拍 ${wxid_demo_b}]]></template>"
+        "</pat></sysmsg>"
+    )
+
+    def boom(_wxid):
+        raise RuntimeError("查名失败")
+
+    for resolver in (boom, lambda _wxid: None, lambda wxid: wxid):
+        res = wx_media.parse_system_event(
+            raw, "", None, self_names=["小鲸鱼"], name_resolver=resolver)
+        assert res["kind"] == "pat"
+        assert "${" not in res["text"]
+        assert "wxid_demo" not in res["text"]
+        assert res["from_wxid"] == "wxid_demo_a"
+        assert res["patted_wxid"] == "wxid_demo_b"
+        assert res["from_name"] == ""
+        assert res["at_me"] is False
+
+
+def test_pat_third_person_same_name_but_other_wxid_is_not_at_me():
+    raw = (
+        '<sysmsg type="pat"><pat>'
+        "<fromusername>wxid_demo_b</fromusername>"
+        "<pattedusername>wxid_demo_c</pattedusername>"
+        '<template><![CDATA["小鲸鱼" 拍了拍 "群友甲"]]></template>'
+        "</pat></sysmsg>"
+    )
+    res = wx_media.parse_system_event(
+        raw, "", None, self_names=["小鲸鱼", "自己"],
+        self_wxids=["wxid_demo_self"])
+    assert res["patted_wxid"] == "wxid_demo_c"
+    assert res["at_me"] is False
+
+
+def test_pat_someone_patting_self_marker_is_not_at_me():
+    raw = (
+        '<sysmsg type="pat"><pat>'
+        "<fromusername>wxid_demo_a</fromusername>"
+        "<pattedusername>wxid_demo_b</pattedusername>"
+        '<template><![CDATA["群友甲" 拍了拍 "自己"]]></template>'
+        "</pat></sysmsg>"
+    )
+    res = wx_media.parse_system_event(
+        raw, "", None, self_names=["小鲸鱼", "自己"],
+        self_wxids=["wxid_demo_self"])
+    assert res["at_me"] is False
+    # 纯文本无 wxid 时，别人拍「自己」同样不能算本机
+    res2 = wx_media.parse_system_event(
+        '"群友甲" 拍了拍 "自己"', "10000", None,
+        self_names=["小鲸鱼", "自己"], self_wxids=["wxid_demo_self"])
+    assert res2["patted_name"] == "自己"
+    assert res2["at_me"] is False
+
+
+def test_plain_chat_with_pat_phrase_is_not_system_event():
+    assert wx_media.parse_system_event("他拍了拍我的肩膀", "文本", None) is None
+    assert wx_media.parse_system_event("他拍了拍我的肩膀", "卡片", None) is None
+
+
+def test_link_or_quote_card_with_pat_title_is_not_system_event():
+    link = (
+        '<msg><appmsg><title>他拍了拍我的肩膀</title>'
+        "<type>5</type><url>https://example.com/a</url></appmsg></msg>"
+    )
+    quote = (
+        '<msg><appmsg><title>引用</title><type>57</type>'
+        "<refermsg><content>他拍了拍我的肩膀</content></refermsg></appmsg></msg>"
+    )
+    for raw in (link, quote):
+        assert wx_media.parse_system_event(raw, "文件/链接/卡片", None) is None
+
+
+def test_pat_plain_text_decorated_self_nickname_is_at_me():
+    res = wx_media.parse_system_event(
+        '"群友甲" 拍了拍 "🐳小鲸鱼"', "10000", None,
+        self_names=["小鲸鱼", "自己"], self_wxids=["wxid_demo_self"])
+    assert res["patted_name"] == "🐳小鲸鱼"
+    assert res["at_me"] is True
+
+
+def test_pat_path_tag_without_patinfo_is_not_system_event():
+    raw = (
+        '<msg><appmsg><title>普通卡片</title><path>/s/abc</path>'
+        "<type>5</type></appmsg></msg>"
+    )
+    for mtype in ("文本", "文件/链接/卡片"):
+        assert wx_media.parse_system_event(raw, mtype, None) is None
 
 
 def test_system_event_returns_none_for_other_messages():
@@ -629,6 +869,74 @@ def test_prepare_invalid_files():
         empty = _write(os.path.join(d, "empty.png"), b"")
         assert wx_media.prepare_image_for_paste(empty) == (None, None)
         assert wx_media.prepare_image_for_paste(d) == (None, None)
+
+
+def test_prepare_transparent_white_text_uses_dark_gray_background():
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as d:
+        for name, color, expected in (
+            ("dark", (20, 20, 20, 255), (255, 255, 255)),
+            ("white", (255, 255, 255, 255), (48, 48, 48)),
+        ):
+            p = os.path.join(d, name + ".png")
+            im = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+            # 顶部一条不透明像素；中心保持透明，用来检查铺底色
+            for x in range(32):
+                for y in range(2):
+                    im.putpixel((x, y), color)
+            im.save(p, format="PNG")
+            send, temp = wx_media.prepare_image_for_paste(p)
+            try:
+                assert temp and send == temp
+                with Image.open(temp) as out:
+                    assert out.mode == "RGB"
+                    assert out.getpixel((16, 16)) == expected
+            finally:
+                if temp:
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        pass
+
+
+def test_parse_emoji_attrs_spaces_entities_and_validation():
+    raw = (
+        '<msg><emoji md5 = "0123456789ABCDEF0123456789abcdef" '
+        'cdnurl = "https://example.com/a.gif?x=1&amp;y=2" '
+        'thumburl="http://example.com/t.png" /></msg>')
+    attrs = wx_media.parse_emoji_attrs(raw)
+    assert attrs["md5"] == "0123456789abcdef0123456789abcdef"
+    assert attrs["cdnurl"] == "https://example.com/a.gif?x=1&y=2"
+    assert attrs["thumburl"] == "http://example.com/t.png"
+    # 只有 md5 也要保留，供本地缓存回退
+    only_md5 = wx_media.parse_emoji_attrs(
+        '<emoji md5="0123456789abcdef0123456789abcdef"/>')
+    assert only_md5 == {
+        "md5": "0123456789abcdef0123456789abcdef",
+        "cdnurl": "", "thumburl": "",
+    }
+    # 非法 md5 / 非 http(s) URL 一律丢弃
+    bad = wx_media.parse_emoji_attrs(
+        '<emoji md5="not-a-md5" cdnurl="javascript:alert(1)" thumburl="file:///x"/>')
+    assert bad == {"md5": "", "cdnurl": "", "thumburl": ""}
+    assert wx_media.parse_emoji_attrs("") == {
+        "md5": "", "cdnurl": "", "thumburl": "",
+    }
+
+
+def test_sticker_url_rejects_private_hosts_and_unsafe_ports():
+    assert wx_media.is_allowed_sticker_url("http://127.0.0.1/x.png") is False
+    assert wx_media.is_allowed_sticker_url("http://localhost/x.png") is False
+    assert wx_media.is_allowed_sticker_url("http://10.0.0.1/x.png") is False
+    assert wx_media.is_allowed_sticker_url("http://[::1]/x.png") is False
+    assert wx_media.is_allowed_sticker_url("https://qpic.cn:8080/x.png") is False
+    assert wx_media.is_allowed_sticker_url(
+        "https://user:pass@qpic.cn/x.png") is False
+    assert wx_media.is_allowed_sticker_url("ftp://qpic.cn/x.png") is False
+    assert wx_media.is_allowed_sticker_url("https://mmbiz.qpic.cn/x.png") is True
+    assert wx_media.is_allowed_sticker_url("https://wxapp.tc.qq.com/x.gif") is True
+    data, why = wx_media.fetch_sticker_bytes("http://127.0.0.1/x.png")
+    assert data is None and "白名单" in why
 
 
 def test_clipboard_guard_backs_up_and_restores_after_delay():
@@ -1693,6 +2001,26 @@ def test_wx_window_should_defer_fastpath():
     assert wx_window.should_defer_fastpath(False, "坏", False) == (False, "")
 
 
+def test_wx_window_should_defer_fastpath_self_send_grace():
+    # 桥自己刚发完 1s，微信前台 idle=1s：这是自身重置的 idle，不误判成主人打字
+    assert wx_window.should_defer_fastpath(
+        False, 1000, True, since_self_send_ms=1000) == (False, "")
+    # 输入法活跃时宽限绝不生效
+    active, why = wx_window.should_defer_fastpath(
+        True, 1000, True, since_self_send_ms=1000)
+    assert active is True and "输入法" in why
+    # 超过 2500ms 宽限窗口，恢复「微信前台打字」保护
+    assert wx_window.should_defer_fastpath(
+        False, 1000, True, since_self_send_ms=3000)[0] is True
+    # 目标子窗有真草稿：不给宽限
+    assert wx_window.should_defer_fastpath(
+        False, 1000, True, since_self_send_ms=1000,
+        draft_active=True)[0] is True
+    # 前台不是微信、主人在别的窗口持续猛打字：宽限不适用，仍然保护
+    assert wx_window.should_defer_fastpath(
+        False, 500, False, since_self_send_ms=1000)[0] is True
+
+
 def test_wx_window_has_typing_activity():
     assert wx_window.has_typing_activity(99999, True) == (True, "输入法正在组合/选词")
     active, why = wx_window.has_typing_activity(3999, False, threshold_ms=4000)
@@ -1700,6 +2028,121 @@ def test_wx_window_has_typing_activity():
     assert wx_window.has_typing_activity(4000, False, threshold_ms=4000) == (False, "")
     assert wx_window.has_typing_activity(99999, False) == (False, "")
     assert wx_window.has_typing_activity("坏", False) == (False, "")
+
+
+def test_read_current_chat_title_prefers_header_over_input_placeholder():
+    import types
+
+    import wechat_bridge as wb
+
+    class FakeLabel:
+        Name = "示例群A"
+        AutomationId = (
+            "top_content_h_view.top_spacing_v_view.top_left_info_v_view."
+            "big_title_line_h_view.current_chat_name_label")
+        ClassName = "TextControl"
+
+        def Exists(self, *_a):
+            return True
+
+    class FakeInfo:
+        Name = ""
+        AutomationId = ""
+        ClassName = "mmui::ChatInfoView"
+
+        def Exists(self, *_a):
+            return True
+
+        def TextControl(self, AutomationId=None):
+            return FakeLabel() if AutomationId else None
+
+        def GetChildren(self):
+            return [FakeLabel()]
+
+    class FakeRoot:
+        def GroupControl(self, ClassName=None):
+            return FakeInfo() if ClassName == "mmui::ChatInfoView" else None
+
+    class FakeEngine:
+        _win = FakeRoot()
+
+        def current_chat(self):
+            return "输入"
+
+        def _chat_input(self):
+            return types.SimpleNamespace(
+                Name="输入", AutomationId="chat_input_field")
+
+    title, diag = wb._读当前会话标题(FakeEngine())
+    assert title == "示例群A"
+    assert diag["source"] == "mmui::ChatInfoView"
+    assert "current_chat_name_label" in diag["automation_id"]
+
+    class EmptyRoot:
+        def GroupControl(self, ClassName=None):
+            return None
+
+    class EmptyEngine:
+        _win = EmptyRoot()
+
+        def current_chat(self):
+            return "输入"
+
+        def _chat_input(self):
+            return types.SimpleNamespace(
+                Name="输入", AutomationId="chat_input_field")
+
+    title2, diag2 = wb._读当前会话标题(EmptyEngine())
+    assert title2 == "" and diag2["source"] == "none"
+
+
+def test_read_current_chat_title_trusted_header_allows_placeholder_name():
+    import types
+
+    import wechat_bridge as wb
+
+    class FakeLabel:
+        Name = "输入"
+        AutomationId = (
+            "top_content_h_view.top_spacing_v_view.top_left_info_v_view."
+            "big_title_line_h_view.current_chat_name_label")
+        ClassName = "TextControl"
+
+        def Exists(self, *_a):
+            return True
+
+    class FakeInfo:
+        Name = ""
+        AutomationId = ""
+        ClassName = "mmui::ChatInfoView"
+
+        def Exists(self, *_a):
+            return True
+
+        def TextControl(self, AutomationId=None):
+            return FakeLabel() if AutomationId else None
+
+        def GetChildren(self):
+            return [FakeLabel()]
+
+    class FakeRoot:
+        def GroupControl(self, ClassName=None):
+            return FakeInfo() if ClassName == "mmui::ChatInfoView" else None
+
+    class FakeEngine:
+        _win = FakeRoot()
+
+        def current_chat(self):
+            return ""
+
+        def _chat_input(self):
+            return types.SimpleNamespace(
+                Name="输入", AutomationId="chat_input_field")
+
+    title, diag = wb._读当前会话标题(FakeEngine())
+    # 可信聊天头部控件里的「输入」是真实会话名，不能再被占位词过滤
+    assert title == "输入"
+    assert diag["source"] == "mmui::ChatInfoView"
 
 
 def test_wx_window_wait_for_user_idle_strict_ime_blocks_even_when_idle():
@@ -1822,7 +2265,7 @@ def test_wx_window_send_via_popout_background_guard_defers_without_writes():
         ShowWindow=lambda *_a: None,
     )
 
-    def _run(initial, ime_active, fg_active, draft_active):
+    def _run(initial, ime_active, fg_active, draft_active, idle_ms=5000):
         edit = FakeEdit(initial)
         root = FakeRoot(edit)
         post_calls = []
@@ -1843,14 +2286,15 @@ def test_wx_window_send_via_popout_background_guard_defers_without_writes():
                 sleep=lambda _s: None,
                 log=lambda *_a: None,
                 ime_active_fn=lambda: (ime_active, "测试输入法组合"),
+                idle_ms_fn=lambda: idle_ms,
                 foreground_fn=lambda _h: fg_active,
                 draft_fn=lambda _e: draft_active,
                 post_enter_fn=lambda h, _e: post_calls.append(h) or True,
             )
         return res, edit, post_calls
 
-    # 目标子窗在前台
-    res, edit, posts = _run("", False, True, False)
+    # 目标子窗在前台，但主人 500ms 内刚动过键鼠 → 仍延后
+    res, edit, posts = _run("", False, True, False, idle_ms=500)
     assert res["ok"] is False and res.get("defer") is True
     assert res.get("defer_kind") == "typing"
     assert edit.pattern.Value == "" and posts == []
@@ -1865,6 +2309,263 @@ def test_wx_window_send_via_popout_background_guard_defers_without_writes():
     assert res["ok"] is False and res.get("defer") is True
     assert res.get("defer_kind") == "ime"
     assert edit.pattern.Value == "" and posts == []
+
+
+def _run_popout_guard_case(*, ime_active=False, fg_active=False,
+                           draft_active=False, idle_ms=5000,
+                           initial="", text="门禁测试正文",
+                           since_self_send_ms=None):
+    """构造独立子窗发送门禁用例；只碰假 UIA，不连微信、不发消息。"""
+    import types
+
+    class FakeVP:
+        def __init__(self, value=""):
+            self.Value = value
+            self.set_values = []
+
+        def SetValue(self, value):
+            self.set_values.append(value)
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self, value=""):
+            self.pattern = FakeVP(value)
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, edit):
+            self._edit = edit
+
+        def EditControl(self, AutomationId=None):
+            return self._edit if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+        def IsWindow(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, _hwnd):
+            raise AssertionError("纯后台门禁不该抢前台")
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=FakeUser32()))
+    fake_win32con = types.SimpleNamespace(SW_SHOWNOACTIVATE=4)
+    fake_win32gui = types.SimpleNamespace(
+        IsWindow=lambda _h: True,
+        IsIconic=lambda _h: False,
+        IsWindowVisible=lambda _h: True,
+        GetWindowText=lambda _h: "示例测试群",
+        ShowWindow=lambda *_a: None,
+    )
+
+    edit = FakeEdit(initial)
+    root = FakeRoot(edit)
+    post_calls = []
+
+    def _post_enter(h, ed):
+        post_calls.append(h)
+        ed.pattern.Value = ""
+        return True
+
+    fake_auto = types.SimpleNamespace(ControlFromHandle=lambda _h: root)
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            text, [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            split_text=lambda _text: [text],
+            wait_text_landed=lambda _seg, _t: True,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+            ime_active_fn=lambda: (ime_active, "测试输入法组合"),
+            idle_ms_fn=lambda: idle_ms,
+            foreground_fn=lambda _h: fg_active,
+            draft_fn=lambda _e: draft_active,
+            post_enter_fn=_post_enter,
+            since_self_send_ms=since_self_send_ms,
+        )
+    return res, edit, post_calls
+
+
+def test_wx_window_popout_foreground_idle_5s_sends():
+    # 独立子窗在前台 + ime=False + 无草稿 + idle=5000ms → 直接放行
+    res, edit, posts = _run_popout_guard_case(fg_active=True, idle_ms=5000)
+    assert res["ok"] is True and not res.get("defer")
+    assert posts == [777]
+    assert edit.pattern.Value == ""
+
+
+def test_wx_window_popout_foreground_idle_500ms_defers():
+    # 独立子窗在前台 + ime=False + 无草稿 + idle=500ms → 主人还在动，延后
+    res, edit, posts = _run_popout_guard_case(fg_active=True, idle_ms=500)
+    assert res["ok"] is False and res.get("defer") is True
+    assert res.get("defer_kind") == "typing"
+    assert posts == [] and edit.pattern.Value == ""
+
+
+def test_wx_window_popout_foreground_idle_500_self_send_grace_sends():
+    # 内层门禁复用 since_self_send_ms：500ms 的 idle 是桥自己刚发完重置的，直接放行
+    res, edit, posts = _run_popout_guard_case(
+        fg_active=True, idle_ms=500, since_self_send_ms=1000)
+    assert res["ok"] is True and not res.get("defer")
+    assert posts == [777]
+    assert "门禁测试正文" in edit.pattern.set_values
+
+
+def test_wx_window_popout_foreground_ime_defers_even_idle_10s():
+    # 独立子窗在前台 + ime=True + idle=10000ms → 输入法组合优先，必须延后
+    res, edit, posts = _run_popout_guard_case(
+        fg_active=True, ime_active=True, idle_ms=10000)
+    assert res["ok"] is False and res.get("defer") is True
+    assert res.get("defer_kind") == "ime"
+    assert posts == [] and edit.pattern.Value == ""
+
+
+def test_wx_window_popout_foreground_draft_defers_even_idle_10s():
+    # 独立子窗在前台 + 主人真草稿 + idle=10000ms → 草稿优先，必须延后
+    res, edit, posts = _run_popout_guard_case(
+        fg_active=True, draft_active=True, idle_ms=10000,
+        initial="主人正在写的草稿")
+    assert res["ok"] is False and res.get("defer") is True
+    assert res.get("defer_kind") == "typing"
+    assert posts == [] and edit.pattern.Value == "主人正在写的草稿"
+
+
+def test_wx_window_popout_self_residue_clear_failure_defers_without_keyboard():
+    """纯后台清理自身残留失败时，只允许 ValuePattern；绝不 SetFocus/SendKeys。"""
+    import types
+
+    class FakeVP:
+        def __init__(self):
+            self.Value = ""
+
+        def SetValue(self, value):
+            # 模拟 ValuePattern 清空失败：空值写入被忽略
+            if value == "":
+                return
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP()
+            self.keys = []
+            self.focus_calls = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def SetFocus(self):
+            self.focus_calls.append(1)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, edit):
+            self._edit = edit
+
+        def EditControl(self, AutomationId=None):
+            return self._edit if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+        def IsWindow(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, _hwnd):
+            raise AssertionError("纯后台门禁不该抢前台")
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=FakeUser32()))
+    fake_win32con = types.SimpleNamespace(SW_SHOWNOACTIVATE=4)
+    fake_win32gui = types.SimpleNamespace(
+        IsWindow=lambda _h: True,
+        IsIconic=lambda _h: False,
+        IsWindowVisible=lambda _h: True,
+        GetWindowText=lambda _h: "示例测试群",
+        ShowWindow=lambda *_a: None,
+    )
+    edit = FakeEdit()
+    fake_auto = types.SimpleNamespace(ControlFromHandle=lambda _h: FakeRoot(edit))
+    sleep_calls = {"n": 0}
+
+    def _sleep(_sec):
+        sleep_calls["n"] += 1
+        # 第一段已成功落库后，把残留塞回输入框，模拟第二段写入前的自身残留
+        if sleep_calls["n"] == 3:
+            edit.pattern.Value = "第一段"
+
+    def _post_enter(_h, ed):
+        ed.pattern.Value = ""
+        return True
+
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window.time, "sleep", lambda _s: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "第一段\n第二段", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            split_text=lambda _text: ["第一段", "第二段"],
+            wait_text_landed=lambda _seg, _t: True,
+            sleep=_sleep,
+            log=lambda *_a: None,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 5000,
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            post_enter_fn=_post_enter,
+        )
+    assert res["ok"] is False and res.get("defer") is True
+    assert res["说"] == "纯后台清理自身残留失败，延后发送"
+    assert edit.focus_calls == []
+    assert edit.keys == []
 
 
 def test_wx_window_restore_window_never_yanks_user_back():
@@ -1933,6 +2634,104 @@ def test_wx_ops_calc_defer_retry_backoff_and_limits():
 
     fullscreen = wx_ops.calc_defer_retry(2, 0, "fullscreen")
     assert fullscreen["retry"] is True and fullscreen["reason"] == "fullscreen"
+
+
+def test_send_with_defer_retry_backoff_then_success():
+    replies = [
+        {"ok": False, "defer": True, "defer_kind": "typing"},
+        {"ok": False, "defer": True, "defer_kind": "typing"},
+        {"ok": True, "说": "sent"},
+    ]
+    calls = []
+    sleeps = []
+    clock = {"t": 1000.0}
+    plans = []
+
+    def send():
+        calls.append(len(calls) + 1)
+        return replies[len(calls) - 1]
+
+    def sleep(sec):
+        sleeps.append(sec)
+        clock["t"] += sec
+
+    res = wx_ops.send_with_defer_retry(
+        send, sleep_fn=sleep, now_fn=lambda: clock["t"],
+        reason="typing", max_wait_sec=180, max_retries=25,
+        on_defer=lambda n, plan, r: plans.append((n, plan["delay"])),
+    )
+    assert res["ok"] is True
+    assert res["retries"] == 2
+    assert res["give_up"] is False
+    assert res["stopped"] is False
+    assert calls == [1, 2, 3]
+    assert sleeps == [3.0, 4.0]  # 复用 calc_defer_retry 的渐进退避
+    assert plans == [(1, 3.0), (2, 4.0)]
+
+
+def test_send_with_defer_retry_stops_at_limit_or_hard_failure():
+    # 持续 defer：第 4 次延后超过 max_retries=3，优雅放弃且不再 sleep
+    calls = []
+    sleeps = []
+    clock = {"t": 0.0}
+
+    def always_defer():
+        calls.append(1)
+        return {"ok": False, "defer": True, "defer_kind": "typing"}
+
+    def sleep(sec):
+        sleeps.append(sec)
+        clock["t"] += sec
+
+    res = wx_ops.send_with_defer_retry(
+        always_defer, sleep_fn=sleep, now_fn=lambda: clock["t"], max_retries=3)
+    assert res["ok"] is False
+    assert res["give_up"] is True
+    assert res["retries"] == 3
+    assert calls == [1, 1, 1, 1]
+    assert sleeps == [3.0, 4.0, 5.0]
+    assert "上限" in res["说"]
+
+    # 硬失败（ok=False, defer=False）：立刻返回，一次 sleep 都不做
+    hard_calls = []
+    hard_sleeps = []
+
+    def hard_fail():
+        hard_calls.append(1)
+        return {"ok": False, "defer": False, "说": "窗口找不到"}
+
+    hard = wx_ops.send_with_defer_retry(
+        hard_fail, sleep_fn=hard_sleeps.append, now_fn=lambda: 0.0)
+    assert hard["ok"] is False
+    assert hard["give_up"] is False
+    assert hard["retries"] == 0
+    assert hard_calls == [1]
+    assert hard_sleeps == []
+    assert hard["说"] == "窗口找不到"
+
+
+def test_send_with_defer_retry_honors_stop_signal():
+    calls = []
+    sleeps = []
+    flags = {"stop": False}
+
+    def send():
+        calls.append(1)
+        return {"ok": False, "defer": True, "defer_kind": "typing"}
+
+    def sleep(sec):
+        # 等待期间收到进程停机信号：醒来后不再补发
+        sleeps.append(sec)
+        flags["stop"] = True
+
+    res = wx_ops.send_with_defer_retry(
+        send, sleep_fn=sleep, now_fn=lambda: 0.0,
+        should_stop=lambda: flags["stop"])
+    assert res["stopped"] is True
+    assert res["ok"] is False
+    assert res["retries"] == 0
+    assert calls == [1]
+    assert sleeps == [3.0]
 
 
 def test_wx_window_popout_image_guard_defers_on_draft():
@@ -2119,6 +2918,127 @@ def test_wx_window_popout_all_images_unavailable_returns_false():
     assert res["图已发"] == 0
 
 
+def test_wx_window_popout_image_success_logs_basename():
+    import contextlib
+    import types
+
+    class FakeVP:
+        Value = ""
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.keys = []
+
+        def GetValuePattern(self):
+            return FakeVP()
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def SetFocus(self):
+            pass
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, edit):
+            self._edit = edit
+
+        def EditControl(self, AutomationId=None):
+            return self._edit if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+        def IsWindow(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, _hwnd):
+            raise AssertionError("不该抢前台")
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=FakeUser32()))
+    fake_win32con = types.SimpleNamespace(SW_SHOWNOACTIVATE=4)
+    fake_win32gui = types.SimpleNamespace(
+        IsWindow=lambda _h: True,
+        IsIconic=lambda _h: False,
+        IsWindowVisible=lambda _h: True,
+        GetWindowText=lambda _h: "示例测试群",
+        ShowWindow=lambda *_a: None,
+    )
+    logs = []
+    sent = []
+    edit = FakeEdit()
+    fake_auto = types.SimpleNamespace(ControlFromHandle=lambda _h: FakeRoot(edit))
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "", [r"demo_dir\秘密表情.png"], "示例测试群", "",
+            allow_focus_fallback=True,
+            cfg={"副屏常驻": False},
+            localize_image=lambda p: p,
+            prepare_image=lambda p: (p, None),
+            put_image_dib_fn=lambda _p: True,
+            clipboard_guard=contextlib.nullcontext,
+            has_new_image=lambda _since: True,
+            on_image_sent=lambda p: sent.append(p),
+            sleep=lambda _s: None,
+            log=lambda line, *a: logs.append(str(line)),
+            ime_active_fn=lambda: (False, ""),
+            draft_fn=lambda _e: False,
+            foreground_fn=lambda _h: False,
+        )
+    assert res["ok"] is True and res["图已发"] == 1
+    assert sent == [r"demo_dir\秘密表情.png"]
+    assert any("独立子窗已发图" in line for line in logs)
+    assert any("秘密表情.png" in line for line in logs)
+    # 成功日志只打 basename，绝不泄露本机路径
+    assert not any("demo_dir" in line for line in logs)
+
+
+def test_restore_foreground_safely_only_if_fg_hwnd_blocks_other_wechat_window():
+    import types
+
+    calls = []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 200
+
+        def IsWindow(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, hwnd):
+            calls.append(hwnd)
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=FakeUser32()))
+    with mock.patch.dict(sys.modules, {"ctypes": fake_ctypes}), \
+            mock.patch.object(wx_window, "window_belongs_to_wechat", lambda _h: True):
+        # 当前前台已变成另一个微信窗口 200，不是刚被顶起的子窗 100 → 绝不抢回
+        ok = wx_window.restore_foreground_safely(
+            321, current_hwnd=200, only_if_fg_hwnd=100)
+    assert ok is False
+    assert calls == []
+
+
 def test_wx_window_restore_window_sink_keeps_iconic():
     import types
 
@@ -2151,6 +3071,761 @@ def test_wx_window_restore_window_sink_keeps_iconic():
             {"副屏常驻": True},
         )
     assert calls == [(555, 6)]
+
+
+# ---------------------------------------------------------------------------
+# 本轮修复回归：私有 WinDLL / 子窗回车已清空 / B 站卡片 / 引用视频与图片缓存
+# ---------------------------------------------------------------------------
+
+def test_wx_window_private_user32_does_not_touch_global_enumwindows_argtypes():
+    import ctypes
+    import types
+
+    global_user32 = ctypes.windll.user32
+    before = global_user32.EnumWindows.argtypes
+    calls = {"enum": 0}
+
+    class FakeUser32:
+        # 用实例上的函数对象（而不是绑定方法）：真实 WinDLL 的函数允许
+        # 设置 argtypes/restype，测试替身也要允许，才能走到 EnumWindows。
+        def __init__(self):
+            self.GetForegroundWindow = lambda: 321
+            self.GetWindowThreadProcessId = lambda _hwnd, _pid_ref: 0
+            self.IsWindowVisible = lambda _hwnd: False
+            self.IsIconic = lambda _hwnd: False
+            self.GetClassNameW = lambda _hwnd, _buf, _size: 0
+            self.GetWindowRect = lambda _hwnd, _rect_ref: True
+
+    fake_user32 = FakeUser32()
+
+    def _enum_windows(callback, lparam):
+        calls["enum"] += 1
+        return callback(4321, lparam)
+
+    fake_user32.EnumWindows = _enum_windows
+    saved_user = wx_window._USER32_PRIV
+    saved_dwm = wx_window._DWMAPI_PRIV
+    saved_cache = dict(wx_window._IME_CACHE)
+    try:
+        wx_window._USER32_PRIV = fake_user32
+        wx_window._DWMAPI_PRIV = types.SimpleNamespace()
+        wx_window._IME_CACHE["ts"] = 0
+        active, _why = wx_window.detect_ime_active(log=lambda *a: None)
+        assert active is False
+        assert calls["enum"] == 1
+        # 私有实例被设置 argtypes，全局共享的那份必须原封不动
+        assert fake_user32.EnumWindows.argtypes is not None
+        assert ctypes.windll.user32.EnumWindows.argtypes is before
+    finally:
+        wx_window._USER32_PRIV = saved_user
+        wx_window._DWMAPI_PRIV = saved_dwm
+        wx_window._IME_CACHE.clear()
+        wx_window._IME_CACHE.update(saved_cache)
+
+
+def _popout_test_fakes(edit, auto_foreground=0):
+    import types
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def EditControl(self, AutomationId=None):
+            return edit if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return auto_foreground
+
+        def IsWindow(self, _hwnd):
+            return False
+
+        def SetForegroundWindow(self, _hwnd):
+            raise AssertionError("测试不该抢前台")
+
+    return (
+        types.SimpleNamespace(ControlFromHandle=lambda _h: FakeRoot()),
+        types.SimpleNamespace(SW_SHOWNOACTIVATE=4),
+        types.SimpleNamespace(
+            IsWindow=lambda _h: True,
+            IsIconic=lambda _h: False,
+            IsWindowVisible=lambda _h: True,
+            GetWindowText=lambda _h: "示例测试群",
+            ShowWindow=lambda *_a: None,
+        ),
+        types.SimpleNamespace(windll=types.SimpleNamespace(user32=FakeUser32())),
+    )
+
+
+def test_wx_window_popout_enter_cleared_counts_as_sent_no_resend():
+    class FakeVP:
+        def __init__(self):
+            self.Value = ""
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP()
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    edit = FakeEdit()
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+    logs = []
+
+    def fake_post_enter(_hwnd, ed):
+        # 模拟微信已经吃掉文字：输入框清空，但 SQLite 回读还没命中
+        ed.pattern.Value = ""
+        return True
+
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "纯后台已发出但库没回读", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            wait_text_landed=lambda _seg, _t: False,
+            already_sent=lambda _seg, _within=60: False,
+            sleep=lambda _s: None,
+            post_enter_fn=fake_post_enter,
+            ime_active_fn=lambda: (False, ""),
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            log=lambda *a: logs.append(a),
+        )
+    assert res["ok"] is True
+    assert res["文字已发"] == 1
+    assert edit.keys == []          # 绝不回退 SendKeys 重发
+    assert any("已清空" in " ".join(str(x) for x in row) for row in logs)
+
+
+def test_wx_window_popout_sendkeys_cleared_stops_second_enter():
+    class FakeVP:
+        def __init__(self):
+            self.Value = ""
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP()
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+            if "{Enter}" in keys:
+                # 回车后微信清空输入框，但库回读仍返回 False
+                self.pattern.Value = ""
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    edit = FakeEdit()
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "回车后空框", [], "示例测试群", "",
+            cfg={"副屏常驻": False},
+            wait_text_landed=lambda _seg, _t: False,
+            already_sent=lambda _seg, _within=60: False,
+            segment_sent=lambda _seg: False,
+            sleep=lambda _s: None,
+            post_enter_fn=lambda _h, _e: False,   # 后台回车没吃下，走 SendKeys
+            ime_active_fn=lambda: (False, ""),
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            log=lambda *a: None,
+        )
+    assert res["ok"] is True
+    # 只按一次回车；空框已证明发出，绝不补第二次
+    assert edit.keys.count("{Enter}") == 1
+
+
+def test_appmsg_type4_video_card_keeps_bili_url_pagepath_appid():
+    bv = "BV1ds11zQEJo"
+    raw = (
+        "<msg><appmsg><title>B 站视频分享</title><type>4</type>"
+        "<url>https://www.bilibili.com/video/%s?p=1</url>"
+        "<weappinfo><pagepath>pages/video/video?bvid=%s&amp;aid=123</pagepath>"
+        "<appid>wx_test_appid</appid></weappinfo></appmsg></msg>"
+    ) % (bv, bv)
+    card = wx_media.parse_appmsg_xml(raw)
+    assert card["url"] == "https://www.bilibili.com/video/%s?p=1" % bv
+    assert bv in card["pagepath"] and card["appid"] == "wx_test_appid"
+    out = wx_media.format_card_content(card)
+    assert "链接：https://www.bilibili.com/video/%s" % bv in out
+
+
+def test_appmsg_miniprogram_pagepath_bv_and_aid_links():
+    bv = "BV1ds11zQEJo"
+    raw = (
+        "<msg><appmsg><title>B 站小程序</title><type>33</type>"
+        "<weappinfo><pagepath>pages/video/video?bvid%%3D%s%%26aid%%3D123</pagepath>"
+        "<appid>wx_test_appid</appid></weappinfo></appmsg></msg>"
+    ) % bv
+    card = wx_media.parse_appmsg_xml(raw)
+    assert card["kind"] == "miniprogram"
+    assert card["appid"] == "wx_test_appid"
+    out = wx_media.format_card_content(card)
+    assert "链接：https://www.bilibili.com/video/%s" % bv in out
+
+    raw_aid = (
+        "<msg><appmsg><title>B 站小程序 aid</title><type>36</type>"
+        "<weappinfo><pagepath>pages/video/video?aid=456</pagepath></weappinfo>"
+        "</appmsg></msg>"
+    )
+    out_aid = wx_media.format_card_content(wx_media.parse_appmsg_xml(raw_aid))
+    assert "链接：https://www.bilibili.com/video/av456" in out_aid
+
+
+def test_quote_emoji_and_image_extract_md5_and_aeskey():
+    import wechat_bridge as wb
+
+    md5 = "0123456789abcdef0123456789abcdef"
+    aes = "0123456789abcdef"
+    image_raw = (
+        "<msg><appmsg><type>57</type><refermsg><type>49</type>"
+        "<content><![CDATA[<msg><img md5=\"%s\" aeskey=\"%s\"/></msg>]]></content>"
+        "</refermsg></appmsg></msg>"
+    ) % (md5, aes)
+    text, fps = wb.引用正文(image_raw)
+    assert text == "引用了一张图片"
+    assert fps == [md5, aes]
+
+    emoji_raw = (
+        "<msg><appmsg><type>57</type><refermsg><type>47</type>"
+        "<content><![CDATA[<msg><emoji md5=\"%s\" aeskey=\"%s\"/></msg>]]></content>"
+        "</refermsg></appmsg></msg>"
+    ) % (md5, aes)
+    text2, fps2 = wb.引用正文(emoji_raw)
+    assert text2 == "引用了一个表情包"
+    assert fps2 == [md5, aes]
+    assert wb.图指纹(emoji_raw) == md5
+    assert wb.图指纹列表(emoji_raw) == [md5, aes]
+
+
+def test_quote_video_type43_duration_is_human_readable():
+    import wechat_bridge as wb
+
+    raw = (
+        "<msg><appmsg><type>57</type><refermsg><type>43</type>"
+        "<content>null:13:0</content><svrid>99887766</svrid>"
+        "</refermsg></appmsg></msg>"
+    )
+    text, fps = wb.引用正文(raw)
+    assert text == "引用了一个视频（13秒）"
+    assert "null:13:0" not in text
+    assert "99887766" in fps
+
+
+def test_quote_image_cache_persists_md5_aeskey_and_disk_fallback():
+    import wechat_bridge as wb
+
+    md5 = "fedcba9876543210fedcba9876543210"
+    aes = "fedcba9876543210"
+    old_env = os.environ.get("DSH_HOME")
+    old_cache = dict(wb._引用图缓存)
+    old_loaded = wb._引用图缓存已加载
+    old_inbound = wb.INBOUND_DIR
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["DSH_HOME"] = td
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = False
+            img = _write(os.path.join(td, "orig.png"), b"\x89PNG\r\n\x1a\n")
+
+            wb.记引用图([md5, aes], img)
+            assert os.path.isfile(os.path.join(td, "wechat-refimg-cache.json"))
+
+            # 模拟桥重启：内存清空后从磁盘重新加载，aeskey 单键也能命中
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = False
+            assert wb.找引用图(aes) == img
+            assert wb.找引用图(md5) == img
+
+            # 缓存未命中时按 md5 查 stickers/<md5>.* 磁盘兜底
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = True
+            wb.INBOUND_DIR = os.path.join(td, "wechat-inbound")
+            sticker = _write(
+                os.path.join(wb.INBOUND_DIR, "stickers", md5 + ".gif"),
+                b"GIF89a")
+            assert wb.找引用图([aes]) == ""
+            assert wb.找引用图([md5]) == sticker
+    finally:
+        if old_env is None:
+            os.environ.pop("DSH_HOME", None)
+        else:
+            os.environ["DSH_HOME"] = old_env
+        wb._引用图缓存.clear()
+        wb._引用图缓存.update(old_cache)
+        wb._引用图缓存已加载 = old_loaded
+        wb.INBOUND_DIR = old_inbound
+
+
+def test_quote_image_wechat42_refermsg_parses_svrid_md5_aes():
+    """微信 4.2 图片引用：content 是转义 XML，svrid 在 refermsg 顶层。"""
+    import wechat_bridge as wb
+
+    md5 = "0123456789abcdef0123456789abcdef"
+    aes = "0123456789abcdef"
+    svrid = "9876543210123456789"
+    inner = '<msg><img aeskey="%s" md5="%s" length="123"/></msg>' % (aes, md5)
+    raw = (
+        "<msg><appmsg><type>57</type><refermsg><type>3</type>"
+        "<svrid>%s</svrid><content>%s</content></refermsg></appmsg></msg>"
+    ) % (svrid, html.escape(inner))
+    text, keys = wb.引用正文(raw)
+    assert text == "引用了一张图片"
+    assert md5 in keys and aes in keys and svrid in keys
+    assert "<img" not in text and "<svrid" not in text
+
+    # 4.2 也有 content 为空、只剩 svrid 的图片引用：不能退化成空白正文。
+    raw_empty = (
+        "<msg><appmsg><type>57</type><refermsg><type>3</type>"
+        "<svrid>%s</svrid><content></content></refermsg></appmsg></msg>"
+    ) % svrid
+    text2, keys2 = wb.引用正文(raw_empty)
+    assert text2 == "引用了一张图片"
+    assert keys2 == [svrid]
+
+
+def test_quote_image_cache_multi_key_svrid_and_local_id():
+    import wechat_bridge as wb
+
+    md5 = "fedcba9876543210fedcba9876543210"
+    aes = "fedcba9876543210"
+    svrid = "1234567890123456789"
+    chat = "demo@chatroom"
+    old_env = os.environ.get("DSH_HOME")
+    old_cache = dict(wb._引用图缓存)
+    old_loaded = wb._引用图缓存已加载
+    old_inbound = wb.INBOUND_DIR
+    old_resolver = wb._引用图反查器
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["DSH_HOME"] = td
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = False
+            wb._引用图反查失败.clear()
+            wb._设置引用图反查器(None)
+            img = _write(os.path.join(td, "orig.png"), b"\x89PNG\r\n\x1a\n")
+
+            wb.记引用图([md5, aes], img, svrid=svrid, local_id=77, chat=chat)
+            assert os.path.isfile(os.path.join(td, "wechat-refimg-cache.json"))
+
+            # 模拟重启：只靠持久化缓存，svrid / md5 / aeskey / local_id 都应命中。
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = False
+            assert wb.找引用图(svrid) == img
+            assert wb.找引用图(aes) == img
+            assert wb.找引用图(md5) == img
+            assert wb.找引用图([md5], chat=chat, local_id=77) == img
+    finally:
+        if old_env is None:
+            os.environ.pop("DSH_HOME", None)
+        else:
+            os.environ["DSH_HOME"] = old_env
+        wb._引用图缓存.clear()
+        wb._引用图缓存.update(old_cache)
+        wb._引用图缓存已加载 = old_loaded
+        wb._引用图反查失败.clear()
+        wb._设置引用图反查器(old_resolver)
+        wb.INBOUND_DIR = old_inbound
+
+
+def test_quote_image_reverse_lookup_reuses_file_and_downloads():
+    import wechat_bridge as wb
+
+    svrid = "2233445566778899001"
+    chat = "demo@chatroom"
+    keys = ["0123456789abcdef0123456789abcdef", "0123456789abcdef", svrid]
+    old_env = os.environ.get("DSH_HOME")
+    old_cache = dict(wb._引用图缓存)
+    old_loaded = wb._引用图缓存已加载
+    old_inbound = wb.INBOUND_DIR
+    old_resolver = wb._引用图反查器
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["DSH_HOME"] = td
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = False
+            wb._引用图反查失败.clear()
+            wb._设置引用图反查器(None)
+            wb.INBOUND_DIR = os.path.join(td, "wechat-inbound")
+
+            class FakeDB:
+                image_digest = ""
+                cfg_dword = 0
+
+                def __init__(self, local_id):
+                    self.local_id = local_id
+
+                def _run_msg_query(self, _chat, _builder):
+                    return [{
+                        "local_id": self.local_id, "local_type": 3,
+                        "server_id": int(svrid), "shard": "message__message_0.db",
+                        "sort_seq": 1,
+                    }]
+
+                def _shard_rows(self, _tables, _sql_ext, _params=()):
+                    return []
+
+                def get_image_rows(self, _chat, limit=3000):
+                    return []
+
+            # 1) 原消息已按 chatId_localId 落盘：直接复用，不重复解密。
+            reused = _write(
+                os.path.join(wb.INBOUND_DIR, "images", chat + "_77.jpg"),
+                b"\xff\xd8\xff\xe0demo")
+            p = wb.反查并落盘引用图(
+                FakeDB(77), None, chat, keys, inbound_dir=wb.INBOUND_DIR)
+            assert p == reused
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = False
+            assert wb.找引用图(svrid, chat=chat) == reused
+
+            # 2) 没有现成文件：用已就绪密钥按 svrid 取到 local_id 后解密落盘。
+            calls = []
+
+            class FakeDL:
+                _img_key = ("0123456789abcdef", 7)
+
+                def download_image(self, user, local_id, save_dir=None,
+                                   tier=None, shard=None, aes_key=None,
+                                   xor_key=None):
+                    calls.append((user, local_id, tier, shard, aes_key, xor_key))
+                    return _write(
+                        os.path.join(save_dir, "%s_%s.jpg" % (user, local_id)),
+                        b"\xff\xd8\xff\xe0full")
+
+            p2 = wb.反查并落盘引用图(
+                FakeDB(78), FakeDL(), chat, keys, inbound_dir=wb.INBOUND_DIR)
+            assert p2 and os.path.isfile(p2) and p2.endswith("_78.jpg")
+            assert calls and calls[0][1] == 78
+            assert calls[0][4:] == ("0123456789abcdef", 7)
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = False
+            assert wb.找引用图(svrid, chat=chat) == p2
+    finally:
+        if old_env is None:
+            os.environ.pop("DSH_HOME", None)
+        else:
+            os.environ["DSH_HOME"] = old_env
+        wb._引用图缓存.clear()
+        wb._引用图缓存.update(old_cache)
+        wb._引用图缓存已加载 = old_loaded
+        wb._引用图反查失败.clear()
+        wb._设置引用图反查器(old_resolver)
+        wb.INBOUND_DIR = old_inbound
+
+
+def test_quote_image_reverse_lookup_degrades_without_throwing():
+    import wechat_bridge as wb
+
+    chat = "demo@chatroom"
+    svrid = "3344556677889900112"
+    keys = [svrid]
+    old_env = os.environ.get("DSH_HOME")
+    old_cache = dict(wb._引用图缓存)
+    old_loaded = wb._引用图缓存已加载
+    old_inbound = wb.INBOUND_DIR
+    old_resolver = wb._引用图反查器
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["DSH_HOME"] = td
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = False
+            wb._引用图反查失败.clear()
+            wb._设置引用图反查器(None)
+            wb.INBOUND_DIR = os.path.join(td, "wechat-inbound")
+
+            class NonImageDB:
+                image_digest = ""
+                cfg_dword = 0
+
+                def _run_msg_query(self, _chat, _builder):
+                    return [{
+                        "local_id": 5, "local_type": 49,
+                        "server_id": int(svrid), "shard": "s0", "sort_seq": 1,
+                    }]
+
+                def get_image_rows(self, _chat, limit=3000):
+                    return []
+
+            class BoomDB:
+                def _run_msg_query(self, _chat, _builder):
+                    raise RuntimeError("db busy")
+
+                def get_image_rows(self, _chat, limit=3000):
+                    raise RuntimeError("db busy")
+
+            assert wb.反查并落盘引用图(
+                NonImageDB(), None, chat, keys, inbound_dir=wb.INBOUND_DIR) == ""
+            assert wb.反查并落盘引用图(
+                BoomDB(), None, chat, keys, inbound_dir=wb.INBOUND_DIR) == ""
+
+            # resolver 抛错：find 必须吞掉并返回空串。
+            def _boom(_keys, chat=""):
+                raise RuntimeError("boom")
+
+            assert wb.找引用图([svrid], chat=chat, resolver=_boom, timeout=0.2) == ""
+
+            # resolver 卡住：硬超时立即降级，不能拖住监听线程。
+            def _slow(_keys, chat=""):
+                time.sleep(0.3)
+                return ""
+
+            start = time.time()
+            assert wb.找引用图(
+                ["4455667788990011223"], chat=chat,
+                resolver=_slow, timeout=0.05) == ""
+            assert time.time() - start < 0.5
+    finally:
+        if old_env is None:
+            os.environ.pop("DSH_HOME", None)
+        else:
+            os.environ["DSH_HOME"] = old_env
+        wb._引用图缓存.clear()
+        wb._引用图缓存.update(old_cache)
+        wb._引用图缓存已加载 = old_loaded
+        wb._引用图反查失败.clear()
+        wb._设置引用图反查器(old_resolver)
+        wb.INBOUND_DIR = old_inbound
+
+
+def test_wx_window_popout_read_none_does_not_use_empty_shortcut():
+    """UIA 读不到 Value（None）时，绝不能把「空框」当成微信已发出。"""
+
+    class FakeVP:
+        def __init__(self):
+            self.Value = ""
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP()
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    edit = FakeEdit()
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+
+    def fake_post_enter(_hwnd, ed):
+        # 回车后 UIA 突然读不到值：必须保守，不能当空框已发
+        ed.pattern.Value = None
+        return True
+
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "读不到值不能当已发", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            wait_text_landed=lambda _seg, _t: False,
+            already_sent=lambda _seg, _within=60: False,
+            sleep=lambda _s: None,
+            post_enter_fn=fake_post_enter,
+            ime_active_fn=lambda: (False, ""),
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            log=lambda *a: None,
+        )
+    assert res["ok"] is False
+    assert res.get("need_focus") is True
+    assert edit.keys == []
+
+
+def test_resolve_bili_short_url_skips_non_bili_without_request():
+    class _Boom:
+        def open(self, *_a, **_k):
+            raise AssertionError("非 B 站域名绝不能发请求")
+
+    url = "http://127.0.0.1/x"
+    assert wx_media.resolve_bili_short_url(url, opener=_Boom()) == url
+
+
+def test_resolve_bili_short_url_follows_302_to_clean_bv_url():
+    opener = _FakeShortOpener([
+        "https://www.bilibili.com/video/BV1xx411c7mD?spm_id_from=333.999",
+    ])
+    assert wx_media.resolve_bili_short_url(
+        "https://b23.tv/2L7u5Uf", opener=opener
+    ) == "https://www.bilibili.com/video/BV1xx411c7mD"
+    assert len(opener.calls) == 1
+    # HEAD 只拿响应头，不下载正文
+    assert opener.calls[0]["method"] == "HEAD"
+    assert opener.calls[0]["url"] == "https://b23.tv/2L7u5Uf"
+
+
+def test_resolve_bili_short_url_rejects_internal_redirect():
+    opener = _FakeShortOpener(["http://127.0.0.1/admin"])
+    short = "https://b23.tv/2L7u5Uf"
+    assert wx_media.resolve_bili_short_url(short, opener=opener) == short
+    assert len(opener.calls) == 1
+
+
+def test_resolve_bili_short_url_stops_after_two_hops():
+    opener = _FakeShortOpener([
+        "https://b23.tv/hop1",
+        "https://b23.tv/hop2",
+        "https://www.bilibili.com/video/BV1xx411c7mD",
+    ])
+    short = "https://b23.tv/start"
+    assert wx_media.resolve_bili_short_url(short, opener=opener) == short
+    assert len(opener.calls) == 2
+
+
+def test_resolve_bili_short_url_av_and_network_error_fallback():
+    opener = _FakeShortOpener([
+        "https://www.bilibili.com/video/av123456?p=2",
+    ])
+    assert wx_media.resolve_bili_short_url(
+        "https://bili2233.cn/abc", opener=opener
+    ) == "https://www.bilibili.com/video/av123456"
+
+    class _Broken:
+        def open(self, *_a, **_k):
+            raise TimeoutError("boom")
+
+    short = "https://b23.tv/2L7u5Uf"
+    assert wx_media.resolve_bili_short_url(short, opener=_Broken()) == short
+
+
+def test_bridge_expand_bili_short_links_in_text():
+    import wechat_bridge as wb
+
+    canonical = "https://www.bilibili.com/video/BV1xx411c7mD"
+    with mock.patch.object(
+            wb, "resolve_bili_short_url", lambda _url, **_kw: canonical):
+        assert wb.展开B站短链("看这个 https://b23.tv/2L7u5Uf 笑死") == (
+            "看这个 %s 笑死" % canonical)
+        # 没有 scheme、后面紧跟中文标点也能正确展开并保留标点
+        assert wb.展开B站短链("b23.tv/abc，好看") == canonical + "，好看"
+        # 失败时原样保留，不破坏正文
+    with mock.patch.object(
+            wb, "resolve_bili_short_url",
+            lambda url, **_kw: url):
+        raw = "https://b23.tv/2L7u5Uf 打不开"
+        assert wb.展开B站短链(raw) == raw
+
+
+def test_quote_refmsg_timestamp_md5_is_sticker():
+    import wechat_bridge as wb
+
+    md5 = "0123456789abcdef0123456789abcdef"
+    raw = (
+        "<msg><appmsg><type>57</type><refermsg><type>47</type>"
+        "<content>1796065942369:0:%s</content>"
+        "</refermsg></appmsg></msg>"
+    ) % md5
+    text, fps = wb.引用正文(raw)
+    assert text == "引用了一个表情包"
+    assert fps == [md5]
+
+    # 即使没有 type=47，时间戳:md5 格式本身也足以识别为表情包
+    raw2 = raw.replace("<type>47</type>", "")
+    text2, fps2 = wb.引用正文(raw2)
+    assert text2 == "引用了一个表情包"
+    assert fps2 == [md5]
+
+
+def test_quote_escaped_card_xml_extracts_title():
+    import html as _html
+
+    import wechat_bridge as wb
+
+    inner = (
+        "<msg><appmsg><type>5</type>"
+        "<title>B 站视频：猫猫 &amp; 狗狗</title>"
+        "<url>https://www.bilibili.com/video/BV1xx411c7mD</url>"
+        "</appmsg></msg>"
+    )
+    raw = (
+        "<msg><appmsg><type>57</type><refermsg><type>49</type>"
+        "<content>%s</content></refermsg></appmsg></msg>"
+    ) % _html.escape(inner)
+    text, fps = wb.引用正文(raw)
+    assert text == "[卡片] B 站视频：猫猫 & 狗狗"
+    assert fps == []
+
+
+def test_bili_url_from_card_ignores_paid_and_non_bili_aid():
+    # 普通卡片的 paid=5 绝不能变成 B 站 av5
+    assert wx_media.bili_url_from_card(
+        {"url": "https://shop.example/item?paid=5"}) == ""
+    assert wx_media.bili_url_from_card(
+        {"pagepath": "pages/shop?paid=5"}) == ""
+    # 非 B 站域名的 aid 也不猜
+    assert wx_media.bili_url_from_card(
+        {"url": "https://example.com/?aid=5"}) == ""
+    # pagepath 里的 aid 才可信
+    assert wx_media.bili_url_from_card(
+        {"pagepath": "pages/video?aid=456"}) == (
+            "https://www.bilibili.com/video/av456")
+    # 明确 B 站域名上下文里的 aid 也可信
+    assert wx_media.bili_url_from_card(
+        {"url": "https://www.bilibili.com/video?aid=456"}) == (
+            "https://www.bilibili.com/video/av456")
+    # BV 边界：前后粘连字母数字不认，独立 BV 才认
+    assert wx_media.bili_url_from_card(
+        {"title": "xBV1ds11zQEJoy"}) == ""
+    assert wx_media.bili_url_from_card(
+        {"title": "看 BV1ds11zQEJo 这个"}) == (
+            "https://www.bilibili.com/video/BV1ds11zQEJo")
 
 
 if __name__ == "__main__":

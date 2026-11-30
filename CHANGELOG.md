@@ -2,6 +2,50 @@
 
 版本号规矩：每改一次 +0.0.1，末位满 10 进位。
 
+## 未发布（稳定性与可靠性大修：ctypes / 防连发 / B 站卡片 / 引用图 / 告别防复读 / 启停防双桥）
+
+- **引用图片彻底修复（新图 + 历史图 + 出站自发图）**：实测 4.2 图片引用的 `<refermsg><content>` 本身带 md5/aeskey，`<svrid>` 也在；失败原因是原图来自桥自身出站发送（临时源文件发完即删、自发消息被收件过滤），既没进 `images/` 也没登记引用缓存，旧实现又只查 md5/aeskey 缓存与 `stickers/<md5>`，所以必然未命中。现在：①普通图片/表情包落盘与出站发图都按 `md5 + aeskey + svrid + chatId:localId` 多键持久化，出站图先复制到 `images/ref_*` 再登记；②`引用正文` 同时提取 `<svrid>`、转义 XML 里的 md5/aeskey，并兼容 `type=3` 空 `<content>`/纯指纹格式；③缓存未命中时按 svrid 单条只读反查原消息，命中 `local_id` 后先复用 `images/<chatId>_<localId>.*`，没有则用已就绪图片密钥走现有解密落盘并补记缓存；④反查放在硬超时线程里，DB 忙/非图片/无密钥/异常一律优雅降级纯文本，绝不卡监听主循环，也绝不触发会长时间等待的图片密钥内存扫描。
+- **根除桌面级联隐患（P0）**：`wx_window.py` 全部 `.argtypes/.restype` 改用模块私有 `WinDLL`，彻底杜绝污染全局 `ctypes.windll.user32.EnumWindows` 引发的 `ArgumentError`；`send_one` 无论成功/失败都在尝试发送后记自身时间，`_keyboard_send` 与 `_press_enter` 每次按键前强校验微信前台并用 `try/finally` 释放 Ctrl，`_uia_保活线程` 非阻塞拿锁不卡主发送。
+- **根治独立子窗连发多遍 & 短句误吞**：`send_via_popout_window` 敲完回车后回读输入框（`read_control_value` 严格保留 `None` 不伪装空串），确认原本写进的字已变空即判微信已发出、绝不回退主窗抢鼠标重发；`_回读同文` 改为去空白精确相等或双方 ≥12 字严格前缀，彻底消除对方发单字「好/嗯」吞掉长回复的坑。
+- **B 站分享卡片直接看片**：`wx_media.py` 补齐 `weappinfo.pagepath / appid` 提取，保留 `type=4` 与默认卡片 `url`，新增严格边界的 `bili_url_from_card` 提取 BV / `aid` / `b23.tv`（`paid=` 不误判），`host_logic.js` 的 `buildMediaToolHint` 同步支持 `av\d+` 链接。
+- **b23.tv 短链自动展开**：`wx_media.py` 新增 `resolve_bili_short_url` —— 仅接受 `b23.tv` / `bili2233.cn` 的 http(s) 短链（无 userinfo、标准端口），用禁止自动跳转的 `HTTPRedirectHandler` 只读 `Location`、最多跟 2 跳，每跳目标 host 严格限定 `b23.tv` / `bili2233.cn` / `*.bilibili.com`，命中 BV / av 后归一成 `https://www.bilibili.com/video/...`；任何超时 / 网络异常原样返回短链。`wechat_bridge.py` 对卡片与普通文本里的短链先展开再交给宿主，`host_logic.js` 提示改为优先传完整 `bilibili.com/video/BV...` 或 BV 号，避免误导模型。
+- **微信 4.2 引用表情包 / 卡片标题**：`引用正文` 识别 `<refermsg><content>` 的 `时间戳:0:<32位md5>`（含 `type=47` 且正文含 md5 的兜底），直接返回「引用了一个表情包」+ md5，命中 `stickers/<md5>.*` 原图；转义 `<msg><appmsg>...` 引用则抽 `<title>` 显示为「引用：[卡片] 标题」，不再只显示「引用了一条消息」。
+- **引用图片 / 表情包 / 视频 & 版本号解析**：`<emoji>` 引用补提 md5 指纹、`<refermsg><type>43</type>` 显示「引用了一个视频（N秒）」不再露 `null:13:0`；引用图缓存改为 `md5 + aeskey` 双键磁盘持久化（`$DSH_HOME/wechat-refimg-cache.json`）并兜底查 `stickers/<md5>.*`（本次进一步扩展为 `svrid + local_id` 多键与历史图反查）；`_parse_version_tuple` 正确解析 `1.4.0-enhanced.2` 不再错认成 `v1.1.0`。
+- **下线告别彻底防复读 & 启停防双桥 & 前端防卡死**：`host.js` 启停加互斥锁 + 卸载清自启定时器 + `taskkill /T /F` 防孤儿双桥；保存设置先落盘再按新配置判断告别、告别去 `urgent` 且 `planRetryOnFailure` 禁重试、冷却落盘 `wechat-bridge-goodbye.json`、`filterRestoredOutbox` 启动丢弃残留告别、超时清理 `outbox` 与 `交付记录`、收紧 `ackSucceeded`（仅 `ok === true`）与 `matchDeliveryRecord` 精确匹配杜绝告别自续命；`client.js` 补 `AbortController` 超时（启动 35s）、全按钮 `try/finally` 释放忙状态，停桥前保存失败直接取消停止。
+
+## 未发布（表情包彻底修 / 人物卡提炼关思考 / 自锁闭环二审加固）
+
+- **上线撒娇遇防打断 `defer` 自动渐进重试补发**：桥接启动后 `_连上撒娇` 不再因主人正在打字 / 输入法组合 / 全屏护航只打一行日志就放弃；抽成可注入 `send_fn / sleep_fn / now_fn` 的 `wx_ops.send_with_defer_retry`，仅对 `defer=True` 按 `calc_defer_retry`（默认 180 秒 / 25 次）渐进等待补发，硬失败立刻停止；重试成功同样落盘 `wx-greeting.json` 并注明第 N 次重试成功，等待期间响应进程停机信号。
+- **群聊恢复发表情包 & 绝不漏发字面标记**：`GROUP_SLIM_TOOLS` 加入 `send_meme` 并加防回归单测；新增 `fuzzyMatchMemeCaption` 二级模糊匹配；统一 `turn/end`、`wx_say`、`/send` 三大出口走 `摘表情标记`（开启 `stripUnmatched: true` 并规整残留多余空白），未命中图的 `[表情: ...]` 不再以原文发进微信。
+- **人物卡自动提炼防思考吃光预算**：新增 `buildChatRequestBody`，对 DeepSeek 接口的 `调轻量画像模型` 与 `问一句` 自动附带 `thinking: { type: 'disabled' }`，并将轻量画像 `max_tokens` 从 `220` 提升至 `600`，解决思考过程耗光 token 导致的大量空返回。
+- **人物卡自动总结提速 + 待总结样本持久化**：首次成卡门槛由 6 句降到 3 句、已有画像刷新由 12 句降到 5 句、两次提炼冷却由 30 分钟降到 8 分钟；待总结发言样本单独落盘到 `$DSH_HOME/wechat-profile-samples.json`（每人最多 16 条，含 `pending`），DSH 重启不再清零；提炼成功只清已总结部分，失败 / 解析错误保留样本待重试，人物卡删除或过期清理时同步收掉孤儿样本。
+- **视觉密钥不缓存空值 & 表情包收发加固**：`lib/vision.js` 的 `读鲸鱼钥匙` 改为非空密钥 60 秒 TTL 缓存、读空不缓存，缺密钥时节流显式告警且日志路径改为 `basename` 脱敏；Python 侧 `_保存表情包` 补齐 `stickers` md5 优先查缓存 + `fetch_sticker_bytes` 微信/腾讯 CDN 白名单防 SSRF + 8MB 魔数校验 + 明确失败日志；白字透明贴纸自动铺深灰底防隐身；独立子窗发图成功补打脱敏日志。
+- **自锁闭环二审加固**：内层 `send_via_popout_window`/`_background_guard` 透传 `since_self_send_ms` 宽限、纯后台清自身残留传 `allow_keyboard=False` 绝不抢焦点；可信聊天头部标题不过滤占位词且 `chat_target_matches` 先精确比对；`restore_foreground_safely` 仅在当前前台仍为刚被顶起的独立子窗 `hwnd` 时才还焦点。
+
+## 未发布（发送自锁 / 自身 idle / 误读标题修复）
+
+- **独立子窗前台自锁闭环**：`_background_guard` 在目标独立子窗位于前台时不再无条件延后；只有输入法正在组合、输入框有真草稿、或 2 秒内仍有键鼠活动才延后。idle >= 2 秒且无草稿/IME 时直接放行，斩断「子窗停在前台 → 每轮都延后 → 死锁 180 秒」闭环。
+- **自身发送顶前台 / 重置 idle 解耦**：纯后台发送收尾若发现微信自己把子窗顶到前台且当前无 IME，按「副屏常驻」温和沉底，并用一次安全的 `AttachThreadInput` + `SetForegroundWindow(fg_before)` 把焦点还给原窗口（当前前台仍属微信才动手，失败只记日志不阻塞，绝不循环）。桥同时记录最近一次自身发送结束的单调时钟，快通道门禁在 2.5 秒宽限内、目标子窗无草稿且 IME 未激活时，不再把自身重置的 idle 误判为主人打字；IME 活跃或用户在别的窗口持续打字仍正常延后。
+- **私聊误读「输入」标题**：微信 4.2 主窗 `chat_input_field.Name` 是控件占位词「输入」，不再拿它当会话标题；优先读 `ChatInfoView` / `ChatTitleBarMasterView` 的 `current_chat_name_label`，过滤「输入」「搜索」等占位词，找不到才回退旧字段。真正触发防发错群拦截时补打 `title` / `automation_id` / 候选控件 Name 诊断。
+- **发送排错增强**：`send_one` 的异常日志补异常类型与 `traceback.format_exc(limit=3)` 关键栈帧，避免只看到一行 `ArgumentError` 却定位不到触发行。
+- **隐私清理**：移除 ASR 回退里写死的本机工作区路径，只保留 `DSH_HOME` 下的动态探测；测试夹具有 `wxid_placeholder` 命名不再触发长 wxid 误报。
+- **回归单测**：覆盖子窗前台 idle 5000ms 放行、idle 500ms 延后、IME 活跃延后、草稿优先延后、自身发送宽限与 IME/异地打字保护、标题占位词过滤与真实标题优先读取。
+
+## 未发布（拍一拍身份识别二审加固）
+
+- **`at_me` 确定性判定前置**：先按 `pattedusername` 精确比对本机 wxid；明确非本机 wxid 直接排除，群里第三人昵称恰好同名也不会误判；「自己」只有本机拍自己才算，别人拍「自己」一律不算；纯文本无 wxid 时仅允许长度 >=2 的非泛化装饰昵称子串匹配。
+- **系统事件判定收紧**：桥接只在 `<sysmsg>` / `<revokemsg>` / `<patinfo>` / `<pat>` / 明确系统类型时才解析；`parse_system_event` 的拍一拍 XML 标签识别不再误命中 `<path>`，纯文本「拍了拍」只认系统消息类型，普通聊天、链接卡片、引用卡片标题即使含「拍了拍」也不会被抢走。
+- **昵称不再被裸 wxid 污染**：查名全失败时保持空昵称，按现有逻辑自然降级为「群友 / 对方」；`db.get_nickname` 原样返回 wxid 时也按失败处理，绝不写入宿主人物卡。
+- **本机身份动态化**：`本机wxids()` 实时读取当前登录微信号，兼容账号延迟就绪 / 换号；本机昵称 / 备注安全并入 `self_names`；本机拍别人直接跳过，避免自言自语。
+- **解析边界与缓存**：占位符名字清洗后仍是裸 wxid 则拒绝，正文反替换的 wxid 边界字符集补上 `-` 与 `_WXID_RE` 对齐；人物卡 JSON 损坏时按 mtime 缓存空表，避免每次拍一拍反复读盘。
+
+## 未发布（拍一拍身份识别修复）
+
+- **微信 4.2 拍一拍不再丢拍人者**：4.2 把拍一拍落成 appmsg `type=62` 的 `patinfo`，`sender_username` 为空、`template` 里只有 `${wxid_...}` 占位符。解析器现在完整提取 `fromusername` / `pattedusername` / `chatusername`，优先使用微信自带的可读 `title`，并用联系人表 / 群名片持久表 / 宿主人物卡把 wxid 翻成昵称；`text` 不再把 `${wxid_...}` 裸交给模型。
+- **发送者回填 / 主人判断**：桥接把 `from_wxid` 回填为 `senderId`、把 `from_name` 回填为 `sender`，群批量日志、群日记与 `/receive` 都能显示「谁拍了谁」，宿主可直接按 wxid 判主人；纯文本拍一拍（中英文引号 / 无引号 / 你 / 我 / 裸 wxid）同样识别。
+- **`at_me` 精确化**：新增 `self_wxids` 与 `<pattedusername>` 精确比对，群名片变化不漏判；「自己拍别人」不再因正文出现自称而误判为拍我。
+- **单测**：覆盖 4.2 XML 占位符翻译、HTML 标签混合、可读 title 兜底、纯文本引号/无引号/你/我、裸 wxid 翻译、resolver 异常降级与「自己拍别人」不误判。
+
 ## 未发布（新建 / 轮换 / 唤醒会话模型兜底）
 
 - **唤醒老会话不再丢模型**：`ctx.agents.resume` 优先从「本会话缓存 → DSH 全局默认模型」取完整 `{ provider, model }` 作为 `agentOptions` 兜底；老会话日志里已有 `model/selection` / `request/header` 时仍以持久化选择为准，绝不误杀。

@@ -17,6 +17,7 @@ DSH · 微信桥接（不注入、不修改微信）
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import html
 import json
@@ -47,23 +48,24 @@ from wx_batch import (plan_packages, batch_text, hint_for, strip_silence, image_
                      backoff_active, pacing_summary, TIER_FIXED, TIER_MENTION,
                      BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC, FLOOD_WINDOW_SEC,
                      HOT_WINDOW_SEC, COOLDOWN_RESET_SEC, JITTER_MAX,
-                     chat_target_matches,
+                     chat_target_matches, is_placeholder_chat_title,
                      match_popout_window)
 from wx_media import (
     RecentMessageCache, parse_appmsg_xml, format_card_content,
     download_media_thumb, parse_video_meta, analyze_local_video,
-    is_video_file_card,
-    parse_system_event, parse_voice_meta,
-    transcribe_voice, prepare_image_for_paste, clipboard_text_guard,
+    is_video_file_card, resolve_bili_short_url,
+    parse_system_event, parse_voice_meta, parse_emoji_attrs,
+    fetch_sticker_bytes, transcribe_voice, prepare_image_for_paste,
+    clipboard_text_guard,
 )
 from wx_ops import (
     HealthTracker, calc_typing_delay, calc_reply_pacing_delay, calc_defer_retry,
-    cleanup_old_files, notify_windows,
+    cleanup_old_files, notify_windows, send_with_defer_retry,
 )
 from wx_window import (
     detect_fullscreen_app, detect_ime_active, draft_has_content,
-    enum_popout_windows, find_main_window, fix_window, get_idle_ms,
-    install_cursor_guard_click, popout_display_names,
+    enum_popout_windows, find_main_window, find_popout_input, fix_window, get_idle_ms,
+    install_cursor_guard_click, popout_display_names, read_control_value,
     put_image_dib, restore_window, restrict_to_wechat_processes,
     send_via_popout_window, set_clipboard_text, should_defer_fastpath,
     snapshot_window, strong_foreground, wait_for_user_idle,
@@ -191,6 +193,149 @@ def _清洗会话名(name):
         return cleaned or raw
 
 
+# 微信 4.2 主窗输入框 Name 只是占位词「输入」；真正的会话标题在
+# ChatInfoView / ChatTitleBarMasterView 的 current_chat_name_label 上。
+_CHAT_TITLE_AID = "current_chat_name_label"
+_CHAT_TITLE_AID_PATH = (
+    "top_content_h_view.top_spacing_v_view.top_left_info_v_view."
+    "big_title_line_h_view." + _CHAT_TITLE_AID
+)
+_CHAT_TITLE_CONTAINER_CLASSES = ("mmui::ChatInfoView", "mmui::ChatTitleBarMasterView")
+
+
+def _控件字段(ctrl, field):
+    try:
+        return str(getattr(ctrl, field, "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _遍历控件(root, max_depth=10, max_nodes=500):
+    """只读 BFS；限深限量，避免微信 UIA 树异常时卡住发送线程。"""
+    queue = [(root, 0)]
+    seen = 0
+    while queue and seen < max_nodes:
+        current, depth = queue.pop(0)
+        seen += 1
+        yield current, depth
+        if depth >= max_depth:
+            continue
+        try:
+            children = current.GetChildren() or []
+        except Exception:
+            children = []
+        for child in children:
+            queue.append((child, depth + 1))
+
+
+def _读当前会话标题(engine):
+    """只读当前真实会话标题，区分「可信头部控件」与「兜底来源」。
+
+    微信 4.2 的 ``chat_input_field.Name`` 是「输入」，不能当会话名；优先读
+    ChatInfoView / ChatTitleBarMasterView 里的 ``current_chat_name_label``。
+    来自可信聊天头部控件的标题不做占位词过滤（真实联系人/群名可能就叫
+    「输入」「搜索」）；只有 ``current_chat()`` / 输入框 Name 兜底来源才过滤。
+
+    返回 ``(title, diag)``；diag 含 source / title / automation_id / candidates，
+    供「防发错群」拦截时打出可观测的现场。
+    """
+    diag = {"source": "", "title": "", "automation_id": "", "candidates": []}
+
+    def _note(ctrl):
+        if len(diag["candidates"]) >= 8:
+            return
+        name = _控件字段(ctrl, "Name")
+        if not name:
+            return
+        diag["candidates"].append({
+            "title": name[:80],
+            "automation_id": _控件字段(ctrl, "AutomationId")[:120],
+            "class": _控件字段(ctrl, "ClassName")[:80],
+        })
+
+    root = None
+    try:
+        root = getattr(engine, "_win", None)
+    except Exception:
+        root = None
+    if root is None:
+        try:
+            import uiautomation as auto
+
+            hwnd = find_main_window(log)
+            if hwnd:
+                root = auto.ControlFromHandle(hwnd)
+        except Exception:
+            root = None
+
+    if root is not None:
+        for cls in _CHAT_TITLE_CONTAINER_CLASSES:
+            sub = None
+            try:
+                candidate = root.GroupControl(ClassName=cls)
+                if candidate is not None and candidate.Exists(0.5, 0.1):
+                    sub = candidate
+            except Exception:
+                sub = None
+            if sub is None:
+                continue
+            # 先试已知精确路径，命中就省一次子树遍历。
+            label = None
+            try:
+                exact = sub.TextControl(AutomationId=_CHAT_TITLE_AID_PATH)
+                if exact is not None and exact.Exists(0.25, 0.05):
+                    label = exact
+            except Exception:
+                label = None
+            if label is None:
+                for ctrl, _depth in _遍历控件(sub):
+                    aid = _控件字段(ctrl, "AutomationId")
+                    name = _控件字段(ctrl, "Name")
+                    if name:
+                        _note(ctrl)
+                    if _CHAT_TITLE_AID in aid.lower() and bool(name):
+                        label = ctrl
+                        break
+            if label is not None:
+                title = _控件字段(label, "Name")
+                # 可信聊天头部控件：不做占位词过滤，真实会话名可能就叫「输入」。
+                if title:
+                    diag.update(source=cls, title=title,
+                                automation_id=_控件字段(label, "AutomationId"))
+                    return title, diag
+            # 部分小版本的容器自身 Name 就是会话标题（可信头部，不过滤占位词）。
+            sub_name = _控件字段(sub, "Name")
+            if sub_name:
+                diag.update(source=cls + ".Name", title=sub_name,
+                            automation_id=_控件字段(sub, "AutomationId"))
+                return sub_name, diag
+
+    # 旧版本 / 独立子窗：current_chat() 可能直接给真实标题。
+    try:
+        title = str(engine.current_chat() or "").strip()
+    except Exception:
+        title = ""
+    if not is_placeholder_chat_title(title):
+        diag.update(source="current_chat", title=title)
+        return title, diag
+
+    # 最后才退回输入框 Name（老版本这里就是会话名；4.2 的「输入」会被过滤）。
+    edit = None
+    try:
+        edit = engine._chat_input()
+        title = _控件字段(edit, "Name")
+    except Exception:
+        title = ""
+    title = _清洗会话名(title)
+    if not is_placeholder_chat_title(title):
+        diag.update(source="chat_input.Name", title=title,
+                    automation_id=_控件字段(edit, "AutomationId"))
+        return title, diag
+
+    diag["source"] = diag["source"] or "none"
+    return "", diag
+
+
 def _黑名单表(v):
     """{群名: [人名]} 洗成 {归一化的群: set(归一化的人)}；形状不对就当空的。"""
     out = {}
@@ -267,6 +412,45 @@ VISION_CACHE = os.path.join(os.path.dirname(INBOUND_DIR), "wechat-vision-cache.j
 WX_TMP_DIR = os.path.join(os.path.dirname(INBOUND_DIR), "wx-tmp")
 # 宿主版本 ≥1.2.0 时它自己会看图；老宿主就由桥接先看好再发文字
 HOST_VERSION = (1, 1, 0)
+
+
+def _parse_version_tuple(value, default=(1, 1, 0)):
+    """宽松解析宿主版本号：取前 3 段数字，``1.4.0-enhanced.2`` → ``(1, 4, 0)``。
+
+    以前用 ``int(x) for x in v.split(".")[:3]``，遇到 ``enhanced`` 这段直接
+    抛异常并回落 ``(1, 1, 0)``，导致宿主明明是新版却被当成老宿主重复看图。
+    """
+    try:
+        nums = re.findall(r"\d+", str(value or ""))[:3]
+        if not nums:
+            return tuple(default)
+        parts = [int(x) for x in nums]
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts)
+    except Exception:
+        return tuple(default)
+
+
+def _回读同文(sent_text, stored_text):
+    """判断 SQLite 回读的正文是否就是刚发出去的那句（防短句误吞）。
+
+    只认两种：
+      1. 去空白后完全相等；
+      2. 双方去空白后都 >= 12 字，且一方是另一方的前缀（长文落库折行/截断）。
+
+    绝不无长度限制地双向 `in`：对方库里刚好有一条「好 / 嗯」，否则会把
+    「好呀，我晚上八点到」这类回复误判成已发出并吞掉。
+    """
+    squash = re.sub(r"\s+", "", str(sent_text or ""))
+    cs = re.sub(r"\s+", "", str(stored_text or ""))
+    if not squash or not cs:
+        return False
+    if cs == squash:
+        return True
+    if min(len(cs), len(squash)) >= 12:
+        return cs.startswith(squash) or squash.startswith(cs)
+    return False
 
 
 def _活跃群列表():
@@ -491,71 +675,664 @@ def parse_args():
 # 她看不见 @ 的是谁；只发一句「@某人」的消息还会被当空消息丢掉）。见文件顶部 import。
 
 
+# ---------- B 站短链自动展开 ----------
+# 微信卡片 / 普通文本里常是 b23.tv 短链，而 bili_humanism_read 只认完整
+# bilibili.com/video/BV... 或裸 BV 号。接手时先展开，模型拿到的就是规范地址。
+_BILI_SHORT_IN_TEXT_RE = re.compile(
+    r"(?<![0-9A-Za-z_])((?:https?://)?(?:b23\.tv|bili2233\.cn)/"
+    r"[^\s\"'<>）)，。；、！？：\]}]+)",
+    re.I,
+)
+
+
+def 展开B站短链(text, limit=2):
+    """把正文中的 b23.tv / bili2233.cn 短链展开成规范视频地址；失败原样保留。"""
+    if not text or not isinstance(text, str):
+        return text
+    used = [0]
+
+    def _替换(match):
+        if used[0] >= limit:
+            return match.group(0)
+        raw = match.group(1)
+        trimmed = raw.rstrip(".,;，。；、")
+        suffix = raw[len(trimmed):]
+        target = trimmed
+        if not re.match(r"(?i)^https?://", target):
+            target = "https://" + target
+        used[0] += 1
+        try:
+            resolved = resolve_bili_short_url(target)
+        except Exception:
+            return match.group(0)
+        if resolved and resolved != target and "bilibili.com/video/" in resolved:
+            return resolved + suffix
+        return match.group(0)
+
+    try:
+        return _BILI_SHORT_IN_TEXT_RE.sub(_替换, text)
+    except Exception:
+        return text
+
+
 # ---------- 引用消息（含「引用了一张图片」） ----------
 # 2026-11-28：以前引用一张图，桥接会把被引用那张图的原始 XML
 # （`<?xml ... <img aeskey=...>`）当文字塞进她的上下文，她看到的是一串源码。
 # 现在只给一句「引用了一张图片」；如果那张图刚发过、本地还留着，就把图一起交给
 # 宿主去看图（宿主会描述成「对方发来一张图片：…」），不用重新下载。
 
-_REFER_BLOCK = re.compile(r"<refermsg>.*?<content>(.*?)</content>", re.S)
+_REFER_BLOCK = re.compile(r"<refermsg\b[^>]*>(.*?)</refermsg\s*>", re.S | re.I)
+_RE_REFER_CONTENT = re.compile(r"<content\b[^>]*>(.*?)</content\s*>", re.S | re.I)
+_RE_REFER_TYPE = re.compile(r"<type>\s*(\d+)\s*</type>", re.I)
+_RE_CDATA = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
+_RE_VIDEO_PLACEHOLDER = re.compile(r"^\s*null\s*:\s*(\d+)\s*:\s*(\d+)\s*$", re.I)
+_RE_VIDEO_LENGTH = re.compile(
+    r"\b(?:playlength|videoplaylength|duration)\s*[=:]\s*[\"']?(\d+)", re.I)
+_RE_REFER_SVRID = re.compile(r"<svrid\b[^>]*>(.*?)</svrid\s*>", re.I | re.S)
+# 兼容旧变量名（视频引用曾单独用这个名字）。
+_RE_VIDEO_SVRID = _RE_REFER_SVRID
+# 微信 4.2 引用表情包的正文不是 XML，而是 "时间戳:0:<32位md5>"。
+_RE_REFER_EMOJI_MD5 = re.compile(
+    r"^\s*\d+:\d+:([0-9a-fA-F]{32})(?:[:\s]|$)")
+_RE_REFER_HEX32 = re.compile(
+    r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])")
+_RE_REFER_TITLE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.S | re.I)
 _RE_IMG_MD5 = re.compile(r'md5="([0-9a-fA-F]{32})"')
 _RE_IMG_AES = re.compile(r'aeskey="([0-9a-fA-F]{16,64})"')
 
-# 图片指纹 -> 本地路径。只记最近见过的几十张，重启即清。
+# 图片引用键（md5 / aeskey / svrid / 会话内 local_id）→ 本地路径。上限 500，
+# 持久化到 $DSH_HOME/wechat-refimg-cache.json，桥重启后仍能找回被引用的原图。
 _引用图缓存 = {}
-_引用图缓存上限 = 60
+_引用图缓存上限 = 500
+_引用图缓存已加载 = False
+_引用图缓存锁 = threading.Lock()
+
+# 缓存未命中时，由主程序注入的「按 svrid 反查原消息并落盘」回调。
+# 回调签名：fn(keys, chat="") -> 本地图片路径或 ""。
+_引用图反查器 = None
+_引用图反查锁 = threading.Lock()
+_引用图反查超时 = 3.0
+_引用图反查失败 = {}
+_引用图反查失败秒 = 30.0
+
+
+def _引用图缓存路径():
+    """动态按 DSH_HOME 拼缓存路径，绝不写死本机目录。"""
+    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
+    return os.path.join(home, "wechat-refimg-cache.json")
+
+
+def _加载引用图缓存(force=False):
+    global _引用图缓存已加载
+    with _引用图缓存锁:
+        if _引用图缓存已加载 and not force:
+            return
+        _引用图缓存已加载 = True
+    path = _引用图缓存路径()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, dict):
+        items = data if isinstance(data, dict) else {}
+    with _引用图缓存锁:
+        for key, value in items.items():
+            if not key or not value:
+                continue
+            _引用图缓存[str(key)] = str(value)
+        while len(_引用图缓存) > _引用图缓存上限:
+            try:
+                _引用图缓存.pop(next(iter(_引用图缓存)))
+            except Exception:
+                break
+
+
+def _写引用图缓存():
+    """原子写：先写同目录临时文件再 os.replace，避免半截 JSON 把缓存读坏。"""
+    path = _引用图缓存路径()
+    with _引用图缓存锁:
+        items = dict(_引用图缓存)
+    tmp = "%s.tmp.%d.%d" % (path, os.getpid(), time.time_ns())
+    try:
+        folder = os.path.dirname(os.path.abspath(path))
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"items": items}, f, ensure_ascii=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except Exception:
+            pass
+
+
+def _规范引用键(value):
+    """归一化引用键：32 位 md5 / 16~64 位 aeskey 统一小写，svrid 保持数字。"""
+    key = str(value or "").strip()
+    if not key:
+        return ""
+    if re.fullmatch(r"[0-9a-fA-F]{32}", key):
+        return key.lower()
+    if re.fullmatch(r"[0-9a-fA-F]{16,64}", key) and not key.isdigit():
+        return key.lower()
+    return key
+
+
+def _指纹键(指纹):
+    """把单个指纹 / 指纹列表归一成去重的字符串列表。"""
+    if not 指纹:
+        return []
+    if isinstance(指纹, str):
+        raw = [指纹]
+    else:
+        try:
+            raw = list(指纹)
+        except Exception:
+            raw = [指纹]
+    out = []
+    for value in raw:
+        key = _规范引用键(value)
+        if key and key not in out:
+            out.append(key)
+    return out
+
+
+def _解引用转义(text):
+    """引用正文可能被 CDATA + HTML 实体套了不止一层，逐层解到稳定为止。"""
+    s = str(text or "")
+    for _ in range(3):
+        try:
+            unescaped = html.unescape(s)
+        except Exception:
+            break
+        if unescaped == s:
+            break
+        s = unescaped
+    return s
+
+
+def 图指纹列表(text):
+    """从图片/表情包 XML 同时提取 md5 和 aeskey（有哪个返回哪个）。
+
+    原图那条消息常带 md5、引用 XML 里却只带 aeskey；单指纹匹配会漏。
+    引用内容偶尔会被 HTML 实体再套一层，这里统一解开后再提。
+    """
+    s = _解引用转义(text)
+    out = []
+    for pattern in (_RE_IMG_MD5, _RE_IMG_AES):
+        for m in pattern.finditer(s):
+            key = m.group(1).lower()
+            if key and key not in out:
+                out.append(key)
+    return out
+
+
+def 引用键列表(text):
+    """提取 md5 / aeskey / svrid 全量引用键（顺序稳定、去重）。
+
+    ``svrid`` 是微信消息唯一 ID：即使图片是桥自己发的、本地临时文件已删、
+    或缓存建立之前的历史图，也能拿它回查原消息并重新解密。
+    """
+    s = _解引用转义(text)
+    out = 图指纹列表(s)
+    for m in _RE_REFER_SVRID.finditer(s):
+        svrid = html.unescape(m.group(1)).strip()
+        if svrid.isdigit() and len(svrid) >= 8 and svrid not in out:
+            out.append(svrid)
+    return out
 
 
 def 图指纹(text):
-    """从图片消息（或引用里那张图）的 XML 取一个稳定指纹。
-
-    md5 优先、没有就用 aeskey —— 这两样在「原图那条消息」和「引用它的那条消息」里
-    是同一个值，所以对得上。
-    """
-    s = str(text or "")
-    m = _RE_IMG_MD5.search(s) or _RE_IMG_AES.search(s)
-    return m.group(1).lower() if m else ""
+    """兼容旧调用：返回主指纹（md5 优先，其次 aeskey）。"""
+    keys = 图指纹列表(text)
+    return keys[0] if keys else ""
 
 
-def 记引用图(指纹, path):
-    if not 指纹 or not path:
-        return
-    _引用图缓存[str(指纹)] = str(path)
-    while len(_引用图缓存) > _引用图缓存上限:
-        try:
-            _引用图缓存.pop(next(iter(_引用图缓存)))
-        except Exception:
-            break
+def _提取svrid(keys):
+    """从引用键里挑出数字 svrid（兼容 ``svrid:`` 前缀）。"""
+    for key in keys or []:
+        raw = str(key or "").strip()
+        if raw.lower().startswith("svrid:"):
+            raw = raw.split(":", 1)[1].strip()
+        if raw.isdigit() and len(raw) >= 8:
+            return raw
+    return ""
 
 
-def 找引用图(指纹):
-    if not 指纹:
+def _设置引用图反查器(fn):
+    """主程序注入「按 svrid 反查原消息并落盘」的回调；传 None 可注销。"""
+    global _引用图反查器
+    _引用图反查器 = fn if callable(fn) else None
+
+
+def _引用图本地键(chat, local_id):
+    try:
+        lid = int(local_id)
+    except Exception:
         return ""
-    p = _引用图缓存.get(str(指纹)) or ""
-    return p if p and os.path.isfile(p) else ""
+    chat = str(chat or "").strip()
+    if not chat or lid <= 0 or "/" in chat or "\\" in chat:
+        return ""
+    return "local:%s:%d" % (chat, lid)
+
+
+def _复用本地图片(chat, local_id, inbound_dir=None):
+    """复用 ``wechat-inbound/images/<chat>_<local_id>.*`` 已落盘图。
+
+    优先 ``_h`` 原图，其次普通档，最后缩略图；只接受非空、可识别扩展名。
+    """
+    chat = str(chat or "").strip()
+    try:
+        lid = int(local_id)
+    except Exception:
+        return ""
+    if not chat or lid <= 0 or "/" in chat or "\\" in chat:
+        return ""
+    folder = os.path.join(str(inbound_dir or INBOUND_DIR), "images")
+    prefix = "%s_%d" % (chat, lid)
+    best = ""
+    best_score = -1
+    try:
+        names = os.listdir(folder)
+    except Exception:
+        return ""
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        rest = name[len(prefix):]
+        if rest.startswith("_thumb"):
+            score, tail = 1, rest[len("_thumb"):]
+        elif rest.startswith("_h"):
+            score, tail = 3, rest[len("_h"):]
+        elif rest.startswith("."):
+            score, tail = 2, rest
+        else:
+            continue
+        if not tail.startswith("."):
+            continue
+        if os.path.splitext(name)[1].lower() not in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+                continue
+        except OSError:
+            continue
+        if score > best_score:
+            best, best_score = path, score
+    return best
+
+
+def 记引用图(指纹, path, svrid="", local_id=None, chat=""):
+    """登记图片引用键 → 本地路径；md5 / aeskey / svrid / local_id 多键持久化。
+
+    兼容直接传原始 XML（``<img md5=... aeskey=...>`` / 含 ``<svrid>``）：
+    内部先抽引用键。svrid 与 local_id 由调用方按需补充。
+    """
+    if isinstance(指纹, str) and (
+            "md5=" in 指纹 or "aeskey=" in 指纹 or "<" in 指纹):
+        指纹 = 引用键列表(指纹)
+    keys = _指纹键(指纹)
+    svrid = str(svrid or "").strip()
+    if svrid.isdigit() and len(svrid) >= 8:
+        for key in (svrid, "svrid:" + svrid):
+            if key not in keys:
+                keys.append(key)
+    local_key = _引用图本地键(chat, local_id)
+    if local_key and local_key not in keys:
+        keys.append(local_key)
+    if not keys or not path:
+        return
+    _加载引用图缓存()
+    p = str(path)
+    changed = False
+    with _引用图缓存锁:
+        for key in keys:
+            if _引用图缓存.get(key) != p:
+                _引用图缓存[key] = p
+                changed = True
+        while len(_引用图缓存) > _引用图缓存上限:
+            try:
+                _引用图缓存.pop(next(iter(_引用图缓存)))
+            except Exception:
+                break
+    if changed:
+        _写引用图缓存()
+
+
+def _带超时调用(fn, timeout):
+    """在线程里跑只读反查，超时立即返回；绝不让 DB 锁/密钥扫描卡住监听线程。"""
+    box = {}
+
+    def _run():
+        try:
+            box["value"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(max(0.01, float(timeout)))
+    if t.is_alive():
+        raise TimeoutError("引用图反查超时")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value") or ""
+
+
+def 找引用图(指纹, chat="", local_id=None, resolver=None, timeout=None):
+    """按 md5 / aeskey / svrid / local_id 找原图。
+
+    顺序：内存+持久化缓存 → stickers/<md5> 磁盘兜底 → 已落盘 images 复用 →
+    svrid 回查原消息并解密。反查带硬超时，失败/DB 忙/非图片一律优雅降级。
+    """
+    keys = _指纹键(指纹)
+    if not keys:
+        return ""
+    lookup = list(keys)
+    svrid = _提取svrid(keys)
+    if svrid:
+        for key in (svrid, "svrid:" + svrid):
+            if key not in lookup:
+                lookup.append(key)
+    local_key = _引用图本地键(chat, local_id)
+    if local_key and local_key not in lookup:
+        lookup.append(local_key)
+    _加载引用图缓存()
+    with _引用图缓存锁:
+        cached = {key: _引用图缓存.get(key) or "" for key in lookup}
+    for key in lookup:
+        p = cached.get(key) or ""
+        if p and os.path.isfile(p):
+            return p
+    # 表情包落盘名就是 md5：缓存被清/桥重启后仍能直接命中。
+    for key in keys:
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", key):
+            continue
+        for name in (key, key.lower()):
+            for ext in ("png", "jpg", "gif", "webp"):
+                p = os.path.join(INBOUND_DIR, "stickers", name + "." + ext)
+                try:
+                    if os.path.isfile(p):
+                        return p
+                except Exception:
+                    pass
+    # 普通图片以前按 <chatId>_<localId>.jpg 落盘：知道 local_id 时先复用。
+    p = _复用本地图片(chat, local_id)
+    if p:
+        return p
+
+    fn = resolver if resolver is not None else _引用图反查器
+    if not callable(fn):
+        return ""
+    now = time.time()
+    if svrid:
+        with _引用图反查锁:
+            failed = _引用图反查失败.get(svrid)
+        if failed and now - float(failed[0] or 0) < _引用图反查失败秒:
+            return ""
+    try:
+        wait = _引用图反查超时 if timeout is None else float(timeout)
+        p = _带超时调用(lambda: fn(keys, chat=chat), wait)
+    except Exception:
+        p = ""
+    if p and os.path.isfile(str(p)):
+        p = str(p)
+        记引用图(keys, p, svrid=svrid, chat=chat)
+        if svrid:
+            with _引用图反查锁:
+                _引用图反查失败.pop(svrid, None)
+        return p
+    if svrid:
+        with _引用图反查锁:
+            _引用图反查失败[svrid] = (time.time(), "miss")
+            while len(_引用图反查失败) > 200:
+                try:
+                    _引用图反查失败.pop(next(iter(_引用图反查失败)))
+                except Exception:
+                    break
+    return ""
+
+
+def _消息行字段(row, name, default=None):
+    try:
+        return row[name]
+    except Exception:
+        pass
+    try:
+        return dict(row).get(name, default)
+    except Exception:
+        return default
+
+
+def 查找图消息按svrid(db, chat, svrid):
+    """只读按 svrid 反查原消息行；优先单条 SQL，失败再退近期图片行扫描。"""
+    chat = str(chat or "").strip()
+    sid = str(svrid or "").strip()
+    if not chat or not sid.isdigit():
+        return None
+    run = getattr(db, "_run_msg_query", None)
+    shard_rows = getattr(db, "_shard_rows", None)
+    if callable(run) and callable(shard_rows):
+        try:
+            rows = run(
+                chat,
+                lambda tables: shard_rows(
+                    tables, "WHERE server_id=?", (int(sid),)),
+            ) or []
+            if rows:
+                rows.sort(key=lambda r: int(_消息行字段(r, "sort_seq", 0) or 0),
+                          reverse=True)
+                r = rows[0]
+                return {
+                    "local_id": _消息行字段(r, "local_id"),
+                    "local_type": _消息行字段(r, "local_type", 0),
+                    "server_id": _消息行字段(r, "server_id", sid),
+                    "shard": _消息行字段(r, "shard", ""),
+                    "create_time": _消息行字段(r, "create_time", 0),
+                }
+        except Exception:
+            pass
+    try:
+        for r in db.get_image_rows(chat, limit=3000) or []:
+            if str(r.get("server_id") or "") == sid:
+                return {
+                    "local_id": r.get("local_id"),
+                    "local_type": 3,
+                    "server_id": r.get("server_id"),
+                    "shard": r.get("shard", ""),
+                    "create_time": r.get("create_time", 0),
+                }
+    except Exception:
+        pass
+    return None
+
+
+def _下载器已就绪图片密钥(db, downloader):
+    """只取已就绪的图片 AES/XOR 密钥，绝不触发会长时间等待的内存扫描。"""
+    raw = getattr(downloader, "_img_key", None)
+    if isinstance(raw, (tuple, list)) and len(raw) >= 2 and raw[0]:
+        try:
+            return str(raw[0]), int(raw[1] or 0)
+        except Exception:
+            return str(raw[0]), 0
+    single = getattr(downloader, "_image_key", None)
+    if single:
+        try:
+            return str(single), int(getattr(downloader, "_xor_key", 0) or 0)
+        except Exception:
+            return str(single), 0
+    digest = str(getattr(db, "image_digest", "") or "")
+    if re.fullmatch(r"[0-9a-fA-F]{32}", digest):
+        cfg = int(getattr(db, "cfg_dword", 0) or 0)
+        return digest[:16], (cfg & 0xFF if cfg else 0)
+    return None
+
+
+def 反查并落盘引用图(db, downloader, chat, keys, inbound_dir=None):
+    """按 svrid 反查原图片消息 → 复用/解密落盘 → 补记缓存。失败返回空串。"""
+    svrid = _提取svrid(keys)
+    if not svrid or not chat:
+        return ""
+    row = 查找图消息按svrid(db, chat, svrid)
+    if not row:
+        return ""
+    try:
+        local_type = int(row.get("local_type") or 0)
+        local_id = int(row.get("local_id") or 0)
+    except Exception:
+        return ""
+    if local_type != 3:
+        log("引用图反查：svrid=%s 原消息类型=%s，非图片，降级纯文本" % (
+            svrid, local_type or "未知"))
+        return ""
+    p = _复用本地图片(chat, local_id, inbound_dir=inbound_dir)
+    if p:
+        记引用图(keys, p, svrid=svrid, local_id=local_id, chat=chat)
+        log("引用图反查命中已落盘图：local_id=%s" % local_id)
+        return p
+    fn = getattr(downloader, "download_image", None) if downloader is not None else None
+    if not callable(fn):
+        return ""
+    ready = _下载器已就绪图片密钥(db, downloader)
+    if not ready:
+        log("引用图反查：图片密钥尚未就绪，降级纯文本（local_id=%s）" % local_id)
+        return ""
+    folder = os.path.join(str(inbound_dir or INBOUND_DIR), "images")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        p = fn(
+            chat, local_id, save_dir=folder, tier="best",
+            shard=row.get("shard"), aes_key=ready[0], xor_key=ready[1],
+        )
+    except Exception as exc:  # noqa: BLE001
+        log("引用图反查解密失败（降级纯文本）：local_id=%s｜%r" % (local_id, exc))
+        return ""
+    if not p:
+        return ""
+    try:
+        if not os.path.isfile(str(p)) or os.path.getsize(str(p)) <= 0:
+            return ""
+    except OSError:
+        return ""
+    p = str(p)
+    记引用图(keys, p, svrid=svrid, local_id=local_id, chat=chat)
+    log("引用图反查落盘成功：local_id=%s（%d KB）" % (
+        local_id, os.path.getsize(p) // 1024))
+    return p
+
+
+def _去CDATA(text):
+    return _RE_CDATA.sub(lambda m: m.group(1), str(text or ""))
+
+
+def _引用卡片标题(text):
+    """从引用卡片的 XML 里抽 ``<title>``；没有则返回空串。
+
+    微信 4.2 的 ``<refermsg><content>`` 可能是转义过的 ``<msg><appmsg>...``，
+    这里逐层解实体兜底，标题里的实体也一并还原。
+    """
+    s = _解引用转义(text)
+    m = _RE_REFER_TITLE.search(s)
+    if not m:
+        return ""
+    try:
+        return clean_text(html.unescape(_去CDATA(m.group(1))))
+    except Exception:
+        return ""
+
+
+def _补引用svrid(fps, *texts):
+    """把 ``<svrid>`` 补进引用键（图片/表情包/视频都需要它做历史兜底）。"""
+    out = list(fps or [])
+    for text in texts:
+        for m in _RE_REFER_SVRID.finditer(str(text or "")):
+            svrid = html.unescape(m.group(1)).strip()
+            if svrid.isdigit() and len(svrid) >= 8 and svrid not in out:
+                out.append(svrid)
+    return out
 
 
 def 引用正文(raw):
     """把「引用消息」里被引用的那段翻成人话。
 
-    返回 (文字, 图片指纹)：
-    - 引用的是图片：文字「引用了一张图片」，指纹用来去缓存里找原图；
-    - 引用的是表情包：「引用了一个表情包」；
+    返回 (文字, 引用键列表)：
+    - 引用的是图片：文字「引用了一张图片」，md5/aeskey/svrid 用来去缓存或回查原图；
+    - 引用的是表情包：「引用了一个表情包」，同样带全量引用键；
+    - 引用的是视频（type=43 / videomsg / null:秒:0 占位）：给人类可读时长；
     - 引用的是文字：清洗后的原话；
-    - 没有 refermsg：(None, "")。
+    - 没有 refermsg：(None, [])。
     """
     m = _REFER_BLOCK.search(str(raw or ""))
     if not m:
-        return None, ""
-    inner = html.unescape(m.group(1))
+        return None, []
+    block = m.group(1)
+    cm = _RE_REFER_CONTENT.search(block)
+    inner = _解引用转义(_去CDATA(cm.group(1))) if cm else ""
     code = inner.strip()
-    if code.startswith("<?xml") or code.startswith("<msg"):
-        if "<img" in code:
-            return "引用了一张图片", 图指纹(code)
-        if "<emoji" in code:
-            return "引用了一个表情包", ""
-        return "引用了一条消息", ""
-    return clean_text(inner), ""
+    code_low = code.lower()
+    type_m = _RE_REFER_TYPE.search(block)
+    try:
+        refer_type = int(type_m.group(1)) if type_m else 0
+    except Exception:
+        refer_type = 0
+
+    # 视频引用：type=43 / <videomsg> / 微信常见的 null:13:0 占位。
+    placeholder = _RE_VIDEO_PLACEHOLDER.match(code)
+    if refer_type == 43 or "<videomsg" in code_low or placeholder:
+        seconds = 0
+        if placeholder:
+            seconds = int(placeholder.group(1))
+        if not seconds:
+            length_m = _RE_VIDEO_LENGTH.search(code) or _RE_VIDEO_LENGTH.search(block)
+            if length_m:
+                try:
+                    seconds = int(length_m.group(1))
+                except Exception:
+                    seconds = 0
+        fps = _补引用svrid(图指纹列表(code), block, code)
+        if seconds > 0:
+            return "引用了一个视频（%d秒）" % seconds, fps
+        return "引用了一个视频", fps
+
+    # 微信 4.2 引用表情包：<content>时间戳:0:<32位md5></content>。
+    # 表情包落盘名就是 <md5>.png，拿这个 md5 就能直接命中 stickers/ 原图。
+    emoji_md5 = _RE_REFER_EMOJI_MD5.match(code)
+    if emoji_md5:
+        return "引用了一个表情包", _补引用svrid([emoji_md5.group(1).lower()], block, code)
+    if refer_type == 47 and not code_low.startswith(("<?xml", "<msg", "<appmsg")):
+        hex_m = _RE_REFER_HEX32.search(code)
+        fps = [hex_m.group(1).lower()] if hex_m else []
+        return "引用了一个表情包", _补引用svrid(fps, block, code)
+
+    if code_low.startswith(("<?xml", "<msg", "<appmsg")):
+        if "<img" in code_low:
+            return "引用了一张图片", _补引用svrid(图指纹列表(code), block, code)
+        if "<emoji" in code_low:
+            return "引用了一个表情包", _补引用svrid(图指纹列表(code), block, code)
+        title = _引用卡片标题(code)
+        if title:
+            return "[卡片] " + title, []
+        return "引用了一条消息", []
+
+    # 微信 4.2 图片引用：type=3，content 可能为空/只有一串指纹，但 svrid 仍在。
+    # 以前这里会落到 clean_text("")，正文只剩「（）这是什么」，宿主自然看不到图。
+    if refer_type == 3:
+        fps = _补引用svrid(引用键列表(block), block)
+        hex_m = _RE_REFER_HEX32.search(code)
+        if hex_m and hex_m.group(1).lower() not in fps:
+            fps.append(hex_m.group(1).lower())
+        return "引用了一张图片", fps
+    return clean_text(inner), []
 
 
 # ---------- HTTP ----------
@@ -908,6 +1685,63 @@ def main():
             return {}
         return name_map_from_table(_名片表.get(chat) or {})
 
+    _资料卡缓存 = {"mtime": -1.0, "map": {}}
+
+    def _读资料卡名(wxid):
+        """从宿主缓存的 wechat-profiles.json 兜底查显示名；读不到静默返回空。"""
+        try:
+            p = os.path.join(os.path.expanduser("~"), ".dsh", "wechat-profiles.json")
+            if not os.path.isfile(p):
+                return ""
+            mt = os.path.getmtime(p)
+            if mt != _资料卡缓存["mtime"]:
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        data = json.load(f) or {}
+                    _资料卡缓存["map"] = data if isinstance(data, dict) else {}
+                except Exception:
+                    # 损坏文件也只读一次：按 mtime 缓存空表，文件更新后才会再读
+                    _资料卡缓存["map"] = {}
+                finally:
+                    _资料卡缓存["mtime"] = mt
+            ent = _资料卡缓存["map"].get(wxid)
+            if isinstance(ent, dict):
+                return str(ent.get("name") or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    def 拍一拍查名(chat):
+        """wxid → 群里最好认的名字：群名片 > 备注/昵称 > 宿主人物卡。
+
+        查不到就返回空串，调用方自行降级；任何异常都不往外抛。
+        """
+        chat = str(chat or "")
+
+        def resolve(wxid):
+            wxid = str(wxid or "").strip()
+            if not wxid:
+                return ""
+            if chat.endswith("@chatroom"):
+                try:
+                    ent = (_名片表.get(chat) or {}).get(wxid) or {}
+                    for key in ("群名片", "昵称"):
+                        name = str(ent.get(key) or "").strip()
+                        if name and name != wxid:
+                            return name
+                except Exception:
+                    pass
+            try:
+                name = str(db.get_nickname(wxid) or "").strip()
+                if name and name != wxid:
+                    return name
+            except Exception:
+                pass
+            name = _读资料卡名(wxid)
+            return "" if name == wxid else name
+
+        return resolve
+
     def 名片按需(chat, 正文):
         """正文里出现了表里没有的 @ 名字 → 去刷一次（5 分钟内最多一次）。"""
         chat = str(chat or "")
@@ -1134,6 +1968,26 @@ def main():
     recently_sent = []
     # 上一次往外发的时间。文件传输助手发完立刻会被读回来，几秒内一律不看（防回环的兜底）
     STATE = {"last_send": 0.0}
+    # 桥自身最近一次真正发出内容的单调时钟。只用于识别「快通道 idle 被自己
+    # 发送重置」的假活跃；IME 活跃或主人在别的窗口持续打字时仍照常保护。
+    _最近自发时间 = [0.0]
+
+    def _标记自发():
+        _最近自发时间[0] = time.monotonic()
+
+    # 只要本次发送真的碰过窗口/按键/点击/子窗（成功或失败回退），退出时都要
+    # 重置「桥自发」时间。否则失败路径把系统 idle 重置成几十毫秒后，下一轮
+    # 会被误判成「主人在打字」，白等 30 秒甚至把消息延后。
+    _发送尝试 = {"活跃": False}
+
+    @contextlib.contextmanager
+    def _自发尝试():
+        _发送尝试["活跃"] = False
+        try:
+            yield _发送尝试
+        finally:
+            if _发送尝试["活跃"]:
+                _标记自发()
 
     def 静音窗口操作(gui):
         """把 gui 上「会主动把微信拉到前台」的方法换成空操作。
@@ -1279,6 +2133,14 @@ def main():
         except Exception:
             return 0
 
+    def _前台是微信():
+        """严格校验当前前台窗口属于微信进程（主窗/独立子窗都算）。"""
+        try:
+            h = _前台窗口()
+            return bool(h) and bool(window_belongs_to_wechat(h))
+        except Exception:
+            return False
+
     def _发送遥测(阶段, fg_before=0):
         """发送前后记录 fg / ime / idle；前台被快通道切到微信时明确告警。"""
         try:
@@ -1359,23 +2221,34 @@ def main():
             _记UIA失败(e)
         return False
 
-    def _press_enter(次=2, ctrl=False):
+    def _press_enter(次=2, ctrl=False, guard=None):
         """底层按键补回车。
 
         UIA 的 SendKeys 有时根本不触发发送（字符进了框、回车没生效），
         这里用 keybd_event 硬按几次；ctrl=True 兼容微信里「Ctrl+Enter 发送」的设置。
+
+        ``guard`` 每次按键前调用；返回 False 立即停手（键盘通道用来保证
+        前台不是微信时绝不把回车打进主人的窗口）。Ctrl 用 try/finally
+        释放，哪怕回车键抛异常也不会把 Ctrl 卡在按下状态。
         """
         try:
             import win32api
             import win32con
 
             for _ in range(次):
-                if ctrl:
-                    win32api.keybd_event(0x11, 0, 0, 0)
-                win32api.keybd_event(0x0D, 0, 0, 0)
-                win32api.keybd_event(0x0D, 0, win32con.KEYEVENTF_KEYUP, 0)
-                if ctrl:
-                    win32api.keybd_event(0x11, 0, win32con.KEYEVENTF_KEYUP, 0)
+                if guard is not None and not guard():
+                    return False
+                ctrl_down = False
+                try:
+                    if ctrl:
+                        win32api.keybd_event(0x11, 0, 0, 0)
+                        ctrl_down = True
+                    win32api.keybd_event(0x0D, 0, 0, 0)
+                    win32api.keybd_event(0x0D, 0, win32con.KEYEVENTF_KEYUP, 0)
+                finally:
+                    if ctrl_down:
+                        win32api.keybd_event(
+                            0x11, 0, win32con.KEYEVENTF_KEYUP, 0)
                 time.sleep(0.12)
             return True
         except Exception as e:
@@ -1387,9 +2260,20 @@ def main():
 
         UIA 假死时的第二条命。代价是要抢一下前台（键盘输入必须有焦点），
         所以只在 UIA 真的发不出去时用。
+
+        安全硬门禁：每次按 Ctrl+F / Ctrl+V / Enter 前都重新确认当前前台窗口
+        真属于微信进程；只要不是微信就立刻放弃，绝不把按键打进主人正在用的
+        窗口（切窗口/输入法弹窗/锁屏都可能让焦点瞬间跑掉）。
         """
         if not 文字:
             return False
+
+        def _按键前确认():
+            if _前台是微信():
+                return True
+            log("⚠ 当前前台不是微信，放弃键盘通道（绝不把按键打进用户窗口）")
+            return False
+
         try:
             import win32con
             import win32gui
@@ -1402,7 +2286,12 @@ def main():
             time.sleep(0.5)
             import win32api
 
+            if not _按键前确认():
+                return False
+
             def _粘贴(s):
+                if not _按键前确认():
+                    return False
                 import win32clipboard
 
                 win32clipboard.OpenClipboard()
@@ -1412,11 +2301,14 @@ def main():
                 finally:
                     win32clipboard.CloseClipboard()
                 time.sleep(0.1)
+                if not _按键前确认():
+                    return False
                 win32api.keybd_event(0x11, 0, 0, 0)      # Ctrl
                 win32api.keybd_event(0x56, 0, 0, 0)      # V
                 win32api.keybd_event(0x56, 0, win32con.KEYEVENTF_KEYUP, 0)
                 win32api.keybd_event(0x11, 0, win32con.KEYEVENTF_KEYUP, 0)
                 time.sleep(0.4)
+                return True
 
             # Ctrl+F 打开搜索 → 输会话名 → 回车进会话
             win32api.keybd_event(0x11, 0, 0, 0)
@@ -1424,16 +2316,26 @@ def main():
             win32api.keybd_event(0x46, 0, win32con.KEYEVENTF_KEYUP, 0)
             win32api.keybd_event(0x11, 0, win32con.KEYEVENTF_KEYUP, 0)
             time.sleep(0.6)
-            _粘贴(chat)
-            _press_enter(1)
+            if not _粘贴(chat):
+                return False
+            if not _按键前确认():
+                return False
+            _press_enter(1, guard=_按键前确认)
             time.sleep(0.8)
-            _粘贴(文字)
-            _press_enter(2)
-            _press_enter(2, ctrl=True)
+            if not _粘贴(文字):
+                return False
+            if not _按键前确认():
+                return False
+            _press_enter(2, guard=_按键前确认)
+            if not _按键前确认():
+                return False
+            _press_enter(2, ctrl=True, guard=_按键前确认)
             time.sleep(1.2)
             if _already_sent(文字, chat, within=40):
                 return True
-            _press_enter(2)
+            if not _按键前确认():
+                return False
+            _press_enter(2, guard=_按键前确认)
             time.sleep(1.2)
             return _already_sent(文字, chat, within=40)
         except Exception as e:
@@ -1545,17 +2447,27 @@ def main():
 
 
     def _already_sent(text, chat, within=60):
-        """库里最近已经有这句话 → 其实发出去了，别再点一次（点了就是重复消息）。"""
+        """库里最近已经有这句话 → 其实发出去了，别再点一次（点了就是重复消息）。
+
+        长消息（尤其模型用 ``\\n\\n`` 分段）写入 SQLite 后常被折叠成单行、
+        甚至被截断，逐字比对会漏。这里交给 ``_回读同文`` 做去空白后的精确/
+        严格前缀比对；短句只认完全相等，绝不因库里一条「好」就吞掉整段回复。
+        """
         try:
             u = _chat_username(chat)
             rows = db.get_messages(u, limit=12)
+            raw_text = str(text or "")
+            if not raw_text:
+                return False
             now = time.time()
             for m in rows or []:
                 ts = float(m.get("create_time") or 0)
                 if not ts or abs(now - ts) > within:
                     continue
                 c = clean_text(m.get("content") or "")
-                if c and (c == text or text in c or c in text):
+                if not c:
+                    continue
+                if _回读同文(raw_text, c):
                     return True
         except Exception:
             pass
@@ -1726,7 +2638,27 @@ def main():
                 return False
             time.sleep(0.4)
 
-    def _独立子窗发送(win_info, text, images, chat, chat_id, allow_focus_fallback=True):
+    def _独立子窗有草稿(win_info):
+        """只读检查独立子窗输入框是否有真草稿；读不到按有草稿处理（保守）。"""
+        try:
+            import uiautomation as auto
+
+            hwnd = int((win_info or {}).get("hwnd") or 0)
+            if not hwnd:
+                return True
+            root = auto.ControlFromHandle(hwnd)
+            edit = find_popout_input(root)
+            if edit is None:
+                return True
+            value = read_control_value(edit)
+            if value is None:
+                return True
+            return bool(draft_has_content(value))
+        except Exception:
+            return True
+
+    def _独立子窗发送(win_info, text, images, chat, chat_id, allow_focus_fallback=True,
+                  since_self_send_ms=None):
         """给 wx_window.send_via_popout_window 注入本程序的查库/剪贴板回调。"""
         def _已发(seg, within=60):
             return _already_sent(seg, chat, within=within)
@@ -1744,11 +2676,13 @@ def main():
             recently_sent.append((clean_text(seg), time.time()))
             _记发过(seg)
             STATE["last_send"] = time.time()
+            _标记自发()
             if len(recently_sent) > 100:
                 del recently_sent[:-100]
 
         def _图已发(_path):
             STATE["last_send"] = time.time()
+            _标记自发()
 
         return send_via_popout_window(
             win_info, text, images, chat, chat_id,
@@ -1762,6 +2696,7 @@ def main():
             set_clipboard=_设置剪贴板文本,
             put_image_dib_fn=_put_image_dib,
             allow_focus_fallback=allow_focus_fallback,
+            since_self_send_ms=since_self_send_ms,
         )
 
     def _uia_保活线程():
@@ -1971,18 +2906,26 @@ def main():
         chat_id = str(item.get("chatId") or "").strip()
         images = [str(p) for p in (item.get("images") or []) if p]
 
-        # 正文里的 [表情: 描述] 换成真图片（表情库里有就发图，没有就保持原样）
-        表情图 = []
+        # 宿主已统一处理 [表情: 描述] 并下发 images 时，桥接不再二次匹配，
+        # 只清掉可能漏剥的标记，避免重复配图或把字面量发进微信。
+        # 宿主没给图时，才用桥接本地表情库兜底（未命中仍保留原标记）。
+        if images:
+            _清后 = re.sub(r"\[表情:\s*[^\]]+\]", "", text).strip()
+            if _清后 != text:
+                log("宿主已带表情图，桥接清理残留 [表情: ...] 标记")
+            text = _清后
+        else:
+            表情图 = []
 
-        def _repl(m):
-            p = find_meme(m.group(1))
-            if p:
-                表情图.append(p)
-                return ""
-            return m.group(0)
+            def _repl(m):
+                p = find_meme(m.group(1))
+                if p:
+                    表情图.append(p)
+                    return ""
+                return m.group(0)
 
-        text = re.sub(r"\[表情:\s*([^\]]+)\]", _repl, text).strip()
-        images = 表情图 + images
+            text = re.sub(r"\[表情:\s*([^\]]+)\]", _repl, text).strip()
+            images = 表情图 + images
 
         def _ime_defer(阶段):
             """非快速路径执行抢焦点动作前再确认输入法；命中返回 defer 结果。"""
@@ -2037,7 +2980,7 @@ def main():
             except Exception:
                 pass
             return {"ok": False, "说": "目标会话不存在，已丢弃（没去搜索框里瞎搜）"}
-        with send_lock:
+        with send_lock, _自发尝试() as _尝试:
             # UIA 坏着的时候整条发送路都不许走：下面 _ensure_wechat_ready / open_chat /
             # 读输入框都会进 wechatauto 的窗口操作，它一失败就退化成坐标盲点、
             # 顺手最小化挡着的窗口 —— 队列里积着几条消息就是每秒两三次的空转。
@@ -2057,9 +3000,28 @@ def main():
                     _快fg是微信 = bool(window_belongs_to_wechat(_快fg前))
                 except Exception:
                     _快fg是微信 = False
+                # 先枚举并匹配目标子窗：既给下面发送用，也用于判断「刚发完的
+                # 目标子窗有没有主人草稿」。有草稿/读不到时不给自身发送宽限。
+                try:
+                    _快子窗们 = _枚举微信独立子窗()
+                except Exception:
+                    _快子窗们 = []
+                _快窗, _快原因 = match_popout_window(
+                    _快子窗们, chat, chat_id, _会话别名(chat))
+                _自发距今 = None
+                try:
+                    if _最近自发时间[0] > 0:
+                        _自发距今 = max(
+                            0.0, (time.monotonic() - _最近自发时间[0]) * 1000.0)
+                except Exception:
+                    _自发距今 = None
+                _快草稿 = False
+                if _快窗 is not None and _自发距今 is not None and _自发距今 < 2500:
+                    _快草稿 = _独立子窗有草稿(_快窗)
                 # 快通道不再盲目免避让：进入纯后台写入前，先过「输入法 / 打字」联合门禁。
                 # 前台非微信只在 idle < 1.5s 时让路，刷网页/看视频动鼠标不会卡满 180 秒；
-                # 前台是微信才用 4s 阈值。
+                # 前台是微信才用 4s 阈值。桥自己刚发完 < 2.5s 且目标子窗无草稿、IME
+                # 未激活时，idle 很可能是自己发送重置的，不误判成主人正在打字。
                 if CFG.get("用户活跃避让", True) and not item.get("urgent"):
                     _快ime, _快ime原因 = _ime状态()
                     _快idle = _取idle_ms()
@@ -2067,6 +3029,9 @@ def main():
                         _快ime, _快idle, _快fg是微信,
                         fast_idle_ms=_快通道非微信打字阈值(),
                         wechat_idle_ms=_快通道打字阈值(),
+                        since_self_send_ms=_自发距今,
+                        self_send_grace_ms=2500,
+                        draft_active=_快草稿,
                     )
                     if _在打字:
                         log("⏸ 快通道门禁命中（%s｜ime=%s idle=%sms｜fg是微信=%s），"
@@ -2076,16 +3041,19 @@ def main():
                             "ok": False, "defer": True, "defer_kind": "typing",
                             "说": "主人正在打字/输入法组合（%s），延后发送（零抢焦点）" % _打字原因,
                         }
+                    if (_自发距今 is not None and _自发距今 < 2500
+                            and _快fg是微信 and not _快ime and not _快草稿):
+                        log("⚡ 快通道自身发送宽限：距上次桥自发 %.0fms，"
+                            "idle=%sms 视为自身重置，不误判主人打字：%s" % (
+                                _自发距今, _快idle, chat))
                 _发送遥测("快通道遥测 前", _快fg前)
-                try:
-                    _快子窗们 = _枚举微信独立子窗()
-                except Exception:
-                    _快子窗们 = []
-                _快窗, _快原因 = match_popout_window(_快子窗们, chat, chat_id, _会话别名(chat))
                 if _快窗 is not None:
                     _快结果 = _独立子窗发送(
                         _快窗, text, [], chat, chat_id, allow_focus_fallback=False,
+                        since_self_send_ms=_自发距今,
                     )
+                    if not (_快结果 or {}).get("defer"):
+                        _尝试["活跃"] = True
                     _发送遥测("快通道遥测 后", _快fg前)
                     if (_快结果 or {}).get("defer"):
                         log("⏸ 纯后台快通道写入门禁延后，不落回抢焦点路径：%s" % chat)
@@ -2137,12 +3105,15 @@ def main():
                     log("⚡ 独立子窗直发（跳过主窗切会话）：%s (%s)" % (chat, 子窗原因))
                     独立前图时 = _last_image_ts(chat)
                     独立结果 = _独立子窗发送(窗, text, images, chat, chat_id)
+                    if not (独立结果 or {}).get("defer"):
+                        _尝试["活跃"] = True
                     if (独立结果 or {}).get("defer"):
                         log("⏸ 独立子窗写入门禁延后，不落回主窗：%s（%s）" % (
                             chat, (独立结果 or {}).get("说") or "打字/草稿/输入法"))
                         return 独立结果
                     if (独立结果 or {}).get("ok"):
                         log("✅ 独立子窗已发（%s）：%s" % (chat, (text or "（图）")[:40]))
+                        _登记已发图片(chat, images, 独立前图时)
                         try:
                             health.record_sent(chat, "popout")
                         except Exception:
@@ -2166,6 +3137,7 @@ def main():
                         except Exception:
                             pass
                     if 图已发 > 0:
+                        _登记已发图片(chat, images[:图已发], 独立前图时)
                         images = images[图已发:]
                     if not text and not images:
                         log("独立子窗已发部分经查库确认，不重复发：%s" % chat)
@@ -2176,6 +3148,7 @@ def main():
                         return {"ok": True}
             _主fg前 = _前台窗口()
             _发送遥测("主窗遥测 前", 0)
+            _尝试["活跃"] = True
             _固定窗口()          # 每次发之前校验一下：窗口被挪走/改大小就摆回来（差 2px 以内不动）
             窗口快照 = _快照窗口()
             守护 = _守护最小化(窗口快照.get("hwnd")) if 窗口快照.get("iconic") else None
@@ -2240,24 +3213,30 @@ def main():
                     except Exception as e:
                         open_err = repr(e)
                         log("打开会话失败（继续试）：", repr(e))
-                # 防发错群：紧接着复用输入框 e 读 Name（不再额外遍历控件树）。
-                # 微信输入框 Name 会带「按住鼠标 语音输入文字」尾巴，_清洗会话名 负责剥掉。
+                # 防发错群：微信 4.2 主窗输入框 Name 只是占位词「输入」，不能当会话名。
+                # 优先读 ChatInfoView / ChatTitleBarMasterView 的真实会话标题控件；
+                # 读不到才退回 current_chat() / 输入框 Name（仍过滤占位词）。
                 try:
                     e = _引擎._chat_input() if _引擎 is not None else None
                 except Exception as exc:
                     e = None
                     log("读取当前会话输入框失败：", repr(exc))
                 actual = ""
-                if e is not None:
+                _标题诊断 = {
+                    "source": "none", "title": "", "automation_id": "",
+                    "candidates": [],
+                }
+                if _引擎 is not None:
                     try:
-                        actual = _清洗会话名(getattr(e, "Name", "") or "")
-                    except Exception:
-                        actual = ""
-                if not actual and _引擎 is not None:
-                    try:
-                        actual = _清洗会话名(_引擎.current_chat())
-                    except Exception:
-                        actual = ""
+                        actual, _标题诊断 = _读当前会话标题(_引擎)
+                    except Exception as exc:
+                        _标题诊断 = {
+                            "source": "exception", "title": "",
+                            "automation_id": "", "candidates": [],
+                            "error": repr(exc),
+                        }
+                        log("读取当前会话标题异常（按读不到处理）：", repr(exc))
+                actual = _清洗会话名(actual)
                 # 切会话这一下微信会把自己拉起来（Invoke 会话项时应用自己的行为），
                 # 这时候如果立刻按回最小化，新会话的输入框就丢焦点了，字会发不出去。
                 # 所以这里让它先露着，等这条发完在 finally 里统一收回去。
@@ -2271,6 +3250,11 @@ def main():
                 if ok_target is False or (ok_target is None and open_err is not None):
                     log("⛔ 防发错群拦截：%s｜实际=%r｜目标=%s｜open_err=%s" % (
                         why_target, actual, chat, open_err))
+                    log("   标题诊断：source=%s｜title=%r｜automation_id=%r｜候选=%r" % (
+                        _标题诊断.get("source"),
+                        _标题诊断.get("title"),
+                        _标题诊断.get("automation_id"),
+                        _标题诊断.get("candidates")))
                     try:
                         health.record_block(chat, "防发错群：" + why_target)
                     except Exception:
@@ -2433,6 +3417,7 @@ def main():
                     recently_sent.append((clean_text(text), time.time()))
                     _记发过(text)
                     STATE["last_send"] = time.time()
+                    _标记自发()
                     if len(recently_sent) > 100:
                         del recently_sent[:-100]
                     log("✅ 已发到微信（%s）：%s" % (chat, text[:40]))
@@ -2440,6 +3425,8 @@ def main():
 
                 临时图 = []
                 预处理图 = []
+                已发图路径 = []
+                发图基线时 = _last_image_ts(chat) if images else 0
 
                 def 取图(p):
                     q = _localize_image(p)
@@ -2494,7 +3481,9 @@ def main():
                                 log("🖼 已发图（%s）：%s" % (chat, os.path.basename(p)))
                             else:
                                 log("🖼 已发图（%s，接口说失败但库里查到了）：%s" % (chat, os.path.basename(p)))
+                            已发图路径.append(p)
                             发了 = True
+                            _标记自发()
                             time.sleep(0.4)
                         else:
                             # 第一次多半是窗口被抢/被挡 —— 重建窗口再来一次，别直接把图丢掉
@@ -2521,10 +3510,15 @@ def main():
                                 log("重试发图异常：", repr(e))
                             if 真发了:
                                 log("🖼 重试后已发图（%s）：%s" % (chat, os.path.basename(p)))
+                                已发图路径.append(p)
                                 发了 = True
+                                _标记自发()
                                 time.sleep(0.4)
                             else:
                                 log("✗ 发图彻底失败（库里还是没有新图）：%s" % p)
+                    # 必须在下面 finally 删除临时图之前复制并登记。
+                    if 已发图路径:
+                        _登记已发图片(chat, 已发图路径, 发图基线时)
                 finally:
                     for t in 临时图 + 预处理图:
                         try:
@@ -2540,7 +3534,8 @@ def main():
                     pass
                 return {"ok": True}
             except Exception as e:
-                log("✗ 发送失败（%s）：%r" % (chat, e))
+                log("✗ 发送失败（%s）：%s: %r" % (chat, type(e).__name__, e))
+                log("  关键栈帧：\n%s" % traceback.format_exc(limit=3).rstrip())
                 gui_box["gui"] = None    # 下次重建
                 return {"ok": False, "说": repr(e)}
             finally:
@@ -3011,7 +4006,31 @@ def main():
     seen = set()
     # 撤回原话缓存：按 (会话, msg id) 记最近 120 条纯文本
     recent_cache = RecentMessageCache(max_size=120)
-    SELF_NAMES = list(dict.fromkeys([*(ALIASES or []), "小鲸鱼", "自己"]))
+    def 本机自称():
+        """默认自称 + 本机微信资料里的昵称/备注，全部安全去重。"""
+        names = list(dict.fromkeys([*(ALIASES or []), "小鲸鱼", "自己"]))
+        try:
+            info = db.get_self_info() or {}
+            for key in ("nick_name", "remark"):
+                name = str(info.get(key) or "").strip()
+                if name and name not in names:
+                    names.append(name)
+        except Exception:
+            pass
+        return names
+
+    SELF_NAMES = 本机自称()
+
+    def 本机wxids():
+        """实时取当前登录微信号；兼容账号延迟就绪 / 换号。"""
+        cur = ""
+        try:
+            cur = str(getattr(db, "wxid", "") or "").strip()
+        except Exception:
+            cur = ""
+        if not cur:
+            cur = str(me or "").strip()
+        return [cur] if cur else []
 
     # ---------- 收：图片 / 表情包落盘 ----------
 
@@ -3028,43 +4047,222 @@ def main():
             return "webp"
         return ""
 
-    def _保存表情包(raw):
-        """表情包 = 一条 <emoji cdnurl="...">。cdnurl 是明文，直接下，不用解密。"""
+    def _消息svrid(msg, username, local_type=None):
+        """尽量取消息的 server_id；Listener 字典没有时按 local_id 只读回查一次。"""
+        msg = msg or {}
+        for key in ("server_id", "msg_svr_id", "newmsgid", "svrid"):
+            value = str(msg.get(key) or "").strip()
+            if value.isdigit() and len(value) >= 8:
+                return value
         try:
-            text = html.unescape(raw or "")
-            # 微信 4.x 的 XML 属性会带空格：cdnurl = "..." / md5 = "..."
-            url = ""
-            for attr in ("cdnurl", "thumburl"):
-                m = re.search(r'%s\s*=\s*["\']([^"\']+)["\']' % attr, text)
-                if m and m.group(1).strip().startswith(("http://", "https://")):
-                    url = m.group(1).strip()
-                    break
-            if not url:
-                return None
-            md5 = re.search(r'md5\s*=\s*["\']([^"\']+)["\']', text)
-            key = (md5.group(1) if md5 else hashlib.md5(url.encode("utf-8")).hexdigest()).lower()
-            folder = os.path.join(INBOUND_DIR, "stickers")
+            local_id = int(msg.get("local_id") or 0)
+        except Exception:
+            local_id = 0
+        if not local_id or not username:
+            return ""
+        try:
+            row = db.get_message_row(
+                username, local_id, local_type=local_type,
+                shard=msg.get("shard"),
+            )
+            value = str((row or {}).get("server_id") or "").strip()
+            return value if value.isdigit() and len(value) >= 8 else ""
+        except Exception:
+            return ""
+
+    def _保存表情包(raw, msg=None, username=""):
+        """表情包落盘：cdnurl/thumburl → 本地 md5 缓存 → MediaDownloader → 明确失败日志。"""
+        attrs = parse_emoji_attrs(raw)
+        md5 = attrs.get("md5") or ""
+        urls = [u for u in (attrs.get("cdnurl"), attrs.get("thumburl")) if u]
+        key = md5 or (hashlib.md5(urls[0].encode("utf-8")).hexdigest() if urls else "")
+        folder = os.path.join(INBOUND_DIR, "stickers")
+        try:
             os.makedirs(folder, exist_ok=True)
-            for ext in ("gif", "png", "jpg", "webp"):
-                p = os.path.join(folder, key + "." + ext)
-                if os.path.isfile(p) and os.path.getsize(p) > 0:
-                    return p
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                data = r.read(8 * 1024 * 1024 + 1)
-            if not data or len(data) > 8 * 1024 * 1024:
-                return None
-            ext = _图片后缀(data)
-            if not ext:
-                return None
-            p = os.path.join(folder, key + "." + ext)
-            with open(p, "wb") as f:
-                f.write(data)
-            log("表情包落盘：%s（%d KB）" % (p, len(data) // 1024))
+        except Exception:
+            pass
+
+        def _记(p):
+            """表情包成功落盘后同步登记引用图缓存（md5/aeskey/svrid/local_id 多键）。"""
+            try:
+                记引用图(
+                    图指纹列表(raw), p,
+                    svrid=_消息svrid(msg, username, local_type=47),
+                    local_id=(msg or {}).get("local_id"),
+                    chat=username,
+                )
+            except Exception:
+                pass
             return p
-        except Exception as e:
-            log("表情包落盘失败：", repr(e))
+
+        def _已落盘(name):
+            if not name:
+                return None
+            for ext in ("gif", "png", "jpg", "webp"):
+                p = os.path.join(folder, name + "." + ext)
+                try:
+                    if os.path.isfile(p) and os.path.getsize(p) > 0:
+                        return p
+                except OSError:
+                    pass
+            # 也兼容以前用其它后缀落盘的同一 md5。
+            try:
+                for fn in os.listdir(folder):
+                    base, _ext = os.path.splitext(fn)
+                    p = os.path.join(folder, fn)
+                    if base == name and os.path.isfile(p) and os.path.getsize(p) > 0:
+                        return p
+            except OSError:
+                pass
             return None
+
+        def _写入(data, name):
+            ext = _图片后缀(data)
+            if not ext or not data or len(data) > 8 * 1024 * 1024:
+                return None
+            try:
+                p = os.path.join(folder, name + "." + ext)
+                with open(p, "wb") as f:
+                    f.write(data)
+                log("表情包落盘：%s（%d KB）" % (os.path.basename(p), len(data) // 1024))
+                return p
+            except Exception as e:
+                log("表情包写入失败：", repr(e))
+                return None
+
+        def _找本地表情缓存():
+            """按 md5 走微信账户内固定快路径；只读，不做全盘遍历。"""
+            if not md5:
+                return None
+            try:
+                acc_dir = getattr(db, "account_dir", "") or ""
+            except Exception:
+                acc_dir = ""
+            if not acc_dir:
+                return None
+            candidates = []
+            base = os.path.join(acc_dir, "business", "emoticon")
+            for sub in ("Persist", "Thumb", "PersistStore", "ThumbStore"):
+                candidates.append(os.path.join(base, sub, md5[:2], md5))
+            # 微信 4.x 另有一份按月缓存的 Emoticon 目录，只扫最近几层。
+            cache_root = os.path.join(acc_dir, "cache")
+            try:
+                for month in os.listdir(cache_root)[:24]:
+                    candidates.append(
+                        os.path.join(cache_root, month, "Emoticon", md5[:2], md5))
+            except OSError:
+                pass
+            warned_encrypted = False
+            for src in candidates:
+                try:
+                    if not os.path.isfile(src) or os.path.getsize(src) <= 0:
+                        continue
+                    with open(src, "rb") as f:
+                        data = f.read(8 * 1024 * 1024 + 1)
+                    ext = _图片后缀(data)
+                    if not ext:
+                        if not warned_encrypted:
+                            log("表情包命中本地缓存但非明文图片（可能加密），跳过：%s"
+                                % os.path.basename(src))
+                            warned_encrypted = True
+                        continue
+                    # 统一走 _写入：8MB 上限 + 图片魔数头校验，绝不绕过。
+                    p = _写入(data, md5)
+                    if p:
+                        log("表情包命中本地 md5 缓存：%s" % os.path.basename(p))
+                        return p
+                    continue
+                except Exception as e:
+                    log("表情包读取本地缓存失败：", repr(e))
+            return None
+
+        def _尝试下载器():
+            """MediaDownloader 若有对应方法就安全尝试一次；没有/失败都不抛。"""
+            try:
+                dl = 媒体["下载器"]
+                if dl is None:
+                    from wechatauto.media import MediaDownloader
+
+                    dl = MediaDownloader(db)
+                    媒体["下载器"] = dl
+            except Exception as e:
+                log("表情包下载器不可用：", repr(e))
+                return None
+            local_id = 0
+            try:
+                local_id = int((msg or {}).get("local_id") or 0)
+            except Exception:
+                local_id = 0
+            user = str(username or (msg or {}).get("username") or "").strip()
+            for name in ("download_emoji", "download_sticker",
+                         "download_emoticon"):
+                fn = getattr(dl, name, None)
+                if not callable(fn):
+                    continue
+                try:
+                    if local_id and user:
+                        result = fn(user, local_id, save_dir=folder)
+                    elif md5:
+                        result = fn(md5, save_dir=folder)
+                    else:
+                        continue
+                except TypeError:
+                    try:
+                        result = fn(md5) if md5 else None
+                    except Exception as e:
+                        log("表情包下载器 %s 调用失败：%r" % (name, e))
+                        return None
+                except Exception as e:
+                    log("表情包下载器 %s 调用失败：%r" % (name, e))
+                    return None
+                try:
+                    if result and os.path.isfile(str(result)) and os.path.getsize(str(result)) > 0:
+                        log("表情包下载器已落盘：%s" % os.path.basename(str(result)))
+                        return str(result)
+                except OSError:
+                    pass
+                return None
+            return None
+
+        # 1) 已有的 stickers 缓存（即使 XML 没有 URL，也要先按 md5 查）
+        p = _已落盘(key)
+        if p:
+            log("表情包命中本地缓存：%s" % os.path.basename(p))
+            return _记(p)
+
+        # 2) cdnurl / thumburl 下载，逐个尝试（统一走白名单 + 重定向校验）
+        last_err = ""
+        for url in urls:
+            label = "cdnurl" if url == attrs.get("cdnurl") else "thumburl"
+            data, why = fetch_sticker_bytes(url)
+            if data:
+                p = _写入(data, key)
+                if p:
+                    return _记(p)
+                last_err = "写入失败"
+            else:
+                last_err = why or "下载失败"
+                log("表情包下载失败（%s）：%s" % (label, last_err))
+
+        # 3) 微信账户目录本地表情缓存（只读、按 md5 快路径）
+        p = _找本地表情缓存()
+        if p:
+            return _记(p)
+
+        # 4) MediaDownloader 具备对应下载方法时，安全尝试一次
+        p = _尝试下载器()
+        if p:
+            return _记(p)
+
+        # 5) 明确失败日志，彻底消除静默 return None
+        if not urls and not md5:
+            log("表情包未能落盘（无 cdnurl/thumburl 且无可用 md5）")
+        elif not urls:
+            log("表情包未能落盘（无 cdnurl/thumburl 且本地无 md5 缓存：%s）" % md5)
+        else:
+            log("表情包未能落盘（下载失败且本地无 md5 缓存：%s｜%s）" % (
+                md5 or "-", last_err or "未知"))
+        return None
 
     def _保存图片(msg, username):
         """普通图片：本地 .dat 解密。wechatauto 的 MediaDownloader 会处理 wxgf。"""
@@ -3098,13 +4296,125 @@ def main():
                     p = p2
             if p and os.path.isfile(p) and os.path.getsize(p) > 0:
                 log("图片落盘：%s" % p)
-                # 记下来：以后有人引用这张图，能直接把本地这张交去看图，不用重新下载
-                记引用图(图指纹(msg.get("content")), p)
+                # 多键登记：md5/aeskey 供引用 XML 直接命中，svrid/local_id 供历史图/
+                # 桥重启后回查与复用，避免只记 md5 时引用 aeskey 或旧图落空。
+                记引用图(
+                    图指纹列表(msg.get("content")), p,
+                    svrid=_消息svrid(msg, username, local_type=3),
+                    local_id=msg.get("local_id"),
+                    chat=username,
+                )
                 return p
             return None
         except Exception as e:
             log("图片落盘失败：", repr(e))
             return None
+
+    def _反查引用图(keys, chat=""):
+        """缓存未命中时按 svrid 回查原图；只复用已就绪密钥，失败绝不抛。"""
+        try:
+            if 媒体["下载器"] is None:
+                from wechatauto.media import MediaDownloader
+
+                媒体["下载器"] = MediaDownloader(db)
+            return 反查并落盘引用图(db, 媒体["下载器"], chat, keys)
+        except Exception as exc:  # noqa: BLE001
+            log("引用图反查异常（降级纯文本）：", repr(exc))
+            return ""
+
+    _设置引用图反查器(_反查引用图)
+
+    def _持久化已发图片(src, svrid="", keys=None):
+        """把出站图复制到可长期复用的 images/ref_*，避免临时文件发完即删。"""
+        try:
+            src = str(src or "")
+            if not src or not os.path.isfile(src) or os.path.getsize(src) <= 0:
+                return ""
+            folder = os.path.join(INBOUND_DIR, "images")
+            os.makedirs(folder, exist_ok=True)
+            if os.path.dirname(os.path.abspath(src)) == os.path.abspath(folder):
+                return src
+            ext = os.path.splitext(src)[1].lower()
+            if ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+                try:
+                    with open(src, "rb") as f:
+                        ext = "." + (_图片后缀(f.read(16)) or "jpg")
+                except Exception:
+                    ext = ".jpg"
+            token = str(svrid or "").strip()
+            if not token:
+                for key in keys or []:
+                    if re.fullmatch(r"[0-9a-fA-F]{32}", str(key or "")):
+                        token = str(key).lower()
+                        break
+            if not token:
+                token = str(time.time_ns())
+            token = re.sub(r"[^0-9a-zA-Z_-]", "", token)[:40] or str(time.time_ns())
+            dst = os.path.join(folder, "ref_%s%s" % (token, ext))
+            if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+                return dst
+            shutil.copy2(src, dst)
+            return dst
+        except Exception as exc:  # noqa: BLE001
+            log("已发图片持久化失败（继续用原路径）：", repr(exc))
+            return ""
+
+    def _登记已发图片(chat, paths, since=0):
+        """把刚发成功的图按 md5/aeskey/svrid/local_id 登记，供之后引用直接命中。"""
+        paths = [str(p) for p in (paths or []) if p and os.path.isfile(str(p))]
+        if not paths:
+            return
+        try:
+            username = _chat_username(chat)
+            if not username:
+                return
+            msgs = db.get_messages(username, limit=40) or []
+            image_rows = db.get_image_rows(username, limit=40) or []
+            by_local = {str(r.get("local_id")): r for r in image_rows}
+            cutoff = float(since or 0)
+            candidates = []
+            for m in msgs:
+                if m.get("type") != "图片":
+                    continue
+                ct = float(m.get("create_time") or 0)
+                if cutoff and ct < cutoff - 1.0:
+                    continue
+                sender = str(m.get("sender_username") or "")
+                if sender and me and sender != me:
+                    continue
+                candidates.append(m)
+            candidates.sort(key=lambda m: float(m.get("create_time") or 0))
+            # 微信刚发完的图有时晚几百毫秒才出现在库里；只做一次轻量重试。
+            if not candidates:
+                time.sleep(0.4)
+                msgs = db.get_messages(username, limit=40) or []
+                image_rows = db.get_image_rows(username, limit=40) or []
+                by_local = {str(r.get("local_id")): r for r in image_rows}
+                for m in msgs:
+                    if m.get("type") == "图片":
+                        ct = float(m.get("create_time") or 0)
+                        if not cutoff or ct >= cutoff - 1.0:
+                            candidates.append(m)
+                candidates.sort(key=lambda m: float(m.get("create_time") or 0))
+            if not candidates:
+                return
+            # 只取最近与 paths 数量相同的几张，按时间正序与发送顺序对齐。
+            for m, src in zip(candidates[-len(paths):], paths):
+                keys = 图指纹列表(m.get("content"))
+                row = by_local.get(str(m.get("local_id"))) or {}
+                svrid = str(row.get("server_id") or "").strip()
+                if svrid and svrid not in keys:
+                    keys.append(svrid)
+                durable = _持久化已发图片(src, svrid=svrid, keys=keys)
+                if durable:
+                    记引用图(
+                        keys, durable, svrid=svrid,
+                        local_id=m.get("local_id"), chat=username,
+                    )
+                    log("已发图登记引用缓存：local_id=%s｜svrid=%s" % (
+                        m.get("local_id"), svrid or "-"))
+        except Exception as exc:  # noqa: BLE001
+            log("已发图片登记引用缓存失败（不影响发送）：", repr(exc))
 
     def _保存语音(msg, username):
         """语音：media_*.db VoiceInfo → .silk/.wav；拿不到返回 None，绝不抛。"""
@@ -3560,7 +4870,7 @@ def main():
         图 = []
         if 图片待下:
             try:
-                p = _保存表情包(raw) if 图片待下 == "表情包" else _保存图片(msg, username)
+                p = _保存表情包(raw, msg, username) if 图片待下 == "表情包" else _保存图片(msg, username)
             except Exception:
                 p = None
             if p:
@@ -3816,7 +5126,10 @@ def main():
             图片待下 = ""
             图片类型 = ""
             引用图路径 = ""
+            引用图类型 = ""
             at_me_事件 = False
+            _pat_from_id = ""
+            _pat_from_name = ""
             语音待转写 = False
             语音meta = None
             视频待解析 = False
@@ -3832,16 +5145,19 @@ def main():
             _mt_low = str(mtype or "").strip().lower()
             _raw_str = str(raw or "")
             _raw_low = _raw_str.lower()
-            _像系统消息 = ("<sysmsg" in _raw_low
-                           or "<revokemsg" in _raw_low
-                           or "<pat" in _raw_low
-                           or ("拍了拍" in _raw_str and _mt_low != "文本")
-                           or _mt_low in ("文本", "系统", "系统消息", "10000", "10002",
-                                          "revokemsg", "pat"))
+            _像系统消息 = (
+                "<sysmsg" in _raw_low
+                or "<revokemsg" in _raw_low
+                or bool(re.search(r"<patinfo\b|<pat(?:\s|>)", _raw_low))
+                or _mt_low in ("系统", "系统消息", "10000", "10002", "revokemsg", "pat")
+                or (_mt_low == "文本"
+                    and bool(re.search(r"<(?:msg|appmsg|sysmsg)\b", _raw_str, re.I)))
+            )
             if raw and not _重投 and _像系统消息:
                 try:
                     系统事件 = parse_system_event(
-                        raw, mtype, recent_cache=recent_cache, self_names=SELF_NAMES)
+                        raw, mtype, recent_cache=recent_cache, self_names=SELF_NAMES,
+                        name_resolver=拍一拍查名(username), self_wxids=本机wxids())
                 except Exception as exc:
                     log("系统事件解析失败（当普通消息）：", repr(exc))
                     系统事件 = None
@@ -3850,6 +5166,8 @@ def main():
                 content = str(系统事件.get("text") or "")
                 if 系统事件.get("kind") == "pat":
                     at_me_事件 = bool(系统事件.get("at_me"))
+                    _pat_from_id = str(系统事件.get("from_wxid") or "").strip()
+                    _pat_from_name = str(系统事件.get("from_name") or "").strip()
             elif mtype == "图片":
                 content = "（发来一张图片）"
                 图片类型 = "图片"
@@ -3871,6 +5189,9 @@ def main():
                 视频待解析 = not _重投
             elif mtype in ("文本", "文件/链接/卡片"):
                 content = clean_text(raw)
+                if mtype == "文本":
+                    # 用户直接发的 b23.tv 短链也先展开，模型才认得完整视频地址。
+                    content = 展开B站短链(content)
                 if mtype == "文件/链接/卡片":
                     # AppMsg 卡片（链接/公众号/B站/视频号/小程序/聊天记录/文件）转人话；
                     # type=57（引用）仍走原来的「引用正文」分支，不在这里抢。
@@ -3878,6 +5199,7 @@ def main():
                     引用, 引用指纹 = 引用正文(raw)
                     if 卡片 and 卡片.get("kind") != "quote":
                         content = format_card_content(卡片)
+                        content = 展开B站短链(content)
                         if not _重投 and is_video_file_card(卡片):
                             视频文件待解析 = 卡片
                         if 卡片.get("kind") == "finder" and 卡片.get("cover_url"):
@@ -3891,17 +5213,22 @@ def main():
                             except Exception as _fe:
                                 log("视频号封面下载跳过：", repr(_fe))
                         if 引用 is not None:
-                            if 引用 == "引用了一张图片":
-                                引用图路径 = 找引用图(引用指纹)
+                            if 引用 in ("引用了一张图片", "引用了一个表情包"):
+                                引用图路径 = 找引用图(引用指纹, chat=username)
+                                引用图类型 = (
+                                    "表情包" if 引用 == "引用了一个表情包" else "图片")
                                 content = f"（{引用}）{content}"
                             else:
                                 content = f"（引用：{引用}）{content}".strip()
                     else:
                         mt = re.search(r"<title>(.*?)</title>", raw, re.S)
                         body = clean_text(html.unescape(mt.group(1))) if mt else ""
+                        body = 展开B站短链(body)
                         if 引用 is not None:
-                            if 引用 == "引用了一张图片":
-                                引用图路径 = 找引用图(引用指纹)
+                            if 引用 in ("引用了一张图片", "引用了一个表情包"):
+                                引用图路径 = 找引用图(引用指纹, chat=username)
+                                引用图类型 = (
+                                    "表情包" if 引用 == "引用了一个表情包" else "图片")
                                 content = f"（{引用}）{body}"
                             else:
                                 content = (f"（引用：{引用}）{body}" if 引用 else body).strip()
@@ -3915,6 +5242,13 @@ def main():
             if not content or content.startswith("<"):
                 return
             sender = msg.get("sender_username") or ""
+            if _pat_from_id:
+                # 微信 4.2 的拍一拍是 appmsg，sender_username 为空；
+                # 用 patinfo 的 fromusername 回填，宿主才能认人 / 判主人。
+                sender = _pat_from_id
+            if _pat_from_id and _pat_from_id in 本机wxids():
+                # 本机自己拍别人：别把自己的动作当成入站触发自言自语
+                return
             if me and sender == me:
                 # 自己发的：绝大多数是主人在电脑/手机上打字，不该回环。
                 # 例外是「文件传输助手」—— 那是他给自己留的入口，可以当对话窗用；
@@ -3954,6 +5288,15 @@ def main():
                 nickname = db.get_nickname(sender) or ""
             except Exception:
                 pass
+            # 拍一拍的显示名（微信 title / 群名片）优先，别被空昵称或「某人 / 群友」覆盖；
+            # 查名全失败时保持空串，绝不把裸 wxid 写进人物卡。
+            if _pat_from_name and _pat_from_name not in (
+                    "你", "我", "某人", "系统", "系统消息", "群友", "微信里的人"):
+                nickname = _pat_from_name
+            if _pat_from_id and (not nickname or nickname == _pat_from_id
+                                 or str(nickname).strip().lower().startswith("wxid_")):
+                # db.get_nickname 查不到时会原样返回 wxid，这里按「查名失败」处理
+                nickname = ""
             is_group = str(username).endswith("@chatroom")
 
             # 屏蔽名单：微信运动之类，既不读也不回，日记也不记
@@ -4030,7 +5373,9 @@ def main():
             # 群里：点名 / 主人说话 / 活跃群 才进 DSH（不然每个群都在刷屏）
             at_me = at_me_事件
             if is_group:
-                at_me = at_me or any(a in raw for a in ALIASES)
+                # 拍一拍以解析结果为准；自己拍别人时正文可能出现自称，不能再按别名二次命中
+                if not (系统事件 and 系统事件.get("kind") == "pat"):
+                    at_me = at_me or any(a in raw for a in ALIASES)
                 # 批量群：先攒着，等这段说完再一次交给它（见 _批线程）
                 if chat in (CFG.get("批量群") or []):
                     _入批(chat, username, nickname or "群友", sender, content, at_me,
@@ -4059,7 +5404,7 @@ def main():
             # 图片 / 表情包：老宿主没有看图能力，就由桥接先看；新宿主交给它看
             图片路径 = []
             if 图片待下:
-                p = _保存表情包(raw) if 图片待下 == "表情包" else _保存图片(msg, username)
+                p = _保存表情包(raw, msg, username) if 图片待下 == "表情包" else _保存图片(msg, username)
                 if p:
                     if HOST_VERSION >= (1, 2, 0):
                         图片路径 = [p]
@@ -4067,11 +5412,13 @@ def main():
                         content = _看图并替换(content, p, 图片类型)
             # 引用的那张图如果本地还留着，一起交给宿主去看图（不用重新下载）
             if 引用图路径:
+                if not 图片类型:
+                    图片类型 = 引用图类型 or "图片"
                 if HOST_VERSION >= (1, 2, 0):
                     if 引用图路径 not in 图片路径:
                         图片路径.append(引用图路径)
                 else:
-                    content = _看图并替换(content, 引用图路径, "图片")
+                    content = _看图并替换(content, 引用图路径, 引用图类型 or "图片")
 
             LAST_CHAT["chat"] = chat
             LAST_CHAT["ts"] = time.time()
@@ -4151,6 +5498,7 @@ def main():
     log("监听已启动（0.4 秒一轮）")
 
     load_memes()
+    _加载引用图缓存()
 
     threading.Thread(target=outbox_loop, daemon=True).start()
     threading.Thread(target=_批线程, daemon=True).start()
@@ -4191,10 +5539,7 @@ def main():
     st = http_json("/dsh-wechat-bridge/state")
     if st.get("ok"):
         try:
-            段 = [int(x) for x in str(st.get("版本") or "1.1.0").split(".")[:3]]
-            while len(段) < 3:
-                段.append(0)
-            HOST_VERSION = tuple(段)
+            HOST_VERSION = _parse_version_tuple(st.get("版本"), (1, 1, 0))
         except Exception:
             HOST_VERSION = (1, 1, 0)
         log("DSH 在线，绑定 %s 条｜宿主 v%s" % (
@@ -4205,6 +5550,9 @@ def main():
     log("桥接已就绪。Ctrl+C 停。")
 
     # 桥刚连上时，给主人发一句撒娇（每天最多一次，免得每次重启都烦他）
+    # 独立守护线程 + 停止事件：defer 等待绝不阻塞主监听/轮询，进程停机时尽快退出
+    _撒娇停止 = threading.Event()
+
     def _连上撒娇():
         try:
             主人们 = [str(x).strip() for x in (CFG.get("主人") or []) if str(x).strip()]
@@ -4225,20 +5573,44 @@ def main():
                 上次 = None
             if 上次 == 今天:
                 return
-            time.sleep(20)  # 等窗口和 UIA 热起来
+            if _撒娇停止.wait(20):  # 等窗口和 UIA 热起来
+                return
             候选 = [
                 "我回来啦。今天也在。",
                 "连上了连上了，先跟你报到一下，别不理我呀。",
                 "桥接好了。你要是忙就先忙，我挂在这儿。",
             ]
             文案 = random.choice(候选)
-            结果 = send_one({"chat": 收件人, "text": 文案, "images": []})
-            if bool((结果 or {}).get("ok")):
+
+            def _记延后(次, 计划, 原结果):
+                log("连上撒娇遇到防打断，第 %d 次延后，%.0f 秒后补发（%s）" % (
+                    次, float(计划.get("delay") or 0.0),
+                    (原结果 or {}).get("defer_kind") or "typing"))
+
+            # 主人正在打字 / 输入法组合 / 全屏护航时 send_one 返回 defer；
+            # 这里按 3→4→5→6→8 秒渐进等待补发，最多 180 秒 / 25 次，绝不只打一行日志就放弃。
+            结果 = send_with_defer_retry(
+                lambda: send_one({"chat": 收件人, "text": 文案, "images": []}),
+                sleep_fn=_撒娇停止.wait,
+                now_fn=time.time,
+                reason="typing",
+                max_wait_sec=180,
+                max_retries=25,
+                should_stop=_撒娇停止.is_set,
+                on_defer=_记延后,
+            ) or {}
+            if bool(结果.get("ok")):
                 with open(标记, "w", encoding="utf-8") as f:
                     json.dump({"日期": 今天, "时间": time.time()}, f, ensure_ascii=False)
-                log("已发连上撒娇（%s）" % 收件人)
+                重试 = int(结果.get("retries") or 0)
+                if 重试 > 0:
+                    log("已发连上撒娇（%s），第 %d 次重试成功" % (收件人, 重试))
+                else:
+                    log("已发连上撒娇（%s）" % 收件人)
+            elif 结果.get("stopped"):
+                log("连上撒娇在等待补发时收到停机信号，停止发送")
             else:
-                log("连上撒娇没发出去：%s" % (结果 or {}).get("说"))
+                log("连上撒娇没发出去：%s" % 结果.get("说"))
         except Exception:  # noqa: BLE001
             log("连上撒娇失败：%s" % traceback.format_exc(limit=2))
 
@@ -4257,6 +5629,7 @@ def main():
     except KeyboardInterrupt:
         log("收到 Ctrl+C，退出")
     finally:
+        _撒娇停止.set()
         try:
             listener.stop()
         except Exception:

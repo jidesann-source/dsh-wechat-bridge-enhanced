@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BRIDGE = os.path.abspath(os.path.join(HERE, "..", "bridge"))
 sys.path.insert(0, BRIDGE)
 
-from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user  # noqa: E402
+from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user, is_placeholder_chat_title, pick_chat_title  # noqa: E402
 from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,  # noqa: E402
                      backoff_label, pacing_summary, TIER_FIXED, TIER_NORMAL,
                      TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_COOLDOWN, TIER_MENTION,
@@ -165,6 +165,31 @@ def test_chat_target_empty_is_uncertain():
     assert chat_target_matches("", "示例群A") == (None, "读不到当前会话名")
     assert chat_target_matches("   ", "示例群A") == (None, "读不到当前会话名")
     assert chat_target_matches("(12)", "示例群A") == (None, "读不到当前会话名")
+
+
+def test_chat_target_exact_placeholder_name_wins_over_filter():
+    # 真实联系人/群名就叫「输入」「搜索」时，精确目标必须优先返回 True
+    assert chat_target_matches("输入", "输入") == (True, "精确匹配")
+    assert chat_target_matches("搜索", "搜索") == (True, "精确匹配")
+    assert chat_target_matches("输入", "wxid_demo", ["输入"]) == (True, "精确匹配")
+    # 不匹配任何目标/别名时，占位词仍按「读不到」处理
+    assert chat_target_matches("输入", "示例群A") == (None, "读不到当前会话名")
+
+
+def test_chat_title_placeholder_filter():
+    # 微信 4.2 主窗输入框 / 搜索框的 Name 是控件占位词，不能当会话标题。
+    for placeholder in ("", "   ", "输入", "输入...", "搜索", "搜索…",
+                        "按住鼠标 语音输入文字", "长按鼠标 语音输入"):
+        assert is_placeholder_chat_title(placeholder) is True
+    for real in ("示例群A", "主人A", "示例群A (12)"):
+        assert is_placeholder_chat_title(real) is False
+    # 输入框 Name 尾巴先剥掉，再判断是否占位词。
+    assert is_placeholder_chat_title("示例群A按住鼠标 语音输入文字") is False
+    assert pick_chat_title(["输入", "搜索", "示例群A", "另一个群"]) == "示例群A"
+    assert pick_chat_title(["输入", "搜索"]) == ""
+    # 防发错群：占位词按「读不到」处理，不再误报成另一个会话而硬拦截。
+    assert chat_target_matches("输入", "示例群A") == (None, "读不到当前会话名")
+    assert chat_target_matches("搜索", "示例群A") == (None, "读不到当前会话名")
 
 
 def test_validate_image_file_ok_missing_empty():
@@ -722,6 +747,36 @@ def test_should_defer_for_user_max_wait_boundary():
 def test_should_defer_for_user_custom_threshold():
     assert should_defer_for_user(399, 0, threshold_ms=400) is True
     assert should_defer_for_user(400, 0, threshold_ms=400) is False
+
+
+def test_parse_host_version_enhanced_suffix():
+    import wechat_bridge
+
+    # 旧实现 split(".")[:3] 会在 enhanced 段抛异常并回落 (1,1,0)，把新宿主当老宿主
+    assert wechat_bridge._parse_version_tuple("1.4.0-enhanced.2") == (1, 4, 0)
+    assert wechat_bridge._parse_version_tuple("2.0") == (2, 0, 0)
+    assert wechat_bridge._parse_version_tuple("1.2.0") == (1, 2, 0)
+    assert wechat_bridge._parse_version_tuple("") == (1, 1, 0)
+    assert wechat_bridge._parse_version_tuple(None) == (1, 1, 0)
+    assert wechat_bridge._parse_version_tuple("坏版本") == (1, 1, 0)
+
+
+def test_readback_match_short_word_does_not_swallow_long_reply():
+    import wechat_bridge as wb
+
+    # 库里只有「好」不能把「好呀…」判成已发
+    assert wb._回读同文("好", "好呀，我晚上八点到") is False
+    assert wb._回读同文("好", "好") is True
+    # 长句去空白后严格前缀（落库折行/截断）才认
+    assert wb._回读同文(
+        "今晚八点老地方见，不见不散",
+        "今晚八点老地方见，不见不散啊") is True
+    assert wb._回读同文(
+        "今晚八点老地方见，不见不散啊",
+        "今晚八点老地方见，不见不散") is True
+    assert wb._回读同文("今晚八点老地方见，不见不散", "今晚八点") is False
+    # 换行/空白规整后完全相等
+    assert wb._回读同文("第一段\n\n第二段", "第一段 第二段") is True
 
 
 if __name__ == "__main__":

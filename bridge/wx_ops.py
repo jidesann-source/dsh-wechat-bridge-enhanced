@@ -22,6 +22,7 @@ __all__ = [
     "calc_typing_delay",
     "calc_reply_pacing_delay",
     "calc_defer_retry",
+    "send_with_defer_retry",
     "HealthTracker",
     "notify_windows",
 ]
@@ -216,7 +217,8 @@ def calc_reply_pacing_delay(text, jitter=0.0):
 
 def calc_defer_retry(attempt, elapsed_sec, reason="",
                      max_wait_sec=DEFER_MAX_WAIT_SEC,
-                     max_attempts=DEFER_MAX_ATTEMPTS):
+                     max_attempts=DEFER_MAX_ATTEMPTS,
+                     max_retries=None):
     """纯函数：因打字/输入法/全屏护航延后时的渐进退避决策。
 
     ``attempt`` 为「本次将是第几次延后」（从 1 开始），``elapsed_sec`` 为从
@@ -226,8 +228,9 @@ def calc_defer_retry(attempt, elapsed_sec, reason="",
          "attempt": int, "elapsed": float, "reason": str, "说": str}
 
     退避 3s → 4s → 5s → 6s → 8s 封顶；只有累计等待达到 ``max_wait_sec``
-    （默认 180s）或次数超过 ``max_attempts``（默认 30）才放弃。若剩余时间
-    不足一个退避档位，则把 delay 截到剩余秒数，下一轮再判超时。
+    （默认 180s）或次数超过上限才放弃。上限默认取 ``max_attempts``（30），
+    也接受 ``max_retries`` 别名（调用方写 ``max_retries=25`` 更直观）。
+    若剩余时间不足一个退避档位，则把 delay 截到剩余秒数，下一轮再判超时。
     """
     try:
         n = max(1, int(attempt))
@@ -242,7 +245,7 @@ def calc_defer_retry(attempt, elapsed_sec, reason="",
     except Exception:
         max_wait = DEFER_MAX_WAIT_SEC
     try:
-        max_tries = max(1, int(max_attempts))
+        max_tries = max(1, int(max_attempts if max_retries is None else max_retries))
     except Exception:
         max_tries = DEFER_MAX_ATTEMPTS
     why = str(reason or "typing")
@@ -266,6 +269,99 @@ def calc_defer_retry(attempt, elapsed_sec, reason="",
         "attempt": n, "elapsed": round(elapsed, 2),
         "reason": why, "说": "第 %d 次延后，%.1f 秒后重试" % (n, delay),
     }
+
+
+def send_with_defer_retry(send_fn, sleep_fn=None, now_fn=None, reason="typing",
+                          max_wait_sec=DEFER_MAX_WAIT_SEC,
+                          max_retries=DEFER_MAX_ATTEMPTS,
+                          should_stop=None, on_defer=None):
+    """执行一次发送；遇到 ``defer=True`` 时按 ``calc_defer_retry`` 渐进退避补发。
+
+    设计给「上线撒娇」这类只需发一条、又绝不能因主人正在打字就丢掉的后台
+    任务：``send_fn`` 每次返回 ``send_one`` 那样的结果字典，只有 ``defer``
+    才等待重试；``ok`` 立即成功返回；``ok=False, defer=False`` 的硬失败立刻
+    停止，绝不无谓重试。
+
+    参数全部可注入，方便离线单测：
+      - ``send_fn``：无参可调用，返回结果字典；
+      - ``sleep_fn``：``sleep_fn(seconds)``，默认 ``time.sleep``；
+      - ``now_fn``：返回当前秒数，默认 ``time.time``；
+      - ``should_stop``：可选无参可调用，返回 True 时立刻停止等待；
+      - ``on_defer``：可选 ``(attempt, plan, res)`` 回调，用于记日志。
+
+    返回最后一次结果字典的副本，并补充：
+      - ``retries``：实际发出的重试次数（不含首次）；
+      - ``give_up``：是否因 defer 超过上限而放弃；
+      - ``stopped``：是否因 ``should_stop`` 提前停止。
+    """
+    sleep = time.sleep if sleep_fn is None else sleep_fn
+    now = time.time if now_fn is None else now_fn
+    retries = 0
+    sent = 0
+    defer_count = 0
+    first_defer_at = None
+    last = {}
+
+    def _finish(res, give_up=False, stopped=False):
+        out = dict(res) if isinstance(res, dict) else {"ok": False, "说": str(res)}
+        out["retries"] = retries
+        out["give_up"] = bool(give_up)
+        out["stopped"] = bool(stopped)
+        return out
+
+    def _stop_requested():
+        if should_stop is None:
+            return False
+        try:
+            return bool(should_stop())
+        except Exception:
+            return False
+
+    while True:
+        if _stop_requested():
+            return _finish(last, stopped=True)
+        if sent > 0:
+            retries += 1
+        try:
+            res = send_fn()
+        except Exception as exc:  # noqa: BLE001
+            res = {"ok": False, "defer": False, "说": "发送异常：%r" % (exc,)}
+        sent += 1
+        if not isinstance(res, dict):
+            res = {"ok": False, "defer": False, "说": str(res)}
+        last = res
+        if bool(res.get("ok")):
+            return _finish(res)
+        if not bool(res.get("defer")):
+            return _finish(res)
+
+        # 只有 defer 才计次等待；attempt 从 1 开始，对应第一次延后
+        defer_count += 1
+        try:
+            ts = float(now())
+        except Exception:
+            ts = time.time()
+        if first_defer_at is None:
+            first_defer_at = ts
+        plan = calc_defer_retry(
+            defer_count, ts - first_defer_at,
+            reason=str(reason or "typing"),
+            max_wait_sec=max_wait_sec,
+            max_retries=max_retries,
+        )
+        if not plan.get("retry"):
+            out = _finish(res, give_up=True)
+            out["说"] = "延后放弃：%s" % (plan.get("说") or "超过重试上限")
+            return out
+        if on_defer is not None:
+            try:
+                on_defer(defer_count, plan, res)
+            except Exception:
+                pass
+        if _stop_requested():
+            return _finish(res, stopped=True)
+        delay = max(0.0, float(plan.get("delay") or 0.0))
+        sleep(delay)
 
 
 def _local_date(ts):

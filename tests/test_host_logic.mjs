@@ -17,8 +17,12 @@ const {
   shouldSkipRewrite,
   shouldAllowGreeting,
   extractMemeTags,
+  fuzzyMatchMemeCaption,
   calcTypingDelayMs,
   pruneExpiredOutbox,
+  filterRestoredOutbox,
+  ackSucceeded,
+  matchDeliveryRecord,
   planRetryOnFailure,
   cancelGroupTail,
   upsertPersonProfile,
@@ -40,6 +44,11 @@ const {
   resolveGroupToolAllowlist,
   extractSpeakerSamples,
   shouldSummarizeProfile,
+  normalizeProfileSampleBucket,
+  pushProfileSample,
+  sanitizeProfileSamplesTable,
+  pruneProfileSamples,
+  buildChatRequestBody,
   buildProfileSummaryPrompt,
   parseProfileSummaryJson,
   selectGoodbyeTargets,
@@ -484,6 +493,134 @@ test('extractMemeTags：兼容旧的中文键名（非枚举别名）', () => {
   assert.deepEqual(Object.keys(got).sort(), ['images', 'text'])
 })
 
+test('extractMemeTags：默认模式保持向后兼容，未命中标记原样保留且键形状不变', () => {
+  const got = extractMemeTags('好呀[表情: 没有这张]', () => '')
+  assert.deepEqual(got, { text: '好呀[表情: 没有这张]', images: [] })
+  assert.deepEqual(Object.keys(got).sort(), ['images', 'text'])
+  assert.deepEqual(got.unmatched, [])
+})
+
+test('extractMemeTags：stripUnmatched 把未命中标记从正文剥干净并记录 unmatched', () => {
+  const got = extractMemeTags('好呀[表情: 没有这张]', () => '', { stripUnmatched: true })
+  assert.equal(got.text, '好呀')
+  assert.deepEqual(got.images, [])
+  assert.deepEqual(got.unmatched, ['没有这张'])
+  assert.deepEqual(Object.keys(got).sort(), ['images', 'text', 'unmatched'])
+
+  // 命中与未命中混排：命中的图照收，未命中的标记剥掉，正文不留 [表情: ...]
+  const 混 = extractMemeTags('前面[表情: 开心]后面[表情: 没有这张]', (描述) => (
+    描述 === '开心' ? 'C:\\memes\\开心.png' : ''
+  ), { stripUnmatched: true })
+  assert.equal(混.text, '前面后面')
+  assert.deepEqual(混.images, ['C:\\memes\\开心.png'])
+  assert.deepEqual(混.unmatched, ['没有这张'])
+  assert.equal(混.text.includes('[表情'), false)
+})
+
+test('extractMemeTags：stripUnmatched 下整条只剩未命中标记会剥成空正文', () => {
+  const got = extractMemeTags('[表情: 不存在A][表情: 不存在B]', () => '', { stripUnmatched: true })
+  assert.equal(got.text, '')
+  assert.deepEqual(got.images, [])
+  assert.deepEqual(got.unmatched, ['不存在A', '不存在B'])
+})
+
+test('extractMemeTags：stripUnmatched 下 resolver 抛错 / 没 resolver 也剥干净并记录', () => {
+  const 抛 = extractMemeTags('前面[表情: 库挂了]后面', () => {
+    throw new Error('库挂了')
+  }, { stripUnmatched: true })
+  assert.equal(抛.text, '前面后面')
+  assert.deepEqual(抛.unmatched, ['库挂了'])
+
+  const 无 = extractMemeTags('[表情: 没解析器]', null, { stripUnmatched: true })
+  assert.equal(无.text, '')
+  assert.deepEqual(无.images, [])
+  assert.deepEqual(无.unmatched, ['没解析器'])
+})
+
+test('extractMemeTags：stripUnmatched 剥完折叠多余水平空格与空行', () => {
+  const got = extractMemeTags(
+    '第一行  前[表情: 没有这张]  后  \n\n\n第二行\t\t继续[表情: 也没这张]\n\n\n',
+    () => '',
+    { stripUnmatched: true },
+  )
+  assert.equal(got.text, '第一行 前 后\n\n第二行 继续')
+  assert.equal(got.text.includes('  '), false)
+  assert.equal(got.text.includes('\n\n\n'), false)
+  assert.deepEqual(got.unmatched, ['没有这张', '也没这张'])
+
+  // 单换行是正常正文结构，不能为了收空行把段落粘成一行。
+  const 单行 = extractMemeTags('甲[表情: 没有这张]乙\n丙', () => '', { stripUnmatched: true })
+  assert.equal(单行.text, '甲乙\n丙')
+})
+
+test('buildChatRequestBody：DeepSeek 强制关思考且 max_tokens >= 600，非 DeepSeek 不带 thinking', () => {
+  const ds = buildChatRequestBody({
+    地址: 'https://api.deepseek.com',
+    模型: 'deepseek-flash',
+    系统: '系统提示',
+    用户: '用户内容',
+  })
+  assert.deepEqual(ds.thinking, { type: 'disabled' })
+  assert.ok(ds.max_tokens >= 600)
+  assert.deepEqual(ds.messages, [
+    { role: 'system', content: '系统提示' },
+    { role: 'user', content: '用户内容' },
+  ])
+
+  const 智谱 = buildChatRequestBody({
+    地址: 'https://open.bigmodel.cn/api/paas/v4',
+    模型: 'glm-4v-flash',
+    系统: '系统提示',
+    用户: '用户内容',
+  })
+  assert.equal(Object.prototype.hasOwnProperty.call(智谱, 'thinking'), false)
+  assert.ok(智谱.max_tokens >= 600)
+})
+
+test('fuzzyMatchMemeCaption：全等 / 子串 / 关键词优先命中', () => {
+  const 库 = [
+    { caption: '猫猫大笑', url: 'C:\\memes\\cat.png' },
+    { caption: '委屈巴巴', keywords: '难过,委屈,想哭', url: 'C:\\memes\\sad.png' },
+    { caption: '点赞', url: 'C:\\memes\\like.png' },
+  ]
+  assert.equal(fuzzyMatchMemeCaption('猫猫大笑', 库), 库[0])
+  assert.equal(fuzzyMatchMemeCaption('  猫猫大笑！ ', 库), 库[0])
+  assert.equal(fuzzyMatchMemeCaption('大笑', 库), 库[0])
+  assert.equal(fuzzyMatchMemeCaption('猫猫大笑呀', 库), 库[0])
+  assert.equal(fuzzyMatchMemeCaption('委屈', 库), 库[1])
+  assert.equal(fuzzyMatchMemeCaption('想哭', 库), 库[1])
+})
+
+test('fuzzyMatchMemeCaption：改写一两个字的描述也能命中合适表情', () => {
+  const 库 = [
+    { caption: '猫猫大笑', url: 'C:\\memes\\cat.png' },
+    { caption: '气鼓鼓', url: 'C:\\memes\\angry.png' },
+    { caption: '委屈巴巴', url: 'C:\\memes\\sad.png' },
+  ]
+  // 猫→咪（改写一个字）、笑→乐附近
+  assert.equal(fuzzyMatchMemeCaption('猫咪大笑', 库), 库[0])
+  assert.equal(fuzzyMatchMemeCaption('猫猫大乐', 库), 库[0])
+  // 鼓→包（改写一个字），字重合 2/3 + 公共子串「气鼓」
+  assert.equal(fuzzyMatchMemeCaption('气鼓包', 库), 库[1])
+  // 只共用一个字（气呼呼 vs 气鼓鼓）信息量不够，宁可不配也不乱配
+  assert.equal(fuzzyMatchMemeCaption('气呼呼', 库), null)
+})
+
+test('fuzzyMatchMemeCaption：完全不相关返回 null，不乱配错图', () => {
+  const 库 = [
+    { caption: '猫猫大笑', url: 'C:\\memes\\cat.png' },
+    { caption: '委屈巴巴', url: 'C:\\memes\\sad.png' },
+    { caption: '点赞', url: 'C:\\memes\\like.png' },
+  ]
+  for (const q of ['今天天气不错', '帮我写代码', '?????', '睡觉']) {
+    assert.equal(fuzzyMatchMemeCaption(q, 库), null, q)
+  }
+  assert.equal(fuzzyMatchMemeCaption('', 库), null)
+  assert.equal(fuzzyMatchMemeCaption(null, 库), null)
+  assert.equal(fuzzyMatchMemeCaption('开心', []), null)
+  assert.equal(fuzzyMatchMemeCaption('开心', null), null)
+})
+
 // ======================================================================
 // #2 长轮询可靠队列：拟人停顿 / TTL / 重试 / 拆条 groupId
 // ======================================================================
@@ -563,11 +700,77 @@ test('planRetryOnFailure：缺省 maxRetry 当 2；expiresAt 边界仍可重试'
   assert.equal(边界.attempt, 1)
 })
 
+test('planRetryOnFailure：下线告别失败绝不重试', () => {
+  const 现在 = 1_000_000
+  // 私聊告别：即使次数没到、没过期，也必须返回 null（否则退桥后会重发 2 次变复读机）。
+  assert.equal(
+    planRetryOnFailure({ id: 'bye-1', chat: '主人A', attempt: 0, maxRetry: 2, expiresAt: 现在 + 60_000, isGoodbye: true }, 现在),
+    null,
+  )
+  // 普通私聊消息仍然照常重试，别误伤。
+  assert.equal(
+    planRetryOnFailure({ id: 'm-1', chat: '主人A', attempt: 0, maxRetry: 2, expiresAt: 现在 + 60_000 }, 现在).attempt,
+    1,
+  )
+})
+
 test('planRetryOnFailure：非对象 / 坏 attempt 安全处理', () => {
   assert.equal(planRetryOnFailure(null, 1000), null)
   assert.equal(planRetryOnFailure('x', 1000), null)
   assert.equal(planRetryOnFailure({ attempt: -3, maxRetry: 2 }, 1000).attempt, 1)
   assert.equal(planRetryOnFailure({ attempt: 'abc', maxRetry: 2 }, 1000).attempt, 1)
+})
+
+test('filterRestoredOutbox：丢弃告别残留、保留正常消息、坏输入安全', () => {
+  const 原 = [
+    { id: 'n1', text: '正常消息' },
+    { id: 'bye-1', text: '我先下线啦', isGoodbye: true },
+    { id: 'n2', text: '另一条', isGroup: true },
+    { id: 'bye-2', text: '回头见', isGoodbye: true },
+    null,
+    'x',
+  ]
+  const kept = filterRestoredOutbox(原)
+  assert.deepEqual(kept.map((x) => x.id), ['n1', 'n2'])
+  assert.equal(原.length, 6) // 不修改入参
+  assert.deepEqual(filterRestoredOutbox(null), [])
+  assert.deepEqual(filterRestoredOutbox('x'), [])
+  assert.deepEqual(filterRestoredOutbox([]), [])
+})
+
+test('ackSucceeded：只有显式 ok === true 才算成功，空 body 不再误判', () => {
+  assert.equal(ackSucceeded({ ok: true }), true)
+  assert.equal(ackSucceeded({ ok: false }), false)
+  // 空 body / ok 缺失 / 非布尔 true：一律不算成功（以前 {} 会被当成成功）
+  assert.equal(ackSucceeded({}), false)
+  assert.equal(ackSucceeded(null), false)
+  assert.equal(ackSucceeded(undefined), false)
+  assert.equal(ackSucceeded({ ok: 'true' }), false)
+  assert.equal(ackSucceeded({ ok: 1 }), false)
+  assert.equal(ackSucceeded([]), false)
+})
+
+test('matchDeliveryRecord：显式 id/groupId 精确匹配，未知 ack 不再顺序兜底', () => {
+  const records = [
+    { 项: { id: 'm1', chat: '聊天A' }, at: 1, acked: false },
+    { 项: { id: 'bye-1', chat: '聊天B', isGoodbye: true }, at: 2, acked: false },
+    { 项: { id: 'm2', chat: '聊天C', groupId: 'g2' }, at: 3, acked: false },
+  ]
+  // 显式 id / groupId：必须精确命中
+  assert.equal(matchDeliveryRecord(records, { id: 'm1', ok: true }), records[0])
+  assert.equal(matchDeliveryRecord(records, { id: 'bye-1', ok: true }), records[1])
+  assert.equal(matchDeliveryRecord(records, { groupId: 'g2', ok: true }), records[2])
+  // 纯函数：只认领，不替调用方改 acked
+  assert.equal(records[0].acked, false)
+  // 显式带了 id / groupId 但匹配不到：直接 null，绝不顺手认领最早一条
+  assert.equal(matchDeliveryRecord(records, { id: 'nope', ok: true }), null)
+  assert.equal(matchDeliveryRecord(records, { groupId: 'nope', ok: true }), null)
+  // 老桥接不带 id/groupId：才按 chat 兜底；什么线索都没有也 null
+  assert.equal(matchDeliveryRecord(records, { chat: '聊天B' }), records[1])
+  assert.equal(matchDeliveryRecord(records, {}), null)
+  // 已 acked 的重复 ack 不再重复认领
+  records[0].acked = true
+  assert.equal(matchDeliveryRecord(records, { id: 'm1' }), null)
 })
 
 test('cancelGroupTail：只取消同 groupId 的剩余拆条', () => {
@@ -1038,6 +1241,15 @@ test('buildMediaToolHint：仅在含公众号或 B 站链接时给提示，普�
   assert.match(buildMediaToolHint('BV1ds11zQEJo https://mp.weixin.qq.com/s/x', { biliTool: false }), /wx_read_article/)
 })
 
+test('buildMediaToolHint：B 站 av 链接 / 裸 av 号也命中看片提示', () => {
+  // Python 侧会把小程序 aid 转成 bilibili.com/video/av...，这里必须命中。
+  assert.match(buildMediaToolHint('看这个 https://www.bilibili.com/video/av123456'), /bili_humanism_read/)
+  assert.match(buildMediaToolHint('https://bilibili.com/video/av123456?p=1'), /bili_humanism_read/)
+  assert.match(buildMediaToolHint('av123456 这个视频太好笑了'), /bili_humanism_read/)
+  assert.equal(buildMediaToolHint('av123456', { biliTool: false }), '')
+  assert.equal(buildMediaToolHint('晚上吃啥'), '')
+})
+
 test('readGroupMemoryExcerpt：按日期取最近几天精华并限长', () => {
   const { readGroupMemoryExcerpt } = 宿主逻辑
   assert.equal(readGroupMemoryExcerpt(''), '')
@@ -1282,6 +1494,21 @@ test('resolveGroupToolAllowlist：群聊精简工具面按已注册交集过滤�
   assert.deepEqual(resolveGroupToolAllowlist(['bash', 'read']), [])
 })
 
+test('resolveGroupToolAllowlist：send_meme 已注册时必须留在群聊精简工具面（防回归）', () => {
+  assert.ok(GROUP_SLIM_TOOLS.includes('send_meme'))
+  const 注册 = [
+    { name: 'wx_say' },
+    { name: 'send_meme' },
+    { name: 'web_search' },
+    { name: 'bash' },
+  ]
+  const 名单 = resolveGroupToolAllowlist(注册)
+  assert.ok(名单.includes('send_meme'), '已注册的 send_meme 不能被精简掉')
+  assert.deepEqual(名单, ['wx_say', 'send_meme', 'web_search'])
+  // 未注册时不能凭空塞进去，避免 restrict 报错
+  assert.equal(resolveGroupToolAllowlist(['wx_say']).includes('send_meme'), false)
+})
+
 test('extractSpeakerSamples：按批量群行精准分拣说话人并过滤水话与表情占位', () => {
   const batch = [
     '（「示例群A」刚才在聊：',
@@ -1304,17 +1531,109 @@ test('extractSpeakerSamples：按批量群行精准分拣说话人并过滤水�
   assert.deepEqual(extractSpeakerSamples('嗯', '群友甲'), [])
 })
 
-test('shouldSummarizeProfile：首次 6 条触发、后续 12 条且过 30 分钟冷却才触发', () => {
+test('shouldSummarizeProfile：默认首次 3 条触发、后续每 5 条且过 8 分钟冷却才触发', () => {
   const t0 = 1_700_000_000_000
-  assert.equal(shouldSummarizeProfile({ tags: [], note: '' }, 5, { now: t0 }), false)
-  assert.equal(shouldSummarizeProfile({ tags: [], note: '' }, 6, { now: t0 }), true)
+  // 新面孔：3 句成卡（旧默认是 6）
+  assert.equal(shouldSummarizeProfile({ tags: [], note: '' }, 2, { now: t0 }), false)
+  assert.equal(shouldSummarizeProfile({ tags: [], note: '' }, 3, { now: t0 }), true)
+  // 只有标签或只有备注，都算「已有人物卡」，走 updateStep=5
+  assert.equal(shouldSummarizeProfile({ tags: ['爱玩AI梗'] }, 4, { now: t0 }), false)
+  assert.equal(shouldSummarizeProfile({ tags: [], note: '经常分享多智能体' }, 5, { now: t0 }), true)
 
-  const existing = { tags: ['爱玩AI梗'], note: '经常分享多智能体', summarizedAt: t0 - 10 * 60_000 }
-  assert.equal(shouldSummarizeProfile(existing, 20, { now: t0 }), false) // 冷却期内不重复烧钱
+  const existing = { tags: ['爱玩AI梗'], note: '经常分享多智能体', summarizedAt: t0 - 7 * 60_000 }
+  assert.equal(shouldSummarizeProfile(existing, 20, { now: t0 }), false) // 8 分钟冷却内不重复烧钱
 
-  const cooled = { ...existing, summarizedAt: t0 - 31 * 60_000 }
-  assert.equal(shouldSummarizeProfile(cooled, 11, { now: t0 }), false)
-  assert.equal(shouldSummarizeProfile(cooled, 12, { now: t0 }), true)
+  // 冷却边界：刚好满 8 分钟放行；差 1 毫秒仍然拦住
+  const justCooled = { ...existing, summarizedAt: t0 - 8 * 60_000 }
+  assert.equal(shouldSummarizeProfile(justCooled, 20, { now: t0 }), true)
+  const almost = { ...existing, summarizedAt: t0 - 8 * 60_000 + 1 }
+  assert.equal(shouldSummarizeProfile(almost, 20, { now: t0 }), false)
+
+  const cooled = { ...existing, summarizedAt: t0 - 9 * 60_000 }
+  assert.equal(shouldSummarizeProfile(cooled, 4, { now: t0 }), false)
+  assert.equal(shouldSummarizeProfile(cooled, 5, { now: t0 }), true)
+
+  // 显式传旧参数仍然生效（向后兼容，别把调用方的自定义门槛吃掉）
+  assert.equal(shouldSummarizeProfile({ tags: [], note: '' }, 5, { firstMin: 6, now: t0 }), false)
+  assert.equal(shouldSummarizeProfile({ tags: [], note: '' }, 6, { firstMin: 6, now: t0 }), true)
+  assert.equal(shouldSummarizeProfile(cooled, 11, { updateStep: 12, now: t0 }), false)
+  assert.equal(shouldSummarizeProfile(cooled, 12, { updateStep: 12, now: t0 }), true)
+})
+
+test('normalizeProfileSampleBucket：兼容旧数组、限长 16 条 / 单条 120 字、pending 安全回落', () => {
+  // 旧格式（直接存数组）：按清洗后的有效样本数补 pending
+  const 旧 = normalizeProfileSampleBucket(['  今天  吃了火锅 ', '', '聊到深夜'])
+  assert.deepEqual(旧.samples, ['今天 吃了火锅', '聊到深夜'])
+  assert.equal(旧.pending, 2)
+
+  const 长 = '字'.repeat(200)
+  const 多 = Array.from({ length: 20 }, (_, i) => `第${i}句`)
+  const 桶 = normalizeProfileSampleBucket({ name: ' 群友甲 ', samples: [...多, 长], pending: 20 })
+  assert.equal(桶.name, '群友甲')
+  assert.equal(桶.samples.length, 16)
+  assert.equal(桶.samples.at(-1).length, 120) // 单条截断
+  assert.equal(桶.samples[0], '第5句') // 只留最近 16 条（20 句 + 1 条长样本里取尾部）
+  assert.equal(桶.pending, 20)
+
+  // 坏值 / 非对象 / 负 pending
+  assert.deepEqual(normalizeProfileSampleBucket(null), { name: '', samples: [], pending: 0 })
+  assert.deepEqual(normalizeProfileSampleBucket('不是桶'), { name: '', samples: [], pending: 0 })
+  assert.equal(normalizeProfileSampleBucket({ samples: ['一句话'], pending: -5 }).pending, 0)
+})
+
+test('pushProfileSample：连续重复防重投刷计数、上限挤掉最旧、空话不记', () => {
+  const a = pushProfileSample({ name: '群友甲', samples: [], pending: 0 }, '第一句')
+  assert.deepEqual(a.samples, ['第一句'])
+  assert.equal(a.pending, 1)
+
+  // 连续重复（桥接重投 / 同包重发）只算一次，但隔一句再重复仍算新发言
+  const b = pushProfileSample(a, '第一句')
+  assert.equal(b.pending, 1)
+  assert.deepEqual(b.samples, ['第一句'])
+  const c = pushProfileSample(b, '第二句')
+  const d = pushProfileSample(c, '第一句')
+  assert.equal(d.pending, 3)
+  assert.deepEqual(d.samples, ['第一句', '第二句', '第一句'])
+
+  // 16 条上限：只留最近 16 条
+  let 桶 = { name: '群友甲', samples: [], pending: 0 }
+  for (let i = 0; i < 20; i++) 桶 = pushProfileSample(桶, `第${i}句`)
+  assert.equal(桶.samples.length, 16)
+  assert.equal(桶.samples[0], '第4句')
+  assert.equal(桶.samples.at(-1), '第19句')
+  assert.equal(桶.pending, 20)
+
+  // 不修改入参 & 空话不记
+  const 原 = { name: '群友甲', samples: ['旧句'], pending: 1 }
+  const 新 = pushProfileSample(原, '   ')
+  assert.deepEqual(原, { name: '群友甲', samples: ['旧句'], pending: 1 })
+  assert.equal(新.pending, 1)
+})
+
+test('sanitizeProfileSamplesTable & pruneProfileSamples：坏数据安全回退、清掉孤儿 key', () => {
+  const 原 = {
+    wxid_fake_1: { name: '群友甲', samples: ['聊奶茶'], pending: 2 },
+    wxid_fake_2: ['旧格式一句'],
+    ['__proto__']: { samples: ['原型注入'] },
+    wxid_empty: { samples: [], pending: 0 },
+    bad: '不是桶',
+  }
+  const 表 = sanitizeProfileSamplesTable(原)
+  assert.deepEqual(Object.keys(表).sort(), ['wxid_fake_1', 'wxid_fake_2'])
+  assert.equal(表.wxid_fake_2.pending, 1) // 旧数组格式自动补 pending
+
+  const { kept, removed } = pruneProfileSamples(表, ['wxid_fake_1'])
+  assert.deepEqual(Object.keys(kept), ['wxid_fake_1'])
+  assert.deepEqual(removed, ['wxid_fake_2'])
+
+  // Set / 人物卡对象两种入参都认
+  assert.deepEqual(pruneProfileSamples(表, new Set(['wxid_fake_2'])).removed, ['wxid_fake_1'])
+  assert.deepEqual(pruneProfileSamples(表, { wxid_fake_1: {} }).removed, ['wxid_fake_2'])
+
+  // 坏入参：不炸、返回空
+  assert.deepEqual(pruneProfileSamples(null, []), { kept: {}, removed: [] })
+  assert.deepEqual(sanitizeProfileSamplesTable([]), {})
+  assert.deepEqual(sanitizeProfileSamplesTable(null), {})
 })
 
 test('buildProfileSummaryPrompt & parseProfileSummaryJson：防注入清洗与严格 JSON 解析', () => {
@@ -1379,6 +1698,29 @@ test('selectGoodbyeTargets & pickGoodbyeText：只给最近活跃聊天道别、
   assert.equal(cfg.下线告别文案, '拜拜')
 })
 
+test('selectGoodbyeTargets：冷却 0 不回退 30、显式 30 仍拦得住', () => {
+  const t0 = 1_700_000_000_000
+  const chats = [{ chat: '刚道别群', lastSpokeAt: t0 - 2 * 60_000, isGroup: true }]
+  // cooldownMinutes: 0 = 不冷却，刚道别过的也能再选（旧实现被 `|| 30` 错当 30）。
+  const 冷却0 = selectGoodbyeTargets(chats, {
+    now: t0,
+    windowMinutes: 15,
+    cooldownMinutes: 0,
+    maxChats: 3,
+    lastGoodbyeMap: { 刚道别群: t0 - 1 * 60_000 },
+  })
+  assert.deepEqual(冷却0.map((x) => x.chat), ['刚道别群'])
+
+  const 冷却30 = selectGoodbyeTargets(chats, {
+    now: t0,
+    windowMinutes: 15,
+    cooldownMinutes: 30,
+    maxChats: 3,
+    lastGoodbyeMap: { 刚道别群: t0 - 1 * 60_000 },
+  })
+  assert.deepEqual(冷却30, [])
+})
+
 test('upsertPersonProfile：新发言到达时保留已有 summarizedAt 冷却时间戳', () => {
   const t0 = 1_700_000_000_000
   const t1 = t0 + 60_000
@@ -1430,4 +1772,34 @@ test('shouldInjectProfileHint：同一会话里同一人连续发言只注入一
 
   // 计数回退（进程重启 / 会话轮换后状态异常）：保守重发
   assert.equal(shouldInjectProfileHint({ hint: 画像, turn: 50, at: t0 }, 画像, { turn: 1, now: t0 }).inject, true)
+})
+
+// ======================================================================
+// vision.js 密钥读取：空值不永久缓存（只读临时文件，不碰用户真实设置 / 不发网络）
+// ======================================================================
+
+test('vision 读鲸鱼钥匙：读空不缓存，写入新密钥后立即生效', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const 目录 = mkdtempSync(join(tmpdir(), 'dsh-vision-test-'))
+  const 设置文件 = join(目录, 'wechat-vision-settings.json')
+  const 旧家 = process.env.DSH_HOME
+  const 旧设置 = process.env.DSH_BRIDGE_VISION_SETTINGS
+  process.env.DSH_HOME = 目录
+  process.env.DSH_BRIDGE_VISION_SETTINGS = 设置文件
+  try {
+    const 视觉 = await import(new URL('../lib/vision.js', import.meta.url).href + '?case=' + Date.now())
+    // 第一次：文件不存在，读空
+    assert.deepEqual(视觉.读鲸鱼钥匙(), { 主: '', 备: '' })
+    // 用户把新密钥写进设置文件后，下一次读必须立刻拿到 —— 空结果没有被永久缓存
+    writeFileSync(设置文件, JSON.stringify({ apiKey: 'test-main-key', visionApiKey: 'test-backup-key' }), 'utf8')
+    assert.deepEqual(视觉.读鲸鱼钥匙(), { 主: 'test-main-key', 备: 'test-backup-key' })
+  } finally {
+    if (旧家 === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = 旧家
+    if (旧设置 === undefined) delete process.env.DSH_BRIDGE_VISION_SETTINGS
+    else process.env.DSH_BRIDGE_VISION_SETTINGS = 旧设置
+    rmSync(目录, { recursive: true, force: true })
+  }
 })

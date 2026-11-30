@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
@@ -34,6 +35,8 @@ from contextlib import contextmanager
 __all__ = [
     "parse_appmsg_xml",
     "clean_card_url",
+    "bili_url_from_card",
+    "resolve_bili_short_url",
     "format_card_content",
     "download_media_thumb",
     "parse_video_meta",
@@ -44,6 +47,9 @@ __all__ = [
     "RecentMessageCache",
     "parse_system_event",
     "parse_voice_meta",
+    "parse_emoji_attrs",
+    "is_allowed_sticker_url",
+    "fetch_sticker_bytes",
     "transcribe_voice",
     "prepare_image_for_paste",
     "clipboard_text_guard",
@@ -211,6 +217,9 @@ def _fields_by_et(text: str) -> dict:
         "url": _first_in_scope(scope, ("url",)),
         "sourcedisplayname": _first_in_scope(scope, ("sourcedisplayname",)),
         "appname": _first_in_scope(scope, ("appname",)),
+        # 小程序 / B 站分享卡片的跳转参数：pagepath 里常带 BV 号或 aid。
+        "pagepath": _first_in_scope(scope, ("pagepath",)),
+        "appid": _first_in_scope(scope, ("appid",)),
     }
     return {k: v for k, v in fields.items() if v}
 
@@ -228,6 +237,8 @@ def _fields_by_regex(text: str) -> dict:
         "url": _find_tag_text(scope, "url"),
         "sourcedisplayname": _find_tag_text(scope, "sourcedisplayname"),
         "appname": _find_tag_text(scope, "appname"),
+        "pagepath": _find_tag_text(scope, "pagepath"),
+        "appid": _find_tag_text(scope, "appid"),
     }
 
 
@@ -304,10 +315,248 @@ def format_card_content(card) -> str:
         return ""
     kind = str(card.get("kind") or "").strip()
     if kind in ("link", "miniprogram", "card"):
+        # B 站分享卡片的真实视频地址常只藏在 weappinfo.pagepath 里；
+        # 优先用 bili_url_from_card 归一成标准 /video/BVxxx 链接，
+        # 宿主 buildMediaToolHint 才能命中 bili_humanism_read。
+        links = []
+        bili = bili_url_from_card(card)
+        if bili:
+            links.append(bili)
         url = clean_card_url(card.get("url"))
-        if url and url not in summary:
-            return f"{summary} 链接：{url}"
+        if url and url not in links:
+            links.append(url)
+        for link in links:
+            if link and link not in summary:
+                return f"{summary} 链接：{link}"
     return summary
+
+
+_BILI_BV_RE = re.compile(r"(?<![0-9A-Za-z])BV[0-9A-Za-z]{10}(?![0-9A-Za-z])")
+_BILI_AID_RE = re.compile(
+    r"(?:^|[?&])(?:aid|avid)=(\d+)(?=$|[^0-9])", re.I)
+_BILI_SHORT_RE = re.compile(
+    r"(?:https?://)?((?:b23\.tv|bili2233\.cn)/[^\s\"'<>）)]+)", re.I)
+_BILI_LONG_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(bilibili\.com/video/[^\s\"'<>）)]+)", re.I)
+_BILI_HOST_HINTS = ("bilibili.com", "b23.tv", "bili2233.cn")
+_BILI_TRAILING = ".,;，。；、"
+
+
+def bili_url_from_card(card) -> str:
+    """从微信分享卡片里还原标准 B 站视频链接；没有则返回空串。
+
+    依次看 ``url / pagepath / title / des``（pagepath 先 URL 解码）：
+      - ``BV[0-9A-Za-z]{10}`` → ``https://www.bilibili.com/video/BV...``
+      - ``aid=123`` / ``avid=123`` → ``https://www.bilibili.com/video/av123``
+        （仅 pagepath 或明确 B 站域名上下文；普通卡片的 ``paid=5`` 绝不当 aid）
+      - ``b23.tv/...`` / ``bili2233.cn/...`` / ``bilibili.com/video/...`` 原样归一
+    """
+    if not isinstance(card, dict):
+        return ""
+    pagepath = urllib.parse.unquote(str(card.get("pagepath") or ""))
+    fields = (
+        (card.get("url"), False),
+        (pagepath, True),
+        (card.get("title"), False),
+        (card.get("des"), False),
+    )
+    for raw, aid_allowed in fields:
+        text = urllib.parse.unquote(str(raw or ""))
+        if not text:
+            continue
+        m = _BILI_BV_RE.search(text)
+        if m:
+            return f"https://www.bilibili.com/video/{m.group(0)}"
+        lower = text.lower()
+        if aid_allowed or any(hint in lower for hint in _BILI_HOST_HINTS):
+            m = _BILI_AID_RE.search(text)
+            if m:
+                return f"https://www.bilibili.com/video/av{m.group(1)}"
+        m = _BILI_SHORT_RE.search(text)
+        if m:
+            link = re.split(r"[?#]", m.group(1).rstrip(_BILI_TRAILING), 1)[0]
+            return "https://" + link
+        m = _BILI_LONG_RE.search(text)
+        if m:
+            link = re.split(r"[?#]", m.group(1).rstrip(_BILI_TRAILING), 1)[0]
+            return "https://www." + link
+    return ""
+
+
+_BILI_SHORT_HOSTS = ("b23.tv", "bili2233.cn")
+_BILI_REDIRECT_SUFFIX = ".bilibili.com"
+_RE_BILI_AV_IN_URL = re.compile(r"/video/av(\d+)", re.I)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """只把 3xx 的 Location 交回来，绝不自动跟跳（防内网 / SSRF 跳转）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _is_bili_short_host(host) -> bool:
+    return str(host or "").lower() in _BILI_SHORT_HOSTS
+
+
+def _is_bili_redirect_host(host) -> bool:
+    host = str(host or "").lower()
+    return (
+        host in _BILI_SHORT_HOSTS
+        or host == "bilibili.com"
+        or host.endswith(_BILI_REDIRECT_SUFFIX)
+    )
+
+
+def _bili_url_basic_ok(url, short_only=False) -> bool:
+    """校验 http/https、无 userinfo、标准端口；入口短链额外要求 host 是 b23/bili2233。"""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+    except Exception:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host or "@" in parsed.netloc:
+        return False
+    try:
+        port = parsed.port
+    except Exception:
+        return False
+    if scheme == "http":
+        if port not in (None, 80):
+            return False
+    elif port not in (None, 443):
+        return False
+    return _is_bili_short_host(host) if short_only else _is_bili_redirect_host(host)
+
+
+def _header_location(resp) -> str:
+    """从响应 / HTTPError 里只读 Location 头，不碰正文。"""
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        for key in ("Location", "location"):
+            try:
+                val = headers.get(key)
+            except Exception:
+                val = None
+            if val:
+                if isinstance(val, bytes):
+                    try:
+                        val = val.decode("utf-8", "ignore")
+                    except Exception:
+                        val = ""
+                val = str(val).strip()
+                if val:
+                    return val
+    for meth in ("getheader", "get"):
+        fn = getattr(resp, meth, None)
+        if not callable(fn):
+            continue
+        try:
+            val = fn("Location")
+        except Exception:
+            val = None
+        if val:
+            return str(val).strip()
+    return ""
+
+
+def _bili_canonical_from(url) -> str:
+    """把已校验的 B 站地址归一成 ``https://www.bilibili.com/video/BV...`` / ``av...``。"""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+    except Exception:
+        return ""
+    if not _is_bili_redirect_host(parsed.hostname):
+        return ""
+    text = urllib.parse.unquote(str(url or ""))
+    m = _BV_IN_URL_RE.search(text)
+    if m:
+        return "https://www.bilibili.com/video/" + m.group(1)
+    m = _RE_BILI_AV_IN_URL.search(text)
+    if m:
+        return "https://www.bilibili.com/video/av" + m.group(1)
+    return ""
+
+
+def resolve_bili_short_url(url, timeout=3.5, opener=None) -> str:
+    """把 ``b23.tv`` / ``bili2233.cn`` 短链展开成规范 B 站视频地址。
+
+    安全约束：
+      - 只接受 host 为 b23.tv / bili2233.cn 的 http(s) 短链，且无 userinfo、标准端口；
+      - 用禁止自动跳转的 HTTPRedirectHandler，只读 Location，最多跟 2 跳；
+      - 每跳目标 host 仅允许 b23.tv / bili2233.cn / *.bilibili.com；
+      - 任何网络异常 / 超时 / 校验失败都原样返回短链，绝不抛错或卡死。
+    """
+    original = str(url or "").strip()
+    if not original or not _bili_url_basic_ok(original, short_only=True):
+        return original
+
+    open_fn = None
+    if opener is not None:
+        open_fn = getattr(opener, "open", None) or opener
+        if not callable(open_fn):
+            return original
+    if open_fn is None:
+        try:
+            open_fn = urllib.request.build_opener(_NoRedirectHandler()).open
+        except Exception:
+            return original
+
+    current = original
+    for _ in range(2):
+        location = ""
+        resp = None
+        try:
+            req = urllib.request.Request(
+                current,
+                method="HEAD",
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DSH-WeChat-Bridge",
+                    "Accept": "*/*",
+                },
+            )
+            try:
+                resp = open_fn(req, timeout=float(timeout))
+            except urllib.error.HTTPError as exc:
+                # 禁止自动跳转后，3xx 会以 HTTPError 形式冒出来，Location 仍在响应头里。
+                location = _header_location(exc)
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                resp = None
+            if resp is not None:
+                try:
+                    location = _header_location(resp)
+                    if not location:
+                        try:
+                            final_url = str(resp.geturl() or "").strip()
+                        except Exception:
+                            final_url = ""
+                        if final_url and final_url != current:
+                            location = final_url
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+        except Exception:
+            return original
+
+        if not location:
+            return original
+        try:
+            nxt = urllib.parse.urljoin(current, location)
+        except Exception:
+            return original
+        if not _bili_url_basic_ok(nxt):
+            return original
+        current = nxt
+        canonical = _bili_canonical_from(current)
+        if canonical:
+            return canonical
+    return original
 
 
 def _fmt_duration(sec: int) -> str:
@@ -393,13 +642,16 @@ def parse_appmsg_xml(raw):
         fields = _fields_by_regex(text)
     else:
         rg = _fields_by_regex(text)
-        for key in ("type", "title", "des", "url", "sourcedisplayname", "appname"):
+        for key in ("type", "title", "des", "url", "sourcedisplayname", "appname",
+                    "pagepath", "appid"):
             if not fields.get(key) and rg.get(key):
                 fields[key] = rg[key]
 
     title = _clean_fragment(fields.get("title"))
     des = _clean_fragment(fields.get("des"))
     url = _clean_fragment(fields.get("url"))
+    pagepath = _clean_fragment(fields.get("pagepath"))
+    appid = _clean_fragment(fields.get("appid"))
     source = _clean_fragment(_source_of(fields))
     app_type = _as_int(fields.get("type"), 0)
 
@@ -426,7 +678,22 @@ def parse_appmsg_xml(raw):
         summary = "[小程序] " + title
         if source:
             summary += "（" + source + "）"
-        return {"kind": "miniprogram", "summary": summary, "title": title, "url": url}
+        return {
+            "kind": "miniprogram", "summary": summary, "title": title,
+            "url": url, "pagepath": pagepath, "appid": appid,
+        }
+
+    if app_type == 4:
+        # 视频分享卡片：以前默认分支会丢掉 <url>，B 站视频就只剩一句标题。
+        summary = "[视频卡片] " + title
+        if des:
+            summary += "｜" + des[:60]
+        if source:
+            summary += "（" + source + "）"
+        return {
+            "kind": "card", "summary": summary, "title": title,
+            "url": url, "pagepath": pagepath, "appid": appid,
+        }
 
     if app_type == 19:
         summary = "[聊天记录] " + title
@@ -448,7 +715,10 @@ def parse_appmsg_xml(raw):
             "source": source,
         }
 
-    return {"kind": "card", "summary": "[卡片] " + title, "title": title}
+    return {
+        "kind": "card", "summary": "[卡片] " + title, "title": title,
+        "url": url, "pagepath": pagepath, "appid": appid,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -651,13 +921,121 @@ def _extract_revoke(raw_text, mtype, recent_cache):
     return {"kind": "revoke", "text": fallback}
 
 
-def _pat_at_me(text: str, target: str, self_names=None) -> bool:
+_PLACEHOLDER_RE = re.compile(r"\$\{\s*([^{}]+?)\s*\}")
+_WXID_RE = re.compile(r"^wxid_[0-9A-Za-z_\-]+$", re.I)
+# 纯文本拍一拍里，被拍者名字后面常见的分隔：的、养、被、标点
+_PAT_NAME_STOP_RE = re.compile(r"(?:的|养|被|[，,。！!？?；;：:])")
+# 纯文本里这些泛化自称不能做「装饰昵称包含匹配」，否则「别人拍自己」会误判
+_GENERIC_SELF_NAMES = {"自己", "我", "你", "本人", "人家", "咱", "俺"}
+
+
+def _looks_like_wxid(value) -> bool:
+    return bool(_WXID_RE.match(_as_text(value).strip()))
+
+
+def _unquote_name(value) -> str:
+    """去掉昵称外面的中英文引号；不做 wxid 翻译。"""
+    s = _clean_fragment(value).strip()
+    if len(s) >= 2:
+        pairs = {'"': '"', "“": "”", "‘": "’", "'": "'", "「": "」", "『": "』"}
+        if s[0] in pairs and s[-1] == pairs[s[0]]:
+            return s[1:-1].strip()
+        if s[0] in "\"'“‘" and s[-1] in "\"'”’":
+            return s[1:-1].strip()
+    return s
+
+
+def _unwrap_placeholder_name(value) -> str:
+    """清理名字里的 `${...}` 占位符；结果仍是裸 wxid 时拒绝（不能当可读昵称）。"""
+    s = _unquote_name(value)
+    if not s:
+        return ""
+    m = _PLACEHOLDER_RE.fullmatch(s)
+    if m:
+        s = m.group(1).strip()
+    else:
+        s = _PLACEHOLDER_RE.sub(" ", s)
+        s = _WS_RE.sub(" ", s).strip()
+    # 嵌入占位符清理后若整体仍是 wxid，说明这不是可读名
+    if _looks_like_wxid(s):
+        return ""
+    return s
+
+
+def _placeholder_wxid(value) -> str:
+    """从 ``${wxid_xxx}``（含嵌入形式）里取出裸 wxid，供后续查名。"""
+    m = _PLACEHOLDER_RE.search(_unquote_name(value))
+    if m:
+        token = m.group(1).strip()
+        if _looks_like_wxid(token):
+            return token
+    return ""
+
+
+def _safe_pat_name(name_resolver, wxid) -> str:
+    """调 resolver 查显示名：任何异常 / 空值 / 原样返回 wxid 都安全降级为空串。"""
+    wxid = _as_text(wxid).strip()
+    if not wxid or name_resolver is None:
+        return ""
+    try:
+        name = name_resolver(wxid)
+    except Exception:
+        return ""
+    name = _clean_fragment(name).strip()
+    if not name or name == wxid or _PLACEHOLDER_RE.search(name):
+        return ""
+    return name
+
+
+def _split_pat_text(text):
+    """从「A 拍了拍 B 的脑袋」拆出 (A, B, 全文)。
+
+    兼容英文/中文双引号、无引号、裸 wxid、以及「你/我」这种明确自称。
+    只做文本切分，不查库；查不到的裸 wxid 留给调用方翻译。
+    """
+    s = _clean_fragment(text)
+    s = re.sub(r"^\s*\[拍一拍\]\s*", "", s).strip()
+    if not s or "拍了拍" not in s:
+        return "", "", s
+    m = re.search(r"(?s)^(.+?)\s*拍了拍\s*(.*)$", s)
+    if not m:
+        return "", "", s
+    left = m.group(1).strip()
+    rest = m.group(2).strip()
+
+    from_name = _unquote_name(left)
+    # 左侧偶尔带「某某: A」之类前缀，取最后一段
+    if "：" in from_name or ":" in from_name:
+        from_name = re.split(r"[:：]", from_name)[-1].strip()
+
+    patted_name = ""
+    if rest:
+        q = re.match(r'^["“”\'‘’「『](.+?)["“”\'‘’」』]', rest)
+        if q:
+            patted_name = q.group(1).strip()
+        elif rest.startswith("你"):
+            patted_name = "你"
+        elif rest.startswith("我"):
+            patted_name = "我"
+        else:
+            first = rest.split()[0] if rest.split() else ""
+            if _looks_like_wxid(first):
+                patted_name = first
+            else:
+                cut = _PAT_NAME_STOP_RE.search(rest)
+                patted_name = (rest[:cut.start()] if cut else rest).strip()
+    return from_name, patted_name, s
+
+
+def _pat_at_me(text: str, target: str = "", self_names=None, self_wxids=None,
+               from_wxid="", patted_name="", from_name="") -> bool:
     """拍一拍是否拍到了自己 / 小鲸鱼。
 
-    self_names 传入时按它判断（可包含 wxid、昵称、群名片）；不传时用默认
-    「小鲸鱼 / 自己 / 我」。模板和 pattedusername 任一命中即算。
+    - 先用 wxid 做确定性判定：本机 wxid 命中才算；明确非本机 wxid 直接排除，
+      群里第三人昵称恰好同名也不会误判。
+    - `self_names` 只比对「被拍方」；`patted_name == "自己"` 只有本机拍自己才算。
+    - 纯文本无 wxid 时，允许「🐳小鲸鱼」这类装饰性自称（仅长度 >=2 的非泛化别名）。
     """
-    hay = " ".join(x for x in (text or "", target or "") if x)
     if self_names is None:
         names = ["小鲸鱼", "自己"]
     else:
@@ -665,46 +1043,245 @@ def _pat_at_me(text: str, target: str, self_names=None) -> bool:
             self_names = [self_names]
         names = [_as_text(n).strip() for n in (self_names or []) if _as_text(n).strip()]
 
-    for name in names:
-        if name and name in hay:
-            return True
-    # "拍了拍我" / "拍了拍 我" 这种没有名字的模板
-    if re.search(r"拍了拍\s*[“\"']?我(?:[”\"']|$|\s|的)", hay):
+    if self_wxids is None:
+        wxids = []
+    else:
+        if isinstance(self_wxids, (str, bytes)):
+            self_wxids = [self_wxids]
+        wxids = [_as_text(n).strip() for n in (self_wxids or []) if _as_text(n).strip()]
+    # 旧调用方把 wxid 混在 self_names 里：一并当精确 id 用
+    for name in list(names):
+        if _looks_like_wxid(name) and name not in wxids:
+            wxids.append(name)
+
+    target = _as_text(target).strip()
+    from_wxid = _as_text(from_wxid).strip()
+    patted_name = _unquote_name(patted_name)
+    from_name = _unquote_name(from_name)
+
+    # ---------- 确定性判定：必须先于任何人名启发式 ----------
+    # 1) 被拍方 wxid 命中本机：最准
+    if target and target in wxids:
+        return True
+    # 2) 被拍方是明确的非本机 wxid：压过所有同名昵称启发式
+    if target and wxids and _looks_like_wxid(target):
+        return False
+    # 3) 本机拍别人：若 target == from_wxid，上面第一条已处理
+    if from_wxid and from_wxid in wxids:
+        return False
+    if from_name and from_name in names and patted_name and patted_name not in names:
+        return False
+
+    # ---------- 名字匹配阶段 ----------
+    # 「自己」是泛化自称：只有本机拍自己才算，别人拍「自己」一律不算
+    if _unquote_name(target) == "自己" or patted_name == "自己":
+        return bool(from_wxid and from_wxid in wxids)
+    if target and target in names:
+        return True
+    if patted_name and patted_name in ("我", "你"):
+        return True
+    if patted_name and patted_name in names:
+        return True
+    # 纯文本无 wxid：允许「🐳小鲸鱼」这类装饰性本机昵称
+    if not target and not from_wxid and patted_name:
+        for name in names:
+            n = str(name or "").strip()
+            if (len(n) >= 2 and n not in _GENERIC_SELF_NAMES
+                    and n in patted_name):
+                return True
+
+    hay = " ".join(x for x in (text or "", target or "") if x)
+    # 纯文本「拍了拍我/你」兜底（只认被拍侧）
+    if not patted_name and re.search(
+            r"拍了拍\s*[“\"'「]?(?:我|你)(?:[”\"'」]|$|\s|的|，|,)", hay):
         return True
     if _clean_fragment(target) == "我":
         return True
+    # 既没解析出被拍 wxid、也没解析出被拍名时，退回旧的「正文出现自称」判断
+    if not target and not patted_name:
+        for name in names:
+            if name and name in hay:
+                return True
     return False
 
 
-def _extract_pat(raw_text, self_names):
+def _fill_pat_placeholders(text, name_resolver, from_wxid="", from_name="",
+                           patted_wxid="", patted_name="") -> str:
+    """把 `${wxid_xxx}` 占位符换成可读名；换不到就用「某人」，绝不原样外泄。"""
+    cache = {}
+
+    def repl(m):
+        token = _as_text(m.group(1)).strip()
+        if token in cache:
+            return cache[token]
+        name = ""
+        if token and token == from_wxid:
+            name = from_name
+        elif token and token == patted_wxid:
+            name = patted_name
+        if not name and token:
+            name = _safe_pat_name(name_resolver, token)
+        if not name:
+            name = "某人"
+        cache[token] = name
+        return name
+
+    return _PLACEHOLDER_RE.sub(repl, _as_text(text))
+
+
+def _extract_pat(raw_text, self_names=None, name_resolver=None, self_wxids=None):
+    """解析微信 4.x 拍一拍：优先用可读 title，其次翻译 template 里的 wxid 占位符。"""
+    from_wxid = ""
+    for tag in ("fromusername", "fromuser"):
+        from_wxid = _find_tag_text(raw_text, tag)
+        if from_wxid:
+            break
+    patted_wxid = ""
+    for tag in ("pattedusername", "patteduser"):
+        patted_wxid = _find_tag_text(raw_text, tag)
+        if patted_wxid:
+            break
+    chat_wxid = ""
+    for tag in ("chatusername", "chatroom"):
+        chat_wxid = _find_tag_text(raw_text, tag)
+        if chat_wxid:
+            break
+
     template = _find_tag_text(raw_text, "template")
     if not template:
         template = _find_tag_text(raw_text, "replacemsg")
-    target = _find_tag_text(raw_text, "pattedusername")
-    if not target:
-        target = _find_tag_text(raw_text, "patteduser")
-    if not template:
-        # 纯文本系统消息（数据库里经常直接是 "A 拍了拍 B"）
-        template = _clean_fragment(raw_text)
-    template = _clean_fragment(template)
-    if not template:
-        template = "有人拍了拍"
-    if template.startswith("[拍一拍]"):
-        text = template
+    title = _find_tag_text(raw_text, "title")
+    raw_clean = _clean_fragment(raw_text)
+
+    template_has_ph = bool(template) and bool(_PLACEHOLDER_RE.search(template))
+    title_has_ph = bool(title) and bool(_PLACEHOLDER_RE.search(title))
+
+    # 正文来源：可读 template > 可读 title > 待翻译 template > title > 纯文本
+    if template and not template_has_ph:
+        base = template
+    elif title and "拍了拍" in title and not title_has_ph:
+        base = title
+    elif template:
+        base = template
+    elif title and "拍了拍" in title:
+        base = title
+    elif "拍了拍" in raw_clean:
+        base = raw_clean
     else:
-        text = "[拍一拍] " + template
+        base = ""
+
+    # 名字优先从「已带可读昵称」的来源提取；含占位符的来源放第二轮
+    from_name = patted_name = ""
+    sources = [x for x in (title, template, raw_clean) if x]
+    for cand in sources:
+        if not cand or "拍了拍" not in cand or _PLACEHOLDER_RE.search(cand):
+            continue
+        c_from, c_patted, _ = _split_pat_text(cand)
+        if c_from and not from_name:
+            from_name = c_from
+        if c_patted and not patted_name:
+            patted_name = c_patted
+        if from_name and patted_name:
+            break
+    if not from_name or not patted_name:
+        for cand in sources:
+            if not cand or "拍了拍" not in cand:
+                continue
+            c_from, c_patted, _ = _split_pat_text(cand)
+            if c_from and not from_name:
+                from_name = c_from
+            if c_patted and not patted_name:
+                patted_name = c_patted
+            if from_name and patted_name:
+                break
+
+    # XML 里有时直接带文本昵称字段，作为兜底
+    if not from_name:
+        for tag in ("fromname", "fromnickname", "fromdisplayname"):
+            from_name = _find_tag_text(raw_text, tag)
+            if from_name:
+                break
+    if not patted_name:
+        for tag in ("pattedname", "pattednickname", "patteddisplayname"):
+            patted_name = _find_tag_text(raw_text, tag)
+            if patted_name:
+                break
+
+    # 名字可能是 ${wxid} 或裸 wxid：先提取 id，再把可读名洗干净
+    raw_from = _unquote_name(from_name)
+    raw_patted = _unquote_name(patted_name)
+    from_ph_id = _placeholder_wxid(raw_from)
+    patted_ph_id = _placeholder_wxid(raw_patted)
+    if from_ph_id and not from_wxid:
+        from_wxid = from_ph_id
+    if patted_ph_id and not patted_wxid:
+        patted_wxid = patted_ph_id
+    if _looks_like_wxid(raw_from) and not from_wxid:
+        from_wxid = raw_from
+    if _looks_like_wxid(raw_patted) and not patted_wxid:
+        patted_wxid = raw_patted
+    from_name = _unwrap_placeholder_name(raw_from)
+    patted_name = _unwrap_placeholder_name(raw_patted)
+    if not from_name and from_wxid:
+        from_name = _safe_pat_name(name_resolver, from_wxid)
+    if not patted_name and patted_wxid:
+        patted_name = _safe_pat_name(name_resolver, patted_wxid)
+
+    # 模板占位符翻译（真实 4.2 的 template 长这样；title 可读时上面已优先用 title）
+    if base and _PLACEHOLDER_RE.search(base):
+        base = _fill_pat_placeholders(
+            base, name_resolver,
+            from_wxid=from_wxid, from_name=from_name,
+            patted_wxid=patted_wxid, patted_name=patted_name,
+        )
+
+    if not base:
+        if from_name or patted_name:
+            base = "%s 拍了拍 %s" % (from_name or "有人", patted_name or "某人")
+        else:
+            base = "有人拍了拍"
+    base = _clean_fragment(base)
+
+    # 纯文本系统消息里若直接是裸 wxid，也一并翻成人名
+    if from_wxid and from_name:
+        base = re.sub(
+            r"(?<![0-9A-Za-z_-])%s(?![0-9A-Za-z_-])" % re.escape(from_wxid),
+            lambda _m: from_name, base)
+    if patted_wxid and patted_name:
+        base = re.sub(
+            r"(?<![0-9A-Za-z_-])%s(?![0-9A-Za-z_-])" % re.escape(patted_wxid),
+            lambda _m: patted_name, base)
+    # 任何漏网的 ${...} 都不允许原样交给模型
+    base = _PLACEHOLDER_RE.sub("某人", base)
+    if not base:
+        base = "有人拍了拍"
+
+    if base.startswith("[拍一拍]"):
+        text = base
+    else:
+        text = "[拍一拍] " + base
     return {
         "kind": "pat",
         "text": text,
-        "at_me": bool(_pat_at_me(template, target, self_names)),
+        "at_me": bool(_pat_at_me(
+            base, patted_wxid, self_names, self_wxids,
+            from_wxid=from_wxid, patted_name=patted_name, from_name=from_name)),
+        "from_wxid": from_wxid,
+        "from_name": from_name,
+        "patted_wxid": patted_wxid,
+        "patted_name": patted_name,
+        "chat_wxid": chat_wxid,
     }
 
 
-def parse_system_event(raw, mtype="", recent_cache=None, self_names=None):
+def parse_system_event(raw, mtype="", recent_cache=None, self_names=None,
+                       name_resolver=None, self_wxids=None):
     """识别撤回 / 拍一拍系统消息。
 
     返回 {"kind": "revoke"|"pat", ...}；不是这两类返回 None。
     `mtype` 可传微信消息类型（10000/10002/revokemsg/pat），也可留空。
+    拍一拍新增可读字段：from_wxid / from_name / patted_wxid / patted_name /
+    chat_wxid；原有 kind / text / at_me 保持不变。
     """
     text = _normalize_xml(raw)
     if not text:
@@ -724,13 +1301,15 @@ def parse_system_event(raw, mtype="", recent_cache=None, self_names=None):
     if is_revoke:
         return _extract_revoke(text, mtype, recent_cache)
 
-    is_pat = (
-        "<pat" in lower
-        or "pat" in mt
-        or "拍了拍" in text
-    )
-    if is_pat:
-        return _extract_pat(text, self_names)
+    # 只有明确的拍一拍 XML 标签，或系统消息类型里的纯文本「拍了拍」才算；
+    # 普通聊天 / 链接 / 引用 / 卡片即使标题带「拍了拍」也不抢。
+    is_pat_xml = bool(re.search(r"<patinfo\b|<pat(?:\s|>)", lower))
+    is_pat_text = ("拍了拍" in text and mt in (
+        "", "系统", "系统消息", "10000", "10002", "revokemsg", "pat", "sysmsg"))
+    if is_pat_xml or is_pat_text:
+        return _extract_pat(text, self_names,
+                            name_resolver=name_resolver,
+                            self_wxids=self_wxids)
     return None
 
 
@@ -765,6 +1344,32 @@ def parse_voice_meta(raw):
         # 四舍五入（不是银行家舍入），且至少 1 秒
         duration = max(1, int(ms / 1000.0 + 0.5))
     return {"duration_sec": int(duration), "fallback_text": "[语音 %d秒]" % duration}
+
+
+_EMOJI_MD5_RE = re.compile(r"^[0-9a-f]{32}$", re.I)
+
+
+def parse_emoji_attrs(raw):
+    """提取表情包 XML 里的 ``md5`` / ``cdnurl`` / ``thumburl``（纯函数，不联网）。
+
+    微信 4.x 的属性可能带空格、HTML 实体或大小写差异；只接受合法 32 位
+    hex md5 和 http(s) URL，避免把坏值带进本地文件路径或下载器。
+    """
+    text = html.unescape(_normalize_xml(raw))
+    out = {"md5": "", "cdnurl": "", "thumburl": ""}
+    if not text:
+        return out
+    for name in ("md5", "cdnurl", "thumburl"):
+        m = re.search(r"\b%s\s*=\s*[\"']([^\"']+)[\"']" % name, text, re.I)
+        if m:
+            out[name] = m.group(1).strip()
+    md5 = out["md5"].lower()
+    out["md5"] = md5 if _EMOJI_MD5_RE.match(md5) else ""
+    for name in ("cdnurl", "thumburl"):
+        value = out[name]
+        if not value.lower().startswith(("http://", "https://")):
+            out[name] = ""
+    return out
 
 
 def _audio_endpoint(base: str) -> str:
@@ -1152,7 +1757,23 @@ def prepare_image_for_paste(path):
             transparent = bool({"A", "a"} & bands) or mode in ("RGBA", "LA", "PA") or mode == "P"
             if transparent:
                 rgba = im.convert("RGBA")
-                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                # 透明贴纸不能一律铺白：白字透明表情包会和白底融成空白图。
+                # 只看不透明像素（alpha > 32）的平均亮度；几乎全是高亮白字时
+                # 改用柔和深灰底，暗色/彩色贴纸仍保持白底。
+                bg_color = (255, 255, 255)
+                try:
+                    from PIL import ImageStat
+
+                    alpha = rgba.getchannel("A")
+                    mask = alpha.point(lambda a: 255 if a > 32 else 0)
+                    stat = ImageStat.Stat(rgba.convert("L"), mask)
+                    valid_pixels = int(stat.count[0] or 0)
+                    avg_luma = float(stat.mean[0] or 0.0) if valid_pixels else 0.0
+                    if valid_pixels > 0 and avg_luma >= 225.0:
+                        bg_color = (48, 48, 48)
+                except Exception:
+                    bg_color = (255, 255, 255)
+                bg = Image.new("RGB", rgba.size, bg_color)
                 bg.paste(rgba, mask=rgba.getchannel("A"))
                 out = bg
             else:
@@ -1277,7 +1898,6 @@ def _resolve_default_asr_paths():
     if not script:
         for cand in (
             os.path.join(dsh_home, "wechat-bridge-runtime", "asr.py"),
-            os.path.join(home, "Documents", "deepseek-harness", "default-workspace", "fish-watch", "lib", "asr.py"),
             os.path.join(dsh_home, "fish-watch", "lib", "asr.py"),
         ):
             if os.path.isfile(cand):
@@ -1307,6 +1927,106 @@ def _is_allowed_thumb_url(raw_url: str) -> bool:
     if host in _THUMB_ALLOWED_EXACT:
         return True
     return any(host.endswith(suf) for suf in _THUMB_ALLOWED_SUFFIXES)
+
+
+# 表情包 CDN 白名单：只放行微信/腾讯常见图片域名，禁止私网/回环/凭据/怪端口。
+_STICKER_ALLOWED_EXACT = frozenset({
+    "qpic.cn", "qq.com", "weixin.qq.com", "wechat.com",
+    "gtimg.cn", "gtimg.com", "weixinbridge.com", "wxqcloud.com",
+    "servicewechat.com",
+})
+_STICKER_ALLOWED_SUFFIXES = (
+    ".qpic.cn", ".qq.com", ".weixin.qq.com", ".wechat.com",
+    ".gtimg.cn", ".gtimg.com", ".weixinbridge.com", ".wxqcloud.com",
+    ".servicewechat.com",
+)
+
+
+def is_allowed_sticker_url(raw_url):
+    """表情包下载 URL 安全校验：微信/腾讯 CDN 白名单 + 端口/凭据/私网限制。"""
+    u = html.unescape(str(raw_url or "")).strip()
+    if not u:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(u)
+    except Exception:
+        return False
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 80, 443):
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    # 明确拒绝任何 IP 字面量（尤其是 127.0.0.1 / 10.x / 192.168.x / ::1），
+    # 即使后续白名单误配也不放行。
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return False
+    if host in _STICKER_ALLOWED_EXACT:
+        return True
+    return any(host.endswith(suf) for suf in _STICKER_ALLOWED_SUFFIXES)
+
+
+class _StickerRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """表情包下载的重定向也必须落在同一份白名单内，防开放重定向 SSRF。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_allowed_sticker_url(newurl):
+            raise urllib.error.HTTPError(
+                req.full_url, code,
+                "redirect blocked by sticker URL policy", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=8 * 1024 * 1024,
+                        opener=None):
+    """安全下载表情包字节，返回 ``(data, reason)``。
+
+    只允许白名单主机；重定向逐跳校验；限制大小并校验图片魔数。
+    失败 reason 只给简短原因，绝不回显完整 URL。
+    """
+    u = html.unescape(str(raw_url or "")).strip()
+    if not is_allowed_sticker_url(u):
+        return None, "URL 不在微信/腾讯 CDN 白名单"
+    try:
+        req = urllib.request.Request(
+            u,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36",
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            },
+        )
+        if callable(opener):
+            response = opener(req, timeout=float(timeout))
+        else:
+            response = urllib.request.build_opener(
+                _StickerRedirectHandler()).open(req, timeout=float(timeout))
+        with response as resp:
+            data = resp.read(int(max_bytes) + 1)
+        if not data:
+            return None, "空响应"
+        if len(data) > int(max_bytes):
+            return None, "超过大小上限"
+        if not _detect_image_ext(data):
+            return None, "不是可识别图片"
+        return data, ""
+    except urllib.error.HTTPError as exc:
+        return None, "HTTP %s" % (getattr(exc, "code", "") or "错误")
+    except urllib.error.URLError:
+        return None, "网络不可达"
+    except Exception:
+        return None, "下载异常"
 
 
 def _detect_image_ext(data: bytes) -> str:

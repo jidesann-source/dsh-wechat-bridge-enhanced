@@ -112,10 +112,61 @@ _IME_STATUS_HINTS = (
 _DRAFT_PLACEHOLDERS = frozenset({
     "输入消息", "输入", "发消息", "发送消息", "按住鼠标 语音输入文字",
 })
+# 独立子窗只是停在前台、主人已停手多久后可以直接放行（不再死等 180 秒）
+_POPOUT_FG_IDLE_MS = 2000.0
 # 候选 / 组字悬浮窗的合理尺寸上限：普通应用窗口 / 全屏一律排除
 _IME_MAX_WIDTH = 1200
 _IME_MAX_HEIGHT = 800
 _IME_MAX_AREA = 960000
+
+# ---------------------------------------------------------------------------
+# 模块私有 WinDLL 实例
+# ---------------------------------------------------------------------------
+# 绝不能在全局 ctypes.windll.user32 上设置 argtypes / restype：ctypes.windll
+# 是进程级共享缓存，wechatauto 等调用方拿到的是同一批 _FuncPtr；我们一改
+# EnumWindows.argtypes，对方再传它自己的 WINFUNCTYPE 就会炸
+# ``ArgumentError: expected WinFunctionType``。私有 WinDLL 有独立函数对象，
+# 只影响本模块。
+_USER32_PRIV = None
+_KERNEL32_PRIV = None
+_IMM32_PRIV = None
+_DWMAPI_PRIV = None
+
+
+def _priv_user32():
+    global _USER32_PRIV
+    if _USER32_PRIV is None:
+        import ctypes
+
+        _USER32_PRIV = ctypes.WinDLL("user32", use_last_error=True)
+    return _USER32_PRIV
+
+
+def _priv_kernel32():
+    global _KERNEL32_PRIV
+    if _KERNEL32_PRIV is None:
+        import ctypes
+
+        _KERNEL32_PRIV = ctypes.WinDLL("kernel32", use_last_error=True)
+    return _KERNEL32_PRIV
+
+
+def _priv_imm32():
+    global _IMM32_PRIV
+    if _IMM32_PRIV is None:
+        import ctypes
+
+        _IMM32_PRIV = ctypes.WinDLL("imm32")
+    return _IMM32_PRIV
+
+
+def _priv_dwmapi():
+    global _DWMAPI_PRIV
+    if _DWMAPI_PRIV is None:
+        import ctypes
+
+        _DWMAPI_PRIV = ctypes.WinDLL("dwmapi")
+    return _DWMAPI_PRIV
 # 同一轮发送里 200ms 内复用检测结果，避免反复枚举全部顶层窗口
 _IME_CACHE_TTL = 0.2
 _IME_CACHE = {"ts": 0.0, "result": (False, "")}
@@ -209,7 +260,7 @@ def _process_name_of_pid(pid):
         import ctypes.wintypes as wt
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _priv_kernel32()
         kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
         kernel32.OpenProcess.restype = wt.HANDLE
         kernel32.QueryFullProcessImageNameW.argtypes = [
@@ -386,7 +437,7 @@ def detect_ime_active(log=None):
         import ctypes
         import ctypes.wintypes as wt
 
-        user32 = ctypes.windll.user32
+        user32 = _priv_user32()
 
         class GUITHREADINFO(ctypes.Structure):
             _fields_ = [
@@ -432,7 +483,7 @@ def detect_ime_active(log=None):
         # 信号 2：ImmGetDefaultIMEWnd + 安全超时；只有组合串非空才判活跃
         if focus:
             try:
-                imm32 = ctypes.windll.imm32
+                imm32 = _priv_imm32()
                 imm32.ImmGetDefaultIMEWnd.argtypes = [wt.HWND]
                 imm32.ImmGetDefaultIMEWnd.restype = wt.HWND
                 imm32.ImmGetContext.argtypes = [wt.HWND]
@@ -472,7 +523,7 @@ def detect_ime_active(log=None):
             user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
             user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
             try:
-                dwmapi = ctypes.windll.dwmapi
+                dwmapi = _priv_dwmapi()
                 dwmapi.DwmGetWindowAttribute.argtypes = [
                     wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD,
                 ]
@@ -558,14 +609,19 @@ def has_typing_activity(idle_ms, ime_active, threshold_ms=4000):
 
 
 def should_defer_fastpath(ime_active, idle_ms, fg_is_wechat,
-                          fast_idle_ms=1500, wechat_idle_ms=4000):
+                          fast_idle_ms=1500, wechat_idle_ms=4000,
+                          since_self_send_ms=None, self_send_grace_ms=2500,
+                          draft_active=False):
     """纯函数：快通道是否应让路（H1）。
 
     规则：
       1. IME 正在组合/选词 → 立刻延后；
       2. 前台是微信且 idle < 4000ms → 延后（主人正在微信里活动）；
+         但若距桥自己上一次真正发出内容 < 2500ms、目标子窗无草稿且 IME
+         未激活，则 idle 很可能是桥自己发送时被重置的，不当作主人在打字；
       3. 前台是其他程序且 idle < 1500ms → 延后（只防连续猛打字的短间隙，
          刷网页/看视频动鼠标的停顿通常 > 1.5s，不会卡满 180 秒）。
+         这一条不受自身发送宽限影响：主人在别的窗口持续打字仍要保护。
     """
     if ime_active:
         return True, "输入法正在组合/选词"
@@ -582,6 +638,16 @@ def should_defer_fastpath(ime_active, idle_ms, fg_is_wechat,
     except Exception:
         wechat = 4000.0
     if fg_is_wechat and idle < wechat:
+        in_grace = False
+        if since_self_send_ms is not None and not draft_active:
+            try:
+                since = float(since_self_send_ms)
+                grace_ms = max(0.0, float(self_send_grace_ms))
+            except (TypeError, ValueError):
+                since, grace_ms = -1.0, 0.0
+            in_grace = 0.0 <= since < grace_ms
+        if in_grace:
+            return False, ""
         return True, "用户正在微信中活动（idle %dms < %.0fms）" % (idle, wechat)
     if not fg_is_wechat and idle < fast:
         return True, "前台连续猛打字（idle %dms < %.0fms）" % (idle, fast)
@@ -953,6 +1019,85 @@ def strong_foreground(hwnd, log=None):
         return False
 
 
+def restore_foreground_safely(target_hwnd, log=None, current_hwnd=None,
+                              only_if_fg_hwnd=None):
+    """只在前台仍属于微信时，把焦点温和还给 target；尝试一次，绝不阻塞。
+
+    纯后台发送可能被微信自己把子窗顶到前台。这里用 ``AttachThreadInput``
+    临时打通线程输入队列后调一次 ``SetForegroundWindow``，无论成败都在
+    ``finally`` 里解绑，绝不循环等待，也绝不把主人已经切走的窗口拽回来。
+
+    ``only_if_fg_hwnd`` 用于更严格的场景：只有当前前台仍等于指定句柄
+    （例如刚被微信顶起的独立子窗）时才还焦点；用户主动切到微信主窗或
+    其他窗口时绝不拽回。
+    """
+    log = log or _noop
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        target = int(target_hwnd or 0)
+        if not target:
+            return False
+        current = (int(current_hwnd or 0) if current_hwnd is not None
+                   else int(user32.GetForegroundWindow() or 0))
+        if not current:
+            return False
+        if only_if_fg_hwnd is not None:
+            try:
+                required = int(only_if_fg_hwnd or 0)
+            except (TypeError, ValueError):
+                required = 0
+            if not required or current != required:
+                log("ℹ 还焦点跳过：当前前台 %s 已不是刚被顶起的子窗 %s"
+                    % (current, required or only_if_fg_hwnd))
+                return False
+        if current == target:
+            return True
+        if not bool(user32.IsWindow(target)):
+            log("⚠ 还焦点跳过：目标窗口已不存在 %s" % target)
+            return False
+        # 只有当前前台仍是微信时才允许还焦点；主人已切去别的窗口就绝不拽回
+        if not window_belongs_to_wechat(current):
+            log("ℹ 还焦点跳过：当前前台已不是微信 %s" % current)
+            return False
+        kernel32 = ctypes.windll.kernel32
+        tid_me = int(kernel32.GetCurrentThreadId() or 0)
+        tid_cur = int(user32.GetWindowThreadProcessId(current, None) or 0)
+        tid_tgt = int(user32.GetWindowThreadProcessId(target, None) or 0)
+        attached_cur = False
+        attached_tgt = False
+        ok = False
+        try:
+            if tid_me and tid_cur and tid_me != tid_cur:
+                attached_cur = bool(user32.AttachThreadInput(tid_me, tid_cur, True))
+            if tid_me and tid_tgt and tid_me != tid_tgt and tid_tgt != tid_cur:
+                attached_tgt = bool(user32.AttachThreadInput(tid_me, tid_tgt, True))
+            ok = bool(user32.SetForegroundWindow(target))
+        finally:
+            if attached_tgt:
+                try:
+                    user32.AttachThreadInput(tid_me, tid_tgt, False)
+                except Exception:
+                    pass
+            if attached_cur:
+                try:
+                    user32.AttachThreadInput(tid_me, tid_cur, False)
+                except Exception:
+                    pass
+        if ok:
+            log("↩ 纯后台发送后已把焦点还给原前台窗口：%s" % target)
+        else:
+            log("⚠ 纯后台发送后还焦点失败（不阻塞，继续）：%s" % target)
+        return ok
+    except Exception as exc:
+        try:
+            log("⚠ 纯后台发送后还焦点异常（不阻塞）：", repr(exc))
+        except Exception:
+            pass
+        return False
+
+
 # ---------------------------------------------------------------------------
 # 独立聊天子窗
 # ---------------------------------------------------------------------------
@@ -1092,17 +1237,20 @@ def read_control_value(edit):
         pattern = edit.GetValuePattern()
         if pattern is not None:
             value = pattern.Value
-            return "" if value is None else str(value)
+            # Value=None 表示 UIA 读不到，必须原样返回 None；伪装成 "" 会让
+            # 子窗发送误判「空框 = 微信已吃字发出去」，也会绕过草稿保护。
+            return None if value is None else str(value)
     except Exception:
         pass
     return None
 
 
-def clear_popout_input(edit):
+def clear_popout_input(edit, allow_keyboard=True):
     """把独立子窗输入框清空；读不到值/清不干净返回 False（宁可放弃也不发重）。
 
     读不到内容时绝不 Ctrl+A/Delete 硬清 —— 无法区分主人草稿和残留，
-    直接放弃这一条更安全。
+    直接放弃这一条更安全。``allow_keyboard=False`` 时只允许 ValuePattern
+    清空，绝不 SetFocus / SendKeys（纯后台门禁专用）。
     """
     value = read_control_value(edit)
     if value is None:
@@ -1121,6 +1269,8 @@ def clear_popout_input(edit):
         return False
     if not draft_has_content(value):
         return True
+    if not allow_keyboard:
+        return False
     keyboard_cleared = False
     try:
         edit.SetFocus()
@@ -1509,8 +1659,8 @@ def put_image_dib(path, log=None):
         log("⚠ 图片转位图失败：", repr(exc))
         return False
 
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
+    user32 = _priv_user32()
+    kernel32 = _priv_kernel32()
     kernel32.GlobalAlloc.restype = ctypes.c_void_p
     kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
     kernel32.GlobalLock.restype = ctypes.c_void_p
@@ -1578,7 +1728,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                            post_enter_fn=None, allow_focus_fallback=True,
                            ime_active_fn=None, idle_ms_fn=None,
                            typing_threshold_ms=None, foreground_fn=None,
-                           draft_fn=None):
+                           draft_fn=None, since_self_send_ms=None,
+                           self_send_grace_ms=2500):
     """直接给独立聊天子窗发文字/图，不切主窗会话。
 
     返回 ``{"ok", "说", "文字已发", "图已发"}``。文字走
@@ -1610,6 +1761,14 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     idle_check = idle_ms_fn or get_idle_ms
     fg_check = foreground_fn or foreground_is_popout
     draft_check = draft_fn or popout_has_draft
+    try:
+        _since_self = (float(since_self_send_ms)
+                       if since_self_send_ms is not None else None)
+        _self_grace = max(0.0, float(self_send_grace_ms))
+    except (TypeError, ValueError):
+        _since_self, _self_grace = None, 0.0
+    self_send_in_grace = (_since_self is not None
+                          and 0.0 <= _since_self < _self_grace)
     try:
         typing_threshold = float(
             typing_threshold_ms if typing_threshold_ms is not None
@@ -1732,16 +1891,21 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     def _background_guard(edit_ctrl, background):
         """写入前检查；命中返回 (kind, 说明)，否则 None。
 
-        纯后台模式额外检查「目标子窗正在前台」；草稿与输入法组合无论哪种模式
-        都绝不覆盖写入。只有输入框内容精确等于「本次已写入待发段原文」时
-        才视为自身残留，允许清掉后重写；读不到内容时一律不冒险写入。
+        纯后台模式额外检查「目标子窗正在前台」；但「在前台」本身不再等于
+        「主人正在打字」——还要同时命中输入法组合、真草稿、或 2 秒内仍有
+        键鼠活动才延后。只是停在前台（或刚被微信自己顶到前台）且主人已
+        停手 >= 2 秒时直接放行，避免白等 180 秒。
+
+        草稿与输入法组合无论哪种模式都绝不覆盖写入。只有输入框内容精确
+        等于「本次已写入待发段原文」时才视为自身残留，允许清掉后重写；
+        读不到内容时一律不冒险写入。
         """
+        fg_is_target = False
         if background:
             try:
-                if fg_check(hwnd):
-                    return "typing", "目标独立子窗正在前台，主人可能正在输入，延后发送"
+                fg_is_target = bool(fg_check(hwnd))
             except Exception:
-                pass
+                fg_is_target = False
         try:
             has_draft = bool(draft_check(edit_ctrl))
         except Exception:
@@ -1751,16 +1915,34 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             return "typing", "读不到输入框内容，无法确认是否主人草稿，绝不冒险写入"
         if has_draft or draft_has_content(current):
             if bool(_written["seg"]) and current == _written["seg"]:
-                # 只清「本次确实由我们写入」的原文残留，绝不用删空白的 _norm
+                # 只清「本次确实由我们写入」的原文残留，绝不用删空白的 _norm。
+                # 纯后台模式只允许 ValuePattern 清空，绝不 SetFocus/SendKeys。
                 try:
-                    clear_popout_input(edit_ctrl)
+                    cleared = clear_popout_input(
+                        edit_ctrl, allow_keyboard=not background)
                 except Exception:
-                    pass
+                    cleared = False
+                if not cleared:
+                    if background:
+                        return "typing", "纯后台清理自身残留失败，延后发送"
             else:
                 return "typing", "输入框已有非空草稿，绝不覆盖写入，延后发送"
         active, why = _ime_now()
         if active:
             return "ime", "输入法正在组合/选词（%s），绝不写入，延后发送" % (why or "IME")
+        if fg_is_target:
+            idle = _idle_now()
+            if idle < _POPOUT_FG_IDLE_MS:
+                if self_send_in_grace:
+                    log("▶ 目标独立子窗在前台，idle=%dms，但距桥自发 %.0fms 在 %.0fms "
+                        "宽限内，按自身发送处理直接放行"
+                        % (idle, _since_self, _self_grace))
+                else:
+                    return "typing", (
+                        "目标独立子窗在前台，且主人 %dms 内仍有键鼠活动，延后发送" % idle)
+            else:
+                log("▶ 目标独立子窗在前台，但 idle=%dms >= %.0fms 且无草稿/IME，直接放行"
+                    % (idle, _POPOUT_FG_IDLE_MS))
         return None
 
     try:
@@ -1818,6 +2000,33 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             return result
 
         def _send_segment(seg):
+            def _confirm_after_enter(timeout, text_was_in_box=True):
+                """回车后确认：查库命中，或输入框已被微信吃掉（清空）都算发成功。
+
+                独立子窗发出去后 SQLite 回读偶尔慢半拍/漏读，但输入框一定已经
+                被微信清空。此时若判失败再补一次回车，就会把同一条消息发第 2、
+                第 3 遍。空框（含零宽/placeholder）且不是 None → 直接按已发处理。
+
+                ``text_was_in_box`` 必须为真（写入后回读确认过）才允许走空框
+                捷径；剪贴板粘贴失败时输入框本来就是空的，不能误判成已发。
+                """
+                try:
+                    if wait_text_landed(seg, timeout):
+                        return True
+                except Exception:
+                    pass
+                if not text_was_in_box:
+                    return False
+                try:
+                    cur_after = read_control_value(edit)
+                except Exception:
+                    cur_after = None
+                if cur_after is not None and not draft_has_content(cur_after):
+                    log("ℹ 输入框已清空，按微信已发出处理（跳过回退防重发）")
+                    _written["seg"] = ""
+                    return True
+                return False
+
             # 0) 写入前最后一次联合门禁：命中直接 defer=True，
             #    绝不 SetValue / PostMessage，也绝不落回抢焦点失败路径。
             guarded = _background_guard(edit, not allow_focus_fallback)
@@ -1843,11 +2052,9 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 try:
                     if post_enter_fn(hwnd, edit):
                         sleep(0.25)
-                        after_bg = read_control_value(edit)
-                        if after_bg is not None and not after_bg.strip():
-                            if wait_text_landed(seg, 1.5) or already_sent(seg, 60):
-                                log("✨ 独立子窗纯后台回车已发（零抢焦点）")
-                                bg_sent = True
+                        if _confirm_after_enter(1.5):
+                            log("✨ 独立子窗纯后台回车已发（零抢焦点）")
+                            bg_sent = True
                 except Exception:
                     bg_sent = False
                 if bg_sent:
@@ -1870,7 +2077,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     log("独立子窗回车失败：%r" % (exc,))
                 finally:
                     _restore_foreground_now()
-                if wait_text_landed(seg, 5.0):
+                if _confirm_after_enter(5.0):
                     return True
                 if already_sent(seg, 60) or segment_sent(seg):
                     return True
@@ -1881,7 +2088,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     pass
                 finally:
                     _restore_foreground_now()
-                if wait_text_landed(seg, 3.0):
+                if _confirm_after_enter(3.0):
                     return True
             if not allow_focus_fallback:
                 result["need_focus"] = True
@@ -1902,15 +2109,25 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                         return False
                     sleep(0.1)
                     _written["seg"] = seg
-                    edit.SendKeys("{Ctrl}v{Enter}", waitTime=0.05)
+                    # 先单独粘贴并回读：确认非空 seg 真的进了输入框，回车后
+                    # 的空框才算「微信吃掉了」，避免粘贴失败被误判为已发送。
+                    edit.SendKeys("{Ctrl}v", waitTime=0.05)
                     # 等微信读完剪贴板再恢复主人的文本，免得粘成空
+                    sleep(0.3)
+                    try:
+                        pasted = read_control_value(edit)
+                    except Exception:
+                        pasted = None
+                    text_was_in_box = (
+                        pasted is not None and _norm(pasted) == _norm(seg))
+                    edit.SendKeys("{Enter}", waitTime=0.05)
                     sleep(0.35)
             except Exception as exc:
                 log("✗ 独立子窗粘贴发送异常：%r" % (exc,))
                 return False
             finally:
                 _restore_foreground_now()
-            if wait_text_landed(seg, 6.0):
+            if _confirm_after_enter(6.0, text_was_in_box):
                 _written["seg"] = ""
                 return True
             try:
@@ -1920,7 +2137,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 pass
             finally:
                 _restore_foreground_now()
-            if wait_text_landed(seg, 3.0):
+            if _confirm_after_enter(3.0, text_was_in_box):
                 _written["seg"] = ""
                 return True
             return False
@@ -1994,6 +2211,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 result["说"] = "图没落库"
                 return result
             result["图已发"] += 1
+            log("🖼 独立子窗已发图：%s" % os.path.basename(local))
             on_image_sent(local)
             sleep(0.25)
 
@@ -2032,5 +2250,26 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 if fg_after == hwnd or window_belongs_to_wechat(fg_after):
                     log("⚠ 纯后台快通道触发了前台变化：fg_before=%s → fg_after=%s（微信窗口）" % (
                         fg_before, fg_after))
+                    # 微信 4.2 收到 SetValue/PostMessage 后会自己把独立子窗顶到前台。
+                    # 只有「原前台不是微信」才需要回收；原前台本来就是微信时不动。
+                    fg_before_is_wechat = False
+                    try:
+                        fg_before_is_wechat = bool(window_belongs_to_wechat(fg_before))
+                    except Exception:
+                        fg_before_is_wechat = False
+                    if fg_before and not fg_before_is_wechat:
+                        if ime_after:
+                            log("⏸ 微信把独立子窗顶到前台，但输入法仍活跃（%s），"
+                                "先不沉底/还焦点" % (ime_after_reason or "IME"))
+                        else:
+                            if cfg.get("副屏常驻", True):
+                                if sink_window(hwnd, log):
+                                    log("🪟 副屏常驻：已把被微信自己顶起的独立子窗温和沉底")
+                            # 当前前台仍等于刚被顶起的独立子窗时才还焦点；
+                            # 用户已主动切到微信主窗或其他窗口时绝不拽回。
+                            restore_foreground_safely(
+                                fg_before, log, only_if_fg_hwnd=hwnd)
+                    else:
+                        log("ℹ 前台变成微信，但原前台本来就是微信窗口或为空，不做额外回收")
         except Exception:
             pass

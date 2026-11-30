@@ -23,6 +23,15 @@ SILENCE_KEEP = re.compile(r"[\s\[\]【】（）()<>《》,，。.!！?？~～、
 CHAT_COUNT_TAIL = re.compile(r"\s*[\(（]\s*\d+\s*[\)）]\s*$")
 # 微信超长群名会被截断成「前缀...」或「前缀…」。
 CHAT_ELLIPSIS_TAIL = re.compile(r"(?:\.{3,}|…+)\s*$")
+# 输入框 Name 的语音输入尾巴（与 wechatauto 的 CHAT_NAME_TAIL 保持同一形状）。
+CHAT_NAME_VOICE_TAIL = re.compile(r"(?:(?:长按|按住)鼠标\s*)?语音输入(?:文字)?$")
+# 微信 4.2 主窗输入框 / 搜索框 / 按钮的 Name 是控件占位词，不是会话标题。
+CHAT_TITLE_PLACEHOLDERS = frozenset({
+    "", "输入", "输入...", "输入…", "输入消息",
+    "搜索", "搜索...", "搜索…", "搜索联系人", "搜索聊天记录",
+    "发送", "发送(S)", "聊天信息", "微信", "WeChat", "Weixin",
+    "按住鼠标 语音输入文字", "长按鼠标 语音输入", "语音输入", "语音输入文字",
+})
 
 
 def _clean_chat_title(text):
@@ -31,6 +40,29 @@ def _clean_chat_title(text):
     if not s:
         return ""
     return CHAT_COUNT_TAIL.sub("", s).strip()
+
+
+def is_placeholder_chat_title(text):
+    """会话标题候选是否是控件占位词/空串，而非真实会话名。
+
+    微信 4.2 主窗 ``chat_input_field.Name`` 只是「输入」，不能再被当成当前
+    会话标题。先剥掉语音输入尾巴与人数括号，再和占位词表精确比较。
+    """
+    s = _clean_chat_title(text)
+    if not s:
+        return True
+    s = CHAT_NAME_VOICE_TAIL.sub("", s).strip()
+    if not s:
+        return True
+    return s in CHAT_TITLE_PLACEHOLDERS
+
+
+def pick_chat_title(candidates):
+    """从候选控件 Name 里挑第一个真实会话标题；全是占位词返回空串。"""
+    for value in candidates or []:
+        if not is_placeholder_chat_title(value):
+            return _clean_chat_title(value)
+    return ""
 
 
 def _chat_candidates(target_chat, aliases):
@@ -67,6 +99,7 @@ def chat_target_matches(actual_name, target_chat, aliases=None):
     candidates = _chat_candidates(target_chat, aliases)
     if not actual:
         return None, "读不到当前会话名"
+    # 先精确比对目标名/别名：真实联系人/群名就叫「输入」「搜索」时也必须放行。
     if actual in candidates:
         return True, "精确匹配"
     m = CHAT_ELLIPSIS_TAIL.search(actual)
@@ -74,6 +107,10 @@ def chat_target_matches(actual_name, target_chat, aliases=None):
         prefix = actual[:m.start()].strip()
         if len(prefix) >= 4 and any(c.startswith(prefix) for c in candidates):
             return True, "截断前缀匹配"
+    if is_placeholder_chat_title(actual):
+        # 精确/截断前缀都不匹配时，「输入」「搜索」才按控件占位词处理；
+        # 让调用方结合 open_chat 是否报错决定，而不是误报防发错群。
+        return None, "读不到当前会话名"
     return False, "会话不匹配: 实际「%s」!= 目标「%s」" % (
         raw_actual, str(target_chat or "").strip())
 
