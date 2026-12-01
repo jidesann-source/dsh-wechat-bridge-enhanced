@@ -55,6 +55,7 @@ from wx_media import (
     download_media_thumb, parse_video_meta, analyze_local_video,
     is_video_file_card, resolve_bili_short_url,
     parse_system_event, parse_voice_meta, parse_emoji_attrs,
+    sticker_ref_id, append_sticker_ref,
     fetch_sticker_bytes, transcribe_voice, prepare_image_for_paste,
     clipboard_text_guard,
 )
@@ -72,6 +73,9 @@ from wx_window import (
     wait_for_user_idle_strict, watch_minimized, wechat_is_foreground,
     window_belongs_to_wechat,
 )
+# 收图后做一次轻量「是否纯白/全透明」体检：微信 4.x 的 wxgf（HEVC）转 JPEG 时
+# 偶尔只解到白色首帧/丢透明层，必须在这里发现并换缩略图档，否则视觉模型只能看到白图。
+from wx_vision import image_info as _图片体检
 
 # 旧内联实现已删：发图前预处理 / 剪贴板纯文本保护统一由 wx_media 提供，
 # 独立子窗写剪贴板由 wx_window 提供。保留短别名，调用点不用满文件改。
@@ -1178,6 +1182,135 @@ def _下载器已就绪图片密钥(db, downloader):
     return None
 
 
+# 进程内图片密钥缓存：account -> (aes_key, xor_key)。
+# 启动预热和引用图反查共用，避免重启后首条引用图因为 downloader 还没解过图而失手。
+_图片密钥本地缓存 = {}
+_图片密钥本地缓存锁 = threading.Lock()
+
+
+def _读图片密钥缓存文件(db, downloader=None):
+    """只读 wechatauto 的 image_keys.json，取本账号已缓存的 AES 密钥。
+
+    与 wechatauto.media.MediaDownloader._key_store() 保持同一路径语义：
+    ``<db.workdir>/image_keys.json``，JSON 形如 ``{account: aes_key}``。
+    只做一次本地文件读取 + 16 位 hex 校验，绝不做任何进程内存扫描。
+    """
+    paths = []
+    store = getattr(downloader, "_key_store", None)
+    if callable(store):
+        try:
+            p = str(store() or "")
+            if p:
+                paths.append(p)
+        except Exception:
+            pass
+    workdir = str(getattr(db, "workdir", "") or "")
+    if workdir:
+        p = os.path.join(workdir, "image_keys.json")
+        if p not in paths:
+            paths.append(p)
+    account = str(getattr(db, "account", "") or "")
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(saved, dict):
+            continue
+        key = saved.get(account) if account else None
+        if not key and not account:
+            # 单账号缓存可能没有 account 键；多账号无法判定归属时宁可不猜。
+            values = [v for v in saved.values() if isinstance(v, str)]
+            key = values[0] if len(values) == 1 else None
+        key = str(key or "").strip()
+        if re.fullmatch(r"[0-9a-fA-F]{16}", key):
+            return key
+    return None
+
+
+def _推导已缓存xor密钥(db, downloader=None):
+    """只从本地已就绪信息推导 XOR 密钥：内存属性 -> cfg_dword -> 缩略图尾字节。"""
+    for owner in (downloader, db):
+        try:
+            raw = getattr(owner, "_xor_key", None)
+            if raw is not None:
+                return int(raw) & 0xFF
+        except Exception:
+            pass
+    try:
+        cfg = int(getattr(db, "cfg_dword", 0) or 0)
+    except Exception:
+        cfg = 0
+    if cfg:
+        return cfg & 0xFF
+    # 缩略图尾部 FF D9 统计：只读本地文件，最多十几个小文件，毫秒级。
+    try:
+        collect = getattr(downloader, "_collect_templates", None)
+        get_xor = getattr(downloader, "_get_xor_key", None)
+        if callable(collect) and callable(get_xor):
+            derived = get_xor(collect())
+            if derived is not None:
+                return int(derived) & 0xFF
+    except Exception:
+        pass
+    return 0x88
+
+
+def _填入下载器图片密钥(downloader, aes_key, xor_key):
+    """把本地缓存密钥填进 downloader 内存；失败不影响调用方。"""
+    if downloader is None:
+        return
+    try:
+        setattr(downloader, "_img_key", (str(aes_key), int(xor_key) & 0xFF))
+    except Exception:
+        pass
+    try:
+        setattr(downloader, "_xor_key", int(xor_key) & 0xFF)
+    except Exception:
+        pass
+
+
+def _加载已缓存图片密钥(db, downloader=None):
+    """毫秒级只读预热：加载本机已缓存的图片 AES/XOR 密钥，返回二元组或 None。
+
+    绝不调用 ``detect_image_key()`` / ``_scan_aes_key()``，因此不会扫描微信
+    进程内存，也不会出现「重启后首条引用图没收到新图就永远没密钥」的问题。
+    读取顺序：downloaders 已就绪 -> 进程内缓存 -> image_keys.json -> 库内派生。
+    """
+    ready = _下载器已就绪图片密钥(db, downloader)
+    if ready:
+        return ready
+    account = str(getattr(db, "account", "") or "")
+    cache_key = account or ("db:%d" % id(db))
+    with _图片密钥本地缓存锁:
+        cached = _图片密钥本地缓存.get(cache_key)
+    if cached:
+        _填入下载器图片密钥(downloader, cached[0], cached[1])
+        return cached
+
+    aes_key = _读图片密钥缓存文件(db, downloader)
+    if not aes_key and downloader is not None:
+        # 兼容覆盖了 _key_store() 路径的 wechatauto 版本；该接口只读文件不扫内存。
+        loader = getattr(downloader, "_load_persisted_key", None)
+        if callable(loader):
+            try:
+                candidate = loader()
+            except Exception:
+                candidate = None
+            candidate = str(candidate or "").strip()
+            if re.fullmatch(r"[0-9a-fA-F]{16}", candidate):
+                aes_key = candidate
+    if not aes_key:
+        return None
+
+    result = (str(aes_key), _推导已缓存xor密钥(db, downloader))
+    with _图片密钥本地缓存锁:
+        _图片密钥本地缓存[cache_key] = result
+    _填入下载器图片密钥(downloader, result[0], result[1])
+    return result
+
+
 def 反查并落盘引用图(db, downloader, chat, keys, inbound_dir=None):
     """按 svrid 反查原图片消息 → 复用/解密落盘 → 补记缓存。失败返回空串。"""
     svrid = _提取svrid(keys)
@@ -1204,6 +1337,17 @@ def 反查并落盘引用图(db, downloader, chat, keys, inbound_dir=None):
     if not callable(fn):
         return ""
     ready = _下载器已就绪图片密钥(db, downloader)
+    if not ready:
+        # 刚重启、还没收到过新图时内存里没有密钥；先毫秒级读本地缓存，
+        # 绝不在这里触发 detect_image_key() 的内存扫描。
+        try:
+            ready = _加载已缓存图片密钥(db, downloader)
+        except Exception:  # noqa: BLE001
+            # 不打印异常详情：OSError 可能带本机路径，这里只做脱敏降级。
+            log("引用图反查：本地密钥缓存读取失败（降级纯文本）")
+            ready = None
+        if ready:
+            log("引用图反查：内存密钥未就绪，已用本地缓存密钥（local_id=%s）" % local_id)
     if not ready:
         log("引用图反查：图片密钥尚未就绪，降级纯文本（local_id=%s）" % local_id)
         return ""
@@ -2111,11 +2255,18 @@ def main():
             return 4000
 
     def _快通道非微信打字阈值():
-        """前台不是微信时只防连续猛打字的短间隙，默认 1500ms。"""
+        """前台不是微信时的停手阈值，默认 4000ms。
+
+        旧默认 1500ms 只看“连续猛打字”的短间隙：中文输入/思考时 2~3 秒
+        不按键很常见，快通道会在这个停顿里放行 SetValue/PostMessage，
+        微信随后可能把独立子窗顶到前台，主人接着敲的字就落进子窗了。
+        现在与常规路径的「打字保护毫秒」对齐（默认 4000ms）。
+        """
         try:
-            return max(0, int(CFG.get("快通道非微信打字毫秒", 1500)))
+            return max(0, int(CFG.get(
+                "快通道非微信打字毫秒", CFG.get("打字保护毫秒", 4000))))
         except Exception:
-            return 1500
+            return 4000
 
     def _ime状态():
         try:
@@ -2163,6 +2314,34 @@ def main():
             max_wait_sec=max_wait_sec,
             ime_fn=detect_ime_active,
         )
+
+    def _用户已停手():
+        """IME 未组合且键鼠 idle 达到打字保护阈值；用于任何要抢焦点的动作前复检。"""
+        if not CFG.get("用户活跃避让", True):
+            return True
+        active, _why = _ime状态()
+        if active:
+            return False
+        return _取idle_ms() >= _打字保护阈值()
+
+    def _可动键盘(允许自身=False):
+        """全局键盘动作前的硬门禁：前台必须是微信，且主人已停手。
+
+        ``允许自身``：本次 send_one 已经动过窗口/按键，idle 可能被自己重置；
+        只有在这种「桥自发尝试进行中 / 刚结束 3 秒内」才给自身宽限，且仍要求
+        前台属于微信。主人在别的窗口时绝不按全局回车。
+        """
+        if not _微信在前台():
+            return False
+        if _用户已停手():
+            return True
+        if not (允许自身 or _发送尝试["活跃"]):
+            return False
+        try:
+            since = time.monotonic() - float(_最近自发时间[0] or 0)
+        except Exception:
+            since = 10 ** 9
+        return 0.0 <= since <= 3.0
 
     def _取引擎():
         """每次发送都问一次最新的 UIA 引擎。
@@ -2268,11 +2447,20 @@ def main():
         if not 文字:
             return False
 
+        _键盘状态 = {"已开始": False}
+
         def _按键前确认():
-            if _前台是微信():
-                return True
-            log("⚠ 当前前台不是微信，放弃键盘通道（绝不把按键打进用户窗口）")
-            return False
+            if not _前台是微信():
+                log("⚠ 当前前台不是微信，放弃键盘通道（绝不把按键打进用户窗口）")
+                return False
+            # 第一次真正敲键前再查一次 IME/idle：抢前台之后、敲键之前主人可能
+            # 刚开始打字。自己一旦开始敲键，后续按键不再用 idle 判断（会自激）。
+            if not _键盘状态["已开始"]:
+                if not _用户已停手():
+                    log("⚠ 键盘通道敲键前主人仍在打字/输入法组合，放弃")
+                    return False
+                _键盘状态["已开始"] = True
+            return True
 
         try:
             import win32con
@@ -2280,6 +2468,11 @@ def main():
 
             h = _微信窗口()
             if not h:
+                return False
+            # 键盘通道必须先抢微信前台；抢之前再确认一次主人已停手/输入法未组合，
+            # 避免门禁通过后的竞态把 Ctrl+F/Ctrl+V/回车打进主人正在用的窗口。
+            if not _用户已停手():
+                log("⏸ 键盘通道前主人仍在打字/输入法组合，放弃抢前台")
                 return False
             win32gui.ShowWindow(h, 9)
             _强设前台(h)
@@ -2560,6 +2753,10 @@ def main():
             time.sleep(0.5)
         if not box:
             log("⚠ 发图时找不到输入框")
+            return False
+        # 聚焦/粘贴前最后复检：主人刚开始打字或输入法在组合时放弃这次抢焦点。
+        if not _用户已停手():
+            log("⏸ 发图聚焦前主人仍在打字/输入法组合，放弃抢前台")
             return False
         try:
             gui.focus_input(box)
@@ -2853,6 +3050,11 @@ def main():
                             return True
                     except Exception:
                         break
+                # 全局回车会按进当前前台窗口：微信不在前台 / 主人刚开始打字时
+                # 绝不按，改走下面的 UIA 定向回车（它只 SetFocus 微信输入框）。
+                if not _可动键盘(允许自身=True):
+                    log("⏸ 输入框还堵着，但微信不在前台或主人仍在打字，不按全局回车")
+                    break
                 try:
                     gui._input.key(0x0D)          # VK_RETURN
                 except Exception:
@@ -2881,9 +3083,11 @@ def main():
                 # 全局回车只在前台窗口是微信时才按，否则会按到主人正在用的窗口上
                 uia = _取引擎()
                 输入框 = uia._chat_input() if uia is not None else None
-                if 输入框 is not None:
+                if 输入框 is not None and _可动键盘(允许自身=True):
                     输入框.SendKeys("{Enter}", waitTime=0.05)
-                elif _微信在前台():
+                elif 输入框 is not None:
+                    log("⏸ 微信不在前台或主人仍在打字，跳过输入框定向回车")
+                elif _可动键盘(允许自身=True):
                     _press_enter(2)
                     _press_enter(1, ctrl=True)
                 else:
@@ -3008,6 +3212,15 @@ def main():
                     _快子窗们 = []
                 _快窗, _快原因 = match_popout_window(
                     _快子窗们, chat, chat_id, _会话别名(chat))
+                # 自身发送宽限只对「目标子窗正好在前台」生效：主人在微信主窗
+                # 或别的窗口打字时 idle 是真实用户活动，绝不能被自己刚发完吞掉。
+                _快fg是目标 = False
+                if _快窗 is not None:
+                    try:
+                        _快fg是目标 = bool(
+                            _快fg前 and int(_快窗.get("hwnd") or 0) == int(_快fg前))
+                    except Exception:
+                        _快fg是目标 = False
                 _自发距今 = None
                 try:
                     if _最近自发时间[0] > 0:
@@ -3019,9 +3232,9 @@ def main():
                 if _快窗 is not None and _自发距今 is not None and _自发距今 < 2500:
                     _快草稿 = _独立子窗有草稿(_快窗)
                 # 快通道不再盲目免避让：进入纯后台写入前，先过「输入法 / 打字」联合门禁。
-                # 前台非微信只在 idle < 1.5s 时让路，刷网页/看视频动鼠标不会卡满 180 秒；
-                # 前台是微信才用 4s 阈值。桥自己刚发完 < 2.5s 且目标子窗无草稿、IME
-                # 未激活时，idle 很可能是自己发送重置的，不误判成主人正在打字。
+                # 前台不是微信也用 4s 阈值（中文输入/思考停顿 2~3 秒很常见）；
+                # 前台是微信同样 4s。桥自己刚发完 < 2.5s、目标子窗正好在前台、
+                # 无草稿且 IME 未激活时，idle 很可能是自己发送重置的，才给宽限。
                 if CFG.get("用户活跃避让", True) and not item.get("urgent"):
                     _快ime, _快ime原因 = _ime状态()
                     _快idle = _取idle_ms()
@@ -3032,6 +3245,7 @@ def main():
                         since_self_send_ms=_自发距今,
                         self_send_grace_ms=2500,
                         draft_active=_快草稿,
+                        fg_is_target=_快fg是目标,
                     )
                     if _在打字:
                         log("⏸ 快通道门禁命中（%s｜ime=%s idle=%sms｜fg是微信=%s），"
@@ -3042,7 +3256,8 @@ def main():
                             "说": "主人正在打字/输入法组合（%s），延后发送（零抢焦点）" % _打字原因,
                         }
                     if (_自发距今 is not None and _自发距今 < 2500
-                            and _快fg是微信 and not _快ime and not _快草稿):
+                            and _快fg是微信 and _快fg是目标
+                            and not _快ime and not _快草稿):
                         log("⚡ 快通道自身发送宽限：距上次桥自发 %.0fms，"
                             "idle=%sms 视为自身重置，不误判主人打字：%s" % (
                                 _自发距今, _快idle, chat))
@@ -3406,9 +3621,11 @@ def main():
                         # 回车落空它照样报成功，字会留在框里。多按几次，
                         # 并兼容微信里「Ctrl+Enter 发送」的设置。
                         # 全局回车只在前台窗口是微信时才按，否则会按到主人正在用的窗口上
-                        if _微信在前台():
+                        if _可动键盘(允许自身=True):
                             _press_enter(2)
                             _press_enter(1, ctrl=True)
+                        else:
+                            log("⏸ 发送后微信不在前台/主人仍在打字，跳过全局补回车")
                         _kick_enter()
                         # 拆开发出去的每一条都记账 —— 不然文件传输助手里会被当成主人说的话读回来
                         recently_sent.append((clean_text(一), time.time()))
@@ -4070,6 +4287,24 @@ def main():
         except Exception:
             return ""
 
+    def _表情引用条目(path, raw=""):
+        """把落盘路径变成宿主可校验的短引用元数据（handle/path/md5）。
+
+        handle 只取 8 位 hex，不含路径信息；宿主仍会用「是否在 stickers 目录内」
+        二次校验，模型即使把 handle 乱传也读不到任意文件。
+        """
+        p = str(path or "").strip()
+        if not p:
+            return {}
+        try:
+            md5 = str(parse_emoji_attrs(raw).get("md5") or "")
+        except Exception:
+            md5 = ""
+        handle = sticker_ref_id(md5 or p)
+        if not handle:
+            return {}
+        return {"handle": handle, "path": p, "md5": md5}
+
     def _保存表情包(raw, msg=None, username=""):
         """表情包落盘：cdnurl/thumburl → 本地 md5 缓存 → MediaDownloader → 明确失败日志。"""
         attrs = parse_emoji_attrs(raw)
@@ -4278,9 +4513,9 @@ def main():
             local_id = int(msg.get("local_id") or 0)
             if not local_id:
                 return None
-            def _取一次():
+            def _取一次(tier="best"):
                 return 媒体["下载器"].download_image(
-                    username, local_id, save_dir=folder, tier="best", shard=msg.get("shard")
+                    username, local_id, save_dir=folder, tier=tier, shard=msg.get("shard")
                 )
 
             p = _取一次()
@@ -4295,6 +4530,33 @@ def main():
                     log("图片重试后拿到非缩略图档：%s" % os.path.basename(p2))
                     p = p2
             if p and os.path.isfile(p) and os.path.getsize(p) > 0:
+                # 微信 4.x 普通图片很多是 wxgf（HEVC）容器，wechatauto 只解首帧。
+                # 实测本机 99 张 ffmpeg 转出的 jpg 里 24 张是纯白（首帧/透明层丢失），
+                # 视觉模型只能看到白图。这里发现纯白就换 _t.dat 缩略图档（通常是 JPEG）。
+                try:
+                    _体检 = _图片体检(p)
+                except Exception:
+                    _体检 = {}
+                if _体检.get("blank"):
+                    log("⚠ 图片解码后是纯白/全透明（wxgf 首帧或透明层丢失）：%s" % os.path.basename(p))
+                    if "_thumb" not in os.path.basename(p):
+                        try:
+                            pt = _取一次("thumb")
+                        except Exception as exc:  # noqa: BLE001
+                            pt = None
+                            log("缩略图档读取失败：", repr(exc))
+                        if pt and os.path.isfile(pt) and os.path.getsize(pt) > 0:
+                            try:
+                                _缩略体检 = _图片体检(pt)
+                            except Exception:
+                                _缩略体检 = {}
+                            if _缩略体检.get("ok") and not _缩略体检.get("blank"):
+                                log("↳ 改用缩略图档（有可见内容）：%s" % os.path.basename(pt))
+                                p = pt
+                            else:
+                                log("↳ 缩略图档也不可见，保留原图交给看图（会明确标白图）")
+                        else:
+                            log("↳ 本机没有可用的缩略图档，保留原图")
                 log("图片落盘：%s" % p)
                 # 多键登记：md5/aeskey 供引用 XML 直接命中，svrid/local_id 供历史图/
                 # 桥重启后回查与复用，避免只记 md5 时引用 aeskey 或旧图落空。
@@ -4866,8 +5128,9 @@ def main():
             CFG.get("批过期秒") or 120,   # 攒了两分钟还没人接着说，丢掉别回
         )
 
-    def _入批(chat, username, 谁, 谁id, 文, at_me, ct, 图片待下, msg, raw, 引用图="", 图片类型=""):
+    def _入批(chat, username, 谁, 谁id, 文, at_me, ct, 图片待下, msg, raw, 引用图="", 图片类型="", 引用图类型=""):
         图 = []
+        表情引用 = []
         if 图片待下:
             try:
                 p = _保存表情包(raw, msg, username) if 图片待下 == "表情包" else _保存图片(msg, username)
@@ -4875,8 +5138,18 @@ def main():
                 p = None
             if p:
                 图 = [p]
+                if 图片待下 == "表情包":
+                    ref = _表情引用条目(p, raw)
+                    if ref:
+                        表情引用.append(ref)
+                        文 = append_sticker_ref(文, ref["handle"])
         if 引用图 and 引用图 not in 图:
             图.append(引用图)
+            if 引用图类型 == "表情包":
+                ref = _表情引用条目(引用图)
+                if ref:
+                    表情引用.append(ref)
+                    文 = append_sticker_ref(文, ref["handle"])
         now = time.time()
         退避归零 = False
         with 批锁:
@@ -4892,6 +5165,7 @@ def main():
             b["rows"].append({
                 "t": ct or now, "谁": 谁, "文": 文, "at": at_me,
                 "sid": 谁id, "图": 图, "图型": 图片类型 if 图 else "",
+                "表情引用": 表情引用,
             })
             b["末"] = now
             # 2026-11-30：维护「近 60 秒活跃度」窗口，供刷屏分档用。多留一倍，
@@ -5087,6 +5361,14 @@ def main():
                             if any(_优先 in _t for _t in _图型列表):
                                 _批图型 = _优先
                                 break
+                        _批表情引用 = []
+                        for _pr in pkg_rows:
+                            for _ref in (_pr.get("表情引用") or []):
+                                if isinstance(_ref, dict) and _ref.get("handle") \
+                                        and _ref.get("path") \
+                                        and not any(_x.get("handle") == _ref["handle"]
+                                                    for _x in _批表情引用):
+                                    _批表情引用.append(_ref)
                         r = http_json("/dsh-wechat-bridge/receive", {
                             "text": 正文,
                             "chat": chat,
@@ -5102,6 +5384,9 @@ def main():
                             # 图跟发图的人走：主人包只带主人发的图，外人包只带外人发的
                             "图片": image_paths_for(pkg_rows),
                             "图片类型": _批图型,
+                            # 宿主凭这里的 handle/path 建立「本聊天可复发表情包」表；
+                            # 正文里也带了 [表情包#xxxxxxxx] 供模型直接引用。
+                            "表情引用": _批表情引用,
                         })
                         ok_all = ok_all and bool(r.get("ok"))
                         if not ok_all:
@@ -5379,7 +5664,8 @@ def main():
                 # 批量群：先攒着，等这段说完再一次交给它（见 _批线程）
                 if chat in (CFG.get("批量群") or []):
                     _入批(chat, username, nickname or "群友", sender, content, at_me,
-                          create_time, 图片待下, msg, raw, 引用图路径, 图片类型)
+                          create_time, 图片待下, msg, raw, 引用图路径, 图片类型,
+                          引用图类型)
                     return
                 # 不再要求「点名 / 主人 / 活跃群」才进来：群里任何消息都进，
                 # 由模型自己决定插不插话。下面频率闸兜着，不会每条都回。
@@ -5403,6 +5689,7 @@ def main():
 
             # 图片 / 表情包：老宿主没有看图能力，就由桥接先看；新宿主交给它看
             图片路径 = []
+            表情引用 = []
             if 图片待下:
                 p = _保存表情包(raw, msg, username) if 图片待下 == "表情包" else _保存图片(msg, username)
                 if p:
@@ -5410,6 +5697,11 @@ def main():
                         图片路径 = [p]
                     else:
                         content = _看图并替换(content, p, 图片类型)
+                    if 图片待下 == "表情包":
+                        ref = _表情引用条目(p, raw)
+                        if ref:
+                            表情引用.append(ref)
+                            content = append_sticker_ref(content, ref["handle"])
             # 引用的那张图如果本地还留着，一起交给宿主去看图（不用重新下载）
             if 引用图路径:
                 if not 图片类型:
@@ -5419,6 +5711,11 @@ def main():
                         图片路径.append(引用图路径)
                 else:
                     content = _看图并替换(content, 引用图路径, 引用图类型 or "图片")
+                if (引用图类型 or "图片") == "表情包":
+                    ref = _表情引用条目(引用图路径)
+                    if ref and not any(x.get("handle") == ref["handle"] for x in 表情引用):
+                        表情引用.append(ref)
+                        content = append_sticker_ref(content, ref["handle"])
 
             LAST_CHAT["chat"] = chat
             LAST_CHAT["ts"] = time.time()
@@ -5434,6 +5731,9 @@ def main():
                 "atMe": True if not is_group else at_me,
                 "图片": 图片路径,
                 "图片类型": 图片类型,
+                # 表情包短引用元数据：宿主据此建立「本聊天可复发表情包」表，
+                # 并校验 path 必须在 stickers 目录内（防模型拿短号越权读文件）。
+                "表情引用": 表情引用,
             })
             if r.get("ok"):
                 log("→ DSH（at=%s，图=%d）：%s ｜ %s ｜ raw=%s" % (
@@ -5496,6 +5796,23 @@ def main():
     listener.add_all(on_message)
     listener.start()
     log("监听已启动（0.4 秒一轮）")
+
+    def _预热图片密钥():
+        """启动后只读预热一次本地图片密钥缓存；没缓存静默跳过，绝不扫内存。"""
+        try:
+            dl = 媒体["下载器"]
+            if dl is None:
+                from wechatauto.media import MediaDownloader
+
+                dl = MediaDownloader(db)
+                媒体["下载器"] = dl
+            ready = _加载已缓存图片密钥(db, dl)
+            if ready:
+                log("图片密钥本地缓存预热完成（只读缓存，未扫描微信内存）")
+        except Exception:
+            pass
+
+    threading.Thread(target=_预热图片密钥, daemon=True).start()
 
     load_memes()
     _加载引用图缓存()

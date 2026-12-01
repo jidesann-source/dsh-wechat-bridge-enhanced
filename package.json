@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/test_host_logic.mjs"
+    "test": "node --test tests/test_host_logic.mjs tests/test_vision.mjs"
   },
   "main": "lib/host.js",
   "exports": {

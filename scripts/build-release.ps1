@@ -35,8 +35,17 @@ print("PRIVACY AUDIT PASSED (0 leaks)")
 $auditCode | & $py -X utf8 - $root
 if ($LASTEXITCODE -ne 0) { throw "Privacy audit failed!" }
 
-Write-Host "=== Step 3: Clean __pycache__ & npm pack (.tgz) ===" -ForegroundColor Cyan
+Write-Host "=== Step 3: Clean test artifacts & npm pack (.tgz) ===" -ForegroundColor Cyan
+# Remove test leftovers before packing: bridge.log may contain local paths, and __pycache__ / *.pyc must not ship.
 Get-ChildItem -Path $root -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem -Path $root -Recurse -File -Filter "*.pyc" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+$bridgeLog = Join-Path $root "bridge\bridge.log"
+if (Test-Path -LiteralPath $bridgeLog) {
+    Remove-Item -LiteralPath $bridgeLog -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path -LiteralPath $bridgeLog) {
+    throw "无法清理 bridge/bridge.log，拒绝把它打进发行包：$bridgeLog"
+}
 if (Test-Path $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 
@@ -55,16 +64,75 @@ try {
 $tgz = Get-ChildItem -Path $dist -Filter "*.tgz" | Select-Object -First 1
 if (-not $tgz) { throw "No .tgz produced" }
 
+# Hard assert the .tgz contains no bridge.log / __pycache__ / *.pyc.
+$packEntries = @(& tar -tf $tgz.FullName 2>$null)
+if ($LASTEXITCODE -ne 0) { throw "无法读取 .tgz 文件列表：$($tgz.FullName)" }
+$badPack = @($packEntries | Where-Object {
+    $_ -match '(^|/)bridge\.log$' -or $_ -match '(^|/)__pycache__(/|$)' -or $_ -match '\.pyc$'
+})
+if ($badPack.Count) {
+    throw ("npm pack 把测试日志 / 字节码缓存打进了发行包：`n" + ($badPack -join "`n"))
+}
+
 Write-Host "=== Step 4: Build offline bundle (.zip) ===" -ForegroundColor Cyan
 $stage = Join-Path $dist "bundle-stage"
-New-Item -ItemType Directory -Path "$stage\installer" -Force | Out-Null
+$installerSrc = Join-Path $root "installer"
+$installerDest = Join-Path $stage "installer"
+if (-not (Test-Path -LiteralPath $installerSrc -PathType Container)) {
+    throw "installer 目录不存在：$installerSrc"
+}
+$installerFiles = @(Get-ChildItem -LiteralPath $installerSrc -Recurse -File)
+if (-not $installerFiles.Count) {
+    throw "installer 目录里没有可打包的脚本：$installerSrc"
+}
+
+New-Item -ItemType Directory -Path $installerDest -Force | Out-Null
 Copy-Item -LiteralPath $tgz.FullName -Destination (Join-Path $stage $tgz.Name)
 Copy-Item -LiteralPath "$root\README.md" -Destination "$stage\README.md"
 Copy-Item -LiteralPath "$root\LICENSE" -Destination "$stage\LICENSE"
-Copy-Item -LiteralPath "$root\installer\*" -Destination "$stage\installer\"
+# Copy each file by relative path; -LiteralPath would not expand * and silently skip installer scripts.
+foreach ($f in $installerFiles) {
+    $rel = $f.FullName.Substring($installerSrc.Length).TrimStart('\', '/')
+    $dest = Join-Path $installerDest $rel
+    $destDir = Split-Path -Parent $dest
+    if (-not (Test-Path -LiteralPath $destDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    }
+    Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
+}
+$missingStage = @()
+foreach ($f in $installerFiles) {
+    $rel = $f.FullName.Substring($installerSrc.Length).TrimStart('\', '/')
+    if (-not (Test-Path -LiteralPath (Join-Path $installerDest $rel) -PathType Leaf)) {
+        $missingStage += $rel
+    }
+}
+if ($missingStage.Count) {
+    throw ("installer 脚本没有完整拷进 staging：`n" + ($missingStage -join "`n"))
+}
 
 $zipPath = Join-Path $dist ("dsh-wechat-bridge-整合包-v" + $ver + ".zip")
 Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+
+# Assert the zip itself contains every installer script, not just the staging folder.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipEntries = @()
+$zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+try {
+    $zipEntries = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+} finally {
+    $zip.Dispose()
+}
+$missingZip = @()
+foreach ($f in $installerFiles) {
+    $rel = $f.FullName.Substring($installerSrc.Length).TrimStart('\', '/').Replace('\', '/')
+    if ($zipEntries -notcontains "installer/$rel") {
+        $missingZip += $rel
+    }
+}
+if ($missingZip.Count) {
+    throw ("zip 内缺少 installer 脚本：`n" + ($missingZip -join "`n"))
+}
 Remove-Item -LiteralPath $stage -Recurse -Force
 
 Write-Host "=== BUILD COMPLETE ===" -ForegroundColor Green

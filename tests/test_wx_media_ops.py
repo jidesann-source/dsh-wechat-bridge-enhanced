@@ -924,6 +924,29 @@ def test_parse_emoji_attrs_spaces_entities_and_validation():
     }
 
 
+def test_sticker_ref_id_stable_marker_and_no_path_leak():
+    md5 = "0123456789abcdef0123456789abcdef"
+    assert wx_media.sticker_ref_id(md5) == md5[:8]
+    # 落盘名就是 md5：从路径也能反推出同一个短号
+    p = os.path.join("C:\\demo", "wechat-inbound", "stickers", md5 + ".gif")
+    assert wx_media.sticker_ref_id(p) == md5[:8]
+    # 真路径用 sha1 兜底，但只输出 8 位 hex，绝不把路径带给模型
+    h = wx_media.sticker_ref_id(r"C:\Users\demo\.dsh\wechat-inbound\stickers\cat.png")
+    assert len(h) == 8 and all(c in "0123456789abcdef" for c in h)
+    assert "\\" not in h and "/" not in h
+    assert h == wx_media.sticker_ref_id(r"C:\Users\demo\.dsh\wechat-inbound\stickers\cat.png")
+    assert h != wx_media.sticker_ref_id(r"C:\Users\demo\.dsh\wechat-inbound\stickers\dog.png")
+    assert wx_media.sticker_ref_id("") == ""
+    # 非法短号不生成标记；合法标记只出现一次
+    assert wx_media.sticker_ref_marker("not-a-handle") == ""
+    assert wx_media.sticker_ref_marker("A1B2C3D4") == "[表情包#a1b2c3d4]"
+    assert wx_media.append_sticker_ref("（发来一个表情包）", "a1b2c3d4") == \
+        "（发来一个表情包） [表情包#a1b2c3d4]"
+    assert wx_media.append_sticker_ref(
+        "（发来一个表情包） [表情包#a1b2c3d4]", "a1b2c3d4") == \
+        "（发来一个表情包） [表情包#a1b2c3d4]"
+
+
 def test_sticker_url_rejects_private_hosts_and_unsafe_ports():
     assert wx_media.is_allowed_sticker_url("http://127.0.0.1/x.png") is False
     assert wx_media.is_allowed_sticker_url("http://localhost/x.png") is False
@@ -1545,6 +1568,7 @@ def test_wx_window_send_via_popout_background_post_enter_zero_focus():
             sleep=lambda _s: None,
             post_enter_fn=fake_post_enter,
             ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 5000,
             foreground_fn=lambda _h: False,
             draft_fn=lambda _e: False,
         )
@@ -1568,6 +1592,7 @@ def test_wx_window_send_via_popout_background_post_enter_zero_focus():
             post_enter_fn=lambda _h, _e: False,
             allow_focus_fallback=False,
             ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 5000,
             foreground_fn=lambda _h: False,
             draft_fn=lambda _e: False,
         )
@@ -2204,7 +2229,7 @@ def test_wx_window_foreground_is_popout_and_draft():
     assert wx_window.popout_has_draft(object()) is False
 
 
-def test_wx_window_send_via_popout_background_guard_defers_without_writes():
+def test_wx_window_send_via_popout_background_guard_defers_typing_and_clears_residue():
     import types
 
     class FakeVP:
@@ -2299,10 +2324,10 @@ def test_wx_window_send_via_popout_background_guard_defers_without_writes():
     assert res.get("defer_kind") == "typing"
     assert edit.pattern.Value == "" and posts == []
 
-    # 输入框已有主人草稿：绝不覆盖
-    res, edit, posts = _run("主人正在写的草稿", False, False, True)
-    assert res["ok"] is False and res.get("defer") is True
-    assert edit.pattern.Value == "主人正在写的草稿" and posts == []
+    # 独立子窗里有残留（哪怕像草稿）：idle 门禁已过 → 清掉/覆盖继续发送，不卡队列
+    res, edit, posts = _run("之前抢焦点留下的残留", False, False, True)
+    assert res["ok"] is True and not res.get("defer")
+    assert edit.pattern.Value == "门禁测试正文" and posts == [777]
 
     # 输入法仍在组合：即使子窗不在前台也延后
     res, edit, posts = _run("", True, False, False)
@@ -2448,18 +2473,30 @@ def test_wx_window_popout_foreground_ime_defers_even_idle_10s():
     assert posts == [] and edit.pattern.Value == ""
 
 
-def test_wx_window_popout_foreground_draft_defers_even_idle_10s():
-    # 独立子窗在前台 + 主人真草稿 + idle=10000ms → 草稿优先，必须延后
+def test_wx_window_popout_foreground_draft_cleared_after_idle_gate():
+    # 独立子窗不是主人日常输入区：idle 门禁已过（10s）时，框里的字按残留清掉
+    # 并继续发送，绝不因为「像草稿」把队列卡死。
     res, edit, posts = _run_popout_guard_case(
         fg_active=True, draft_active=True, idle_ms=10000,
+        initial="之前抢焦点留下的残留")
+    assert res["ok"] is True and not res.get("defer")
+    assert posts == [777]
+    assert edit.pattern.Value == ""
+    assert "门禁测试正文" in edit.pattern.set_values
+
+
+def test_wx_window_popout_foreground_draft_still_defers_while_typing():
+    # 但主人确实还在敲键（500ms）时，源头门禁仍必须拦住，不能清、不能发。
+    res, edit, posts = _run_popout_guard_case(
+        fg_active=True, draft_active=True, idle_ms=500,
         initial="主人正在写的草稿")
     assert res["ok"] is False and res.get("defer") is True
     assert res.get("defer_kind") == "typing"
     assert posts == [] and edit.pattern.Value == "主人正在写的草稿"
 
 
-def test_wx_window_popout_self_residue_clear_failure_defers_without_keyboard():
-    """纯后台清理自身残留失败时，只允许 ValuePattern；绝不 SetFocus/SendKeys。"""
+def test_wx_window_popout_self_residue_clear_failure_still_proceeds_without_keyboard():
+    """纯后台清自身残留失败也不卡队列：不抢焦点，继续写入覆盖。"""
     import types
 
     class FakeVP:
@@ -2528,13 +2565,13 @@ def test_wx_window_popout_self_residue_clear_failure_defers_without_keyboard():
     )
     edit = FakeEdit()
     fake_auto = types.SimpleNamespace(ControlFromHandle=lambda _h: FakeRoot(edit))
-    sleep_calls = {"n": 0}
 
-    def _sleep(_sec):
-        sleep_calls["n"] += 1
-        # 第一段已成功落库后，把残留塞回输入框，模拟第二段写入前的自身残留
-        if sleep_calls["n"] == 3:
+    def _wait_landed(seg, _timeout):
+        # 第一段：库里已确认落库，但 UI 还来不及清空（输入框里仍是第一段）。
+        # 第二段写入前必须认出这是自身残留；ValuePattern 清不掉时只能延后。
+        if seg == "第一段":
             edit.pattern.Value = "第一段"
+        return True
 
     def _post_enter(_h, ed):
         ed.pattern.Value = ""
@@ -2553,8 +2590,8 @@ def test_wx_window_popout_self_residue_clear_failure_defers_without_keyboard():
             allow_focus_fallback=False,
             cfg={"副屏常驻": False},
             split_text=lambda _text: ["第一段", "第二段"],
-            wait_text_landed=lambda _seg, _t: True,
-            sleep=_sleep,
+            wait_text_landed=_wait_landed,
+            sleep=lambda _sec: None,
             log=lambda *_a: None,
             ime_active_fn=lambda: (False, ""),
             idle_ms_fn=lambda: 5000,
@@ -2562,8 +2599,9 @@ def test_wx_window_popout_self_residue_clear_failure_defers_without_keyboard():
             draft_fn=lambda _e: False,
             post_enter_fn=_post_enter,
         )
-    assert res["ok"] is False and res.get("defer") is True
-    assert res["说"] == "纯后台清理自身残留失败，延后发送"
+    assert res["ok"] is True and not res.get("defer")
+    assert res["文字已发"] == 2
+    # 纯后台清理失败也绝不 SetFocus / SendKeys，直接覆盖继续。
     assert edit.focus_calls == []
     assert edit.keys == []
 
@@ -2734,7 +2772,7 @@ def test_send_with_defer_retry_honors_stop_signal():
     assert sleeps == [3.0]
 
 
-def test_wx_window_popout_image_guard_defers_on_draft():
+def test_wx_window_popout_image_guard_clears_draft_after_idle_gate():
     import contextlib
     import types
 
@@ -2817,14 +2855,15 @@ def test_wx_window_popout_image_guard_defers_on_draft():
             sleep=lambda _s: None,
             log=lambda *_a: None,
             ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 5000,
             draft_fn=lambda _e: True,
             foreground_fn=lambda _h: False,
         )
-    assert res["ok"] is False and res.get("defer") is True
-    assert res.get("defer_kind") == "typing"
-    assert pasted == []
-    assert edit.pattern.Value == "主人正在写的草稿"
-    assert edit.keys == []
+    # 发图路径同样：idle 门禁已过时清掉残留继续发，不再 defer 卡队列。
+    assert res["ok"] is True and not res.get("defer")
+    assert pasted == ["a.png"]
+    assert edit.pattern.Value == ""
+    assert "{Ctrl}v" in edit.keys and "{Enter}" in edit.keys
 
 
 def test_wx_window_popout_all_images_unavailable_returns_false():
@@ -3629,6 +3668,216 @@ def test_quote_image_reverse_lookup_degrades_without_throwing():
         wb.INBOUND_DIR = old_inbound
 
 
+def test_quote_image_reverse_lookup_warms_from_local_key_cache():
+    """重启后内存密钥为空：应毫秒级读 image_keys.json 并成功解密落盘。"""
+    import wechat_bridge as wb
+
+    svrid = "6677889900112233445"
+    chat = "demo@chatroom"
+    keys = [svrid]
+    old_env = os.environ.get("DSH_HOME")
+    old_cache = dict(wb._引用图缓存)
+    old_loaded = wb._引用图缓存已加载
+    old_inbound = wb.INBOUND_DIR
+    old_resolver = wb._引用图反查器
+    old_key_cache = dict(wb._图片密钥本地缓存)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["DSH_HOME"] = td
+            wb._引用图缓存.clear()
+            wb._引用图缓存已加载 = False
+            wb._引用图反查失败.clear()
+            wb._图片密钥本地缓存.clear()
+            wb._设置引用图反查器(None)
+            wb.INBOUND_DIR = os.path.join(td, "wechat-inbound")
+            workdir = os.path.join(td, "wa-work")
+            os.makedirs(workdir, exist_ok=True)
+            cache_file = os.path.join(workdir, "image_keys.json")
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump({"demo-account": "fedcba9876543210"}, f)
+
+            class FakeDB:
+                account = "demo-account"
+                image_digest = ""
+                cfg_dword = 7
+
+                def _run_msg_query(self, _chat, _builder):
+                    return [{
+                        "local_id": 79, "local_type": 3,
+                        "server_id": int(svrid), "shard": "s0", "sort_seq": 1,
+                    }]
+
+                def _shard_rows(self, _tables, _sql_ext, _params=()):
+                    return []
+
+                def get_image_rows(self, _chat, limit=3000):
+                    return []
+
+            FakeDB.workdir = workdir
+
+            calls = []
+
+            class FakeDL:
+                _img_key = None
+                _image_key = None
+                _xor_key = None
+
+                def download_image(self, user, local_id, save_dir=None,
+                                   tier=None, shard=None, aes_key=None,
+                                   xor_key=None):
+                    calls.append((user, local_id, tier, shard, aes_key, xor_key))
+                    return _write(
+                        os.path.join(save_dir, "%s_%s.jpg" % (user, local_id)),
+                        b"\xff\xd8\xff\xe0cached")
+
+            dl = FakeDL()
+            p = wb.反查并落盘引用图(
+                FakeDB(), dl, chat, keys, inbound_dir=wb.INBOUND_DIR)
+            assert p and os.path.isfile(p) and p.endswith("_79.jpg")
+            assert calls and calls[0][4:] == ("fedcba9876543210", 7)
+            assert dl._img_key == ("fedcba9876543210", 7)
+            assert dl._xor_key == 7
+            assert wb._图片密钥本地缓存.get("demo-account") == (
+                "fedcba9876543210", 7)
+    finally:
+        if old_env is None:
+            os.environ.pop("DSH_HOME", None)
+        else:
+            os.environ["DSH_HOME"] = old_env
+        wb._引用图缓存.clear()
+        wb._引用图缓存.update(old_cache)
+        wb._引用图缓存已加载 = old_loaded
+        wb._引用图反查失败.clear()
+        wb._设置引用图反查器(old_resolver)
+        wb.INBOUND_DIR = old_inbound
+        wb._图片密钥本地缓存.clear()
+        wb._图片密钥本地缓存.update(old_key_cache)
+
+
+def test_quote_image_reverse_lookup_degrades_when_local_key_cache_empty_or_boom():
+    """本地缓存也没有 / 读取抛异常：保持纯文本降级，不卡顿、不抛出。"""
+    import wechat_bridge as wb
+
+    svrid = "7788990011223344556"
+    chat = "demo@chatroom"
+    keys = [svrid]
+    old_env = os.environ.get("DSH_HOME")
+    old_inbound = wb.INBOUND_DIR
+    old_key_cache = dict(wb._图片密钥本地缓存)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["DSH_HOME"] = td
+            wb.INBOUND_DIR = os.path.join(td, "wechat-inbound")
+            wb._图片密钥本地缓存.clear()
+
+            class FakeDB:
+                account = ""
+                workdir = ""
+                image_digest = ""
+                cfg_dword = 0
+
+                def __init__(self, local_id):
+                    self.local_id = local_id
+
+                def _run_msg_query(self, _chat, _builder):
+                    return [{
+                        "local_id": self.local_id, "local_type": 3,
+                        "server_id": int(svrid), "shard": "s0", "sort_seq": 1,
+                    }]
+
+                def _shard_rows(self, _tables, _sql_ext, _params=()):
+                    return []
+
+                def get_image_rows(self, _chat, limit=3000):
+                    return []
+
+            class FakeDL:
+                _img_key = None
+                _image_key = None
+                _xor_key = None
+
+                def download_image(self, *_a, **_k):
+                    raise AssertionError("没有密钥时不该调用解密下载")
+
+            start = time.time()
+            assert wb.反查并落盘引用图(
+                FakeDB(81), FakeDL(), chat, keys,
+                inbound_dir=wb.INBOUND_DIR) == ""
+            assert time.time() - start < 0.5
+
+            # 缓存读取器自己抛异常也不能打断引用流程。
+            with mock.patch.object(
+                    wb, "_加载已缓存图片密钥",
+                    side_effect=RuntimeError("cache boom")):
+                start = time.time()
+                assert wb.反查并落盘引用图(
+                    FakeDB(82), FakeDL(), chat, keys,
+                    inbound_dir=wb.INBOUND_DIR) == ""
+                assert time.time() - start < 0.5
+    finally:
+        if old_env is None:
+            os.environ.pop("DSH_HOME", None)
+        else:
+            os.environ["DSH_HOME"] = old_env
+        wb.INBOUND_DIR = old_inbound
+        wb._图片密钥本地缓存.clear()
+        wb._图片密钥本地缓存.update(old_key_cache)
+
+
+def test_describe_draft_value_redacts_content_and_reports_shape():
+    """脱敏摘要只报长度/码点/粗分类，绝不回显正文。"""
+    d = wx_window.describe_draft_value
+
+    summary = d("你好")
+    assert "len=2" in summary
+    assert "nonblank=2" in summary
+    assert "zw=0" in summary
+    assert "head=U+4F60" in summary
+    assert "tail=U+597D" in summary
+    assert "kind=text" in summary
+    assert "你" not in summary and "好" not in summary
+
+    emoji = d("😀")
+    assert "head=U+1F600" in emoji and "tail=U+1F600" in emoji
+    assert "😀" not in emoji
+
+    none_summary = d(None)
+    assert "len=0" in none_summary
+    assert "nonblank=0" in none_summary
+    assert "kind=none" in none_summary
+
+    empty = d("")
+    assert "len=0" in empty and "nonblank=0" in empty
+    assert "head=-" in empty and "tail=-" in empty and "kind=empty" in empty
+
+    blank = d(" \t\n")
+    assert "nonblank=0" in blank and "kind=blank" in blank
+
+    hidden = d("\u200b\u200b")
+    assert "zw=2" in hidden and "nonblank=0" in hidden
+    assert "kind=invisible" in hidden
+    assert "\u200b" not in hidden
+
+    punct = d("。！")
+    assert "kind=punct" in punct
+    assert "。" not in punct and "！" not in punct
+
+    control = d("\x00\x01")
+    assert "kind=control" in control
+    assert "\x00" not in control and "\x01" not in control
+
+    child = d("\x00你好\x01")
+    assert "kind=text" in child
+    assert "你" not in child and "好" not in child
+
+    class Boom:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+    bad = d(Boom())
+    assert "kind=unknown" in bad
+
+
 def test_wx_window_popout_read_none_does_not_use_empty_shortcut():
     """UIA 读不到 Value（None）时，绝不能把「空框」当成微信已发出。"""
 
@@ -3826,6 +4075,388 @@ def test_bili_url_from_card_ignores_paid_and_non_bili_aid():
     assert wx_media.bili_url_from_card(
         {"title": "看 BV1ds11zQEJo 这个"}) == (
             "https://www.bilibili.com/video/BV1ds11zQEJo")
+
+
+def test_wx_window_should_defer_focus_action_thresholds_and_grace():
+    # 中文输入/思考停顿 2.5s：仍算在打字，绝不抢焦点
+    defer, why = wx_window.should_defer_focus_action(
+        False, 2500, False, typing_threshold_ms=4000)
+    assert defer is True and "2500ms" in why
+    # 停手满 4s 才放行
+    assert wx_window.should_defer_focus_action(
+        False, 4000, False, typing_threshold_ms=4000)[0] is False
+    # 输入法组合永远优先
+    assert wx_window.should_defer_focus_action(
+        True, 99999, True, typing_threshold_ms=4000)[0] is True
+    # 自身发送宽限只对「目标子窗在前台」生效；主人在主窗/别的窗口打字时无效
+    assert wx_window.should_defer_focus_action(
+        False, 500, True, typing_threshold_ms=4000,
+        since_self_send_ms=1000)[0] is False
+    assert wx_window.should_defer_focus_action(
+        False, 500, False, typing_threshold_ms=4000,
+        since_self_send_ms=1000)[0] is True
+
+
+def test_wx_window_should_defer_fastpath_slow_pause_and_target_grace():
+    # 非微信前台：旧默认 1500ms 会放行 2.5s 的思考停顿，现在默认 4000ms 必须延后
+    active, _why = wx_window.should_defer_fastpath(
+        False, 2500, False, fast_idle_ms=4000)
+    assert active is True
+    assert wx_window.should_defer_fastpath(
+        False, 4500, False, fast_idle_ms=4000)[0] is False
+    # 自身发送宽限必须要求目标子窗在前台；主人在微信主窗打字时不能吞掉 idle
+    assert wx_window.should_defer_fastpath(
+        False, 500, True, since_self_send_ms=1000,
+        fg_is_target=False)[0] is True
+    assert wx_window.should_defer_fastpath(
+        False, 500, True, since_self_send_ms=1000,
+        fg_is_target=True)[0] is False
+
+
+def test_wx_window_popout_focus_guard_blocks_sendkeys_when_typing_resumes():
+    """门禁通过后主人刚开始打字：SetValue 后复检必须拦下 SendKeys 并清掉自身残留。"""
+    class FakeVP:
+        def __init__(self, value=""):
+            self.Value = value
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP("")
+            self.keys = []
+            self.focus_calls = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def SetFocus(self):
+            self.focus_calls.append(1)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    wx_window.forget_popout_residue(777)
+    edit = FakeEdit()
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+    # 第一次读 idle 是 5s（写入门禁放行），真正抢焦点前复检时主人已开始打字（300ms）
+    idle_values = iter([5000, 300, 300, 300])
+
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "写到一半主人开始打字", [], "示例测试群", "",
+            cfg={"副屏常驻": False},
+            split_text=lambda _text: ["写到一半主人开始打字"],
+            wait_text_landed=lambda _seg, _t: True,
+            post_enter_fn=lambda _h, _e: False,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: next(idle_values, 300),
+            foreground_fn=lambda _h: True,
+            draft_fn=lambda _e: False,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+        )
+    assert res["ok"] is False and res.get("defer") is True
+    assert res.get("defer_kind") == "typing"
+    # 最关键：绝不调用 SetFocus / SendKeys（它们会抢走主人正在打字的焦点）
+    assert edit.focus_calls == []
+    assert edit.keys == []
+    # 已写入的自身残留用 ValuePattern 安全清掉，不留给下一轮当主人草稿
+    assert edit.pattern.Value == ""
+    assert wx_window.popout_self_residue(777) == ""
+
+
+def test_wx_window_popout_self_residue_across_calls_clears_and_sends():
+    """上一轮失败留下的自身残字：下一轮必须认得出、清得掉，不能锁死队列。"""
+    class FakeVP:
+        def __init__(self, value=""):
+            self.Value = value
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self, value):
+            self.pattern = FakeVP(value)
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    residue = "上一轮没发出去的残留"
+    wx_window.remember_popout_residue(777, residue)
+    edit = FakeEdit(residue)
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+
+    def _post_enter(_hwnd, ed):
+        ed.pattern.Value = ""
+        return True
+
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "这一轮的新对话", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            split_text=lambda _text: ["这一轮的新对话"],
+            wait_text_landed=lambda _seg, _t: True,
+            post_enter_fn=_post_enter,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 5000,
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+        )
+    assert res["ok"] is True and not res.get("defer")
+    assert edit.pattern.Value == ""
+    assert wx_window.popout_self_residue(777) == ""
+
+
+def test_wx_window_popout_own_residue_plus_user_text_is_cleared_after_gate():
+    """自身残字 + 补字：idle 门禁已过时按残留清掉并继续，不能锁死队列。"""
+    class FakeVP:
+        def __init__(self, value):
+            self.Value = value
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self, value):
+            self.pattern = FakeVP(value)
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    residue = "上一轮没发出去的残留"
+    mixed = residue + "主人补的字"
+    wx_window.remember_popout_residue(777, residue)
+    edit = FakeEdit(mixed)
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+    post_calls = []
+
+    def _post_enter(h, ed):
+        post_calls.append(h)
+        ed.pattern.Value = ""
+        return True
+
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "新消息", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            split_text=lambda _text: ["新消息"],
+            wait_text_landed=lambda _seg, _t: True,
+            post_enter_fn=_post_enter,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 10000,
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+        )
+    assert res["ok"] is True and not res.get("defer")
+    assert edit.pattern.Value == ""
+    assert post_calls == [777]
+    assert edit.keys == []
+    wx_window.forget_popout_residue(777)
+
+
+def test_wx_window_clear_popout_input_guard_blocks_keyboard_focus():
+    class FakeVP:
+        Value = "清不掉的草稿"
+
+        def SetValue(self, _value):
+            # 模拟控件不支持 ValuePattern 清空
+            return None
+
+    class FakeEdit:
+        def __init__(self):
+            self.focus_calls = []
+            self.keys = []
+
+        def GetValuePattern(self):
+            return FakeVP()
+
+        def SetFocus(self):
+            self.focus_calls.append(1)
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+    edit = FakeEdit()
+    assert wx_window.clear_popout_input(edit, guard=lambda: False) is False
+    assert edit.focus_calls == [] and edit.keys == []
+
+
+def test_wx_window_popout_residue_cleanup_rechecks_idle_before_keyboard():
+    """清残留需要键盘时，清框前复检发现主人又开始打字 → 仍绝不抢焦点。"""
+    class FakeVP:
+        def __init__(self):
+            self.Value = "之前留下的残留"
+
+        def SetValue(self, _value):
+            # 模拟 ValuePattern 清空失败
+            return None
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP()
+            self.focus_calls = []
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def SetFocus(self):
+            self.focus_calls.append(1)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    wx_window.forget_popout_residue(777)
+    edit = FakeEdit()
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+    idle_values = iter([5000, 300, 300, 300])
+
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "新消息", [], "示例测试群", "",
+            cfg={"副屏常驻": False},
+            split_text=lambda _text: ["新消息"],
+            wait_text_landed=lambda _seg, _t: True,
+            post_enter_fn=lambda _h, _e: True,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: next(idle_values, 300),
+            foreground_fn=lambda _h: True,
+            draft_fn=lambda _e: False,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+        )
+    assert res["ok"] is False and res.get("defer") is True
+    assert edit.focus_calls == [] and edit.keys == []
+    assert edit.pattern.Value == "之前留下的残留"
+
+
+def test_wx_window_popout_read_none_does_not_lock_queue():
+    """独立子窗读不到 Value（None）时，门禁过后直接推进发送，不再无限 defer。"""
+    class FakeVP:
+        def __init__(self):
+            self.Value = None
+            self.written = None
+
+        def SetValue(self, value):
+            # 模拟控件：能写入但 UIA 始终读不回值（Value 保持 None）
+            self.written = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP()
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    wx_window.forget_popout_residue(777)
+    edit = FakeEdit()
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+    post_calls = []
+
+    def _post_enter(h, _ed):
+        post_calls.append(h)
+        return True
+
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 777, "title": "示例测试群",
+             "class_name": "mmui::ChatSingleWindow"},
+            "读不到也要推进", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            split_text=lambda _text: ["读不到也要推进"],
+            wait_text_landed=lambda _seg, _t: True,
+            post_enter_fn=_post_enter,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 5000,
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+        )
+    assert res["ok"] is True and not res.get("defer")
+    assert post_calls == [777]
+    assert edit.keys == []
+    assert edit.pattern.written == "读不到也要推进"
+    assert wx_window.popout_self_residue(777) == ""
 
 
 if __name__ == "__main__":

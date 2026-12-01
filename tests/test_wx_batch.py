@@ -18,6 +18,8 @@ from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,
                      TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_COOLDOWN, TIER_MENTION,
                      BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC,
                      HOT_WINDOW_SEC, HOT_COOLDOWN_STREAK)
+from wx_window import (draft_has_content, draft_has_content_ignoring_image,  # noqa: E402
+                       should_defer_focus_action)
 
 T0 = 1795930000
 ROW_MASTER = {"t": T0, "谁": "主人A", "文": "把驱动装上", "at": False, "sid": "wxid_master"}
@@ -777,6 +779,60 @@ def test_readback_match_short_word_does_not_swallow_long_reply():
     assert wb._回读同文("今晚八点老地方见，不见不散", "今晚八点") is False
     # 换行/空白规整后完全相等
     assert wb._回读同文("第一段\n\n第二段", "第一段 第二段") is True
+
+
+def test_image_placeholder_only_is_not_draft():
+    # 微信粘贴图片后输入框就是纯 U+FFFC 占位符，旧逻辑会误判成「主人补字」拦下回车
+    assert draft_has_content("\uFFFC") is True
+    assert draft_has_content_ignoring_image("\uFFFC") is False
+    assert draft_has_content_ignoring_image("\u200b\uFFFC \ufeff") is False
+    assert draft_has_content_ignoring_image("\uFFFC\uFFFC") is False
+    assert draft_has_content_ignoring_image(None) is False
+    assert draft_has_content_ignoring_image("") is False
+    assert draft_has_content_ignoring_image("   ") is False
+
+
+def test_image_placeholder_with_real_text_still_blocks():
+    # 主人真在图上补了字，必须继续拦截，绝不把主人的字和图片一起发出去
+    assert draft_has_content_ignoring_image("哈\uFFFC") is True
+    assert draft_has_content_ignoring_image("\uFFFC哈") is True
+    assert draft_has_content_ignoring_image("  \uFFFC \n 补一句") is True
+    # placeholder 词照旧忽略，不算草稿
+    assert draft_has_content_ignoring_image("输入消息") is False
+
+
+def test_focus_guard_ignores_own_paste_idle_reset():
+    # 后台独立子窗刚执行 Ctrl+V：系统 idle 被桥自己重置到 ~850ms，
+    # 不能因 fg_is_target=False 就误判成「主人在 875ms 内键鼠活动」。
+    assert should_defer_focus_action(
+        False, 850, False, typing_threshold_ms=4000,
+        since_local_key_ms=860)[0] is False
+    # 子窗在前台时旧的自身发送宽限照旧生效
+    assert should_defer_focus_action(
+        False, 500, True, typing_threshold_ms=4000,
+        since_self_send_ms=1000)[0] is False
+    # 没有本地按键记录时仍按原逻辑延后
+    assert should_defer_focus_action(
+        False, 875, False, typing_threshold_ms=4000)[0] is True
+
+
+def test_focus_guard_still_blocks_new_user_input_after_key():
+    # 主人在 Ctrl+V 之后又敲了键：idle 明显小于按键时刻 → 严格延后
+    assert should_defer_focus_action(
+        False, 200, False, typing_threshold_ms=4000,
+        since_local_key_ms=900)[0] is True
+    # 输入法正在组合同样严格延后
+    assert should_defer_focus_action(
+        True, 850, False, typing_threshold_ms=4000,
+        since_local_key_ms=860)[0] is True
+    # 按键早已超出 2500ms 宽限，不再豁免
+    assert should_defer_focus_action(
+        False, 3000, False, typing_threshold_ms=4000,
+        since_local_key_ms=3000)[0] is True
+    # idle 远大于按键时刻，说明这次「本地按键」并没有重置 idle（陈旧标记）→ 延后
+    assert should_defer_focus_action(
+        False, 3000, False, typing_threshold_ms=4000,
+        since_local_key_ms=100)[0] is True
 
 
 if __name__ == "__main__":

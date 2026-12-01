@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 import types
 import unicodedata
@@ -58,7 +59,13 @@ __all__ = [
     "detect_ime_active",
     "has_typing_activity",
     "should_defer_fastpath",
+    "should_defer_focus_action",
     "draft_has_content",
+    "draft_has_content_ignoring_image",
+    "describe_draft_value",
+    "remember_popout_residue",
+    "popout_self_residue",
+    "forget_popout_residue",
     "foreground_is_popout",
     "popout_has_draft",
     "window_belongs_to_wechat",
@@ -112,8 +119,16 @@ _IME_STATUS_HINTS = (
 _DRAFT_PLACEHOLDERS = frozenset({
     "输入消息", "输入", "发消息", "发送消息", "按住鼠标 语音输入文字",
 })
+# 零宽 / 格式控制字符：既不算草稿正文，也要在脱敏摘要里单独计数
+_DRAFT_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\ufeff\u2060]")
 # 独立子窗只是停在前台、主人已停手多久后可以直接放行（不再死等 180 秒）
 _POPOUT_FG_IDLE_MS = 2000.0
+# 桥自己写进独立子窗、但没能确认发出的残留。跨调用记住它，下一轮才能
+# 精确识别「这是自己的残字」并安全清掉，而不是当成主人草稿把队列锁死。
+_SELF_RESIDUE_TTL = 600.0
+_SELF_RESIDUE_MAX = 32
+_SELF_RESIDUE = {}
+_SELF_RESIDUE_LOCK = threading.Lock()
 # 候选 / 组字悬浮窗的合理尺寸上限：普通应用窗口 / 全屏一律排除
 _IME_MAX_WIDTH = 1200
 _IME_MAX_HEIGHT = 800
@@ -611,17 +626,20 @@ def has_typing_activity(idle_ms, ime_active, threshold_ms=4000):
 def should_defer_fastpath(ime_active, idle_ms, fg_is_wechat,
                           fast_idle_ms=1500, wechat_idle_ms=4000,
                           since_self_send_ms=None, self_send_grace_ms=2500,
-                          draft_active=False):
+                          draft_active=False, fg_is_target=None):
     """纯函数：快通道是否应让路（H1）。
 
     规则：
       1. IME 正在组合/选词 → 立刻延后；
       2. 前台是微信且 idle < 4000ms → 延后（主人正在微信里活动）；
          但若距桥自己上一次真正发出内容 < 2500ms、目标子窗无草稿且 IME
-         未激活，则 idle 很可能是桥自己发送时被重置的，不当作主人在打字；
-      3. 前台是其他程序且 idle < 1500ms → 延后（只防连续猛打字的短间隙，
-         刷网页/看视频动鼠标的停顿通常 > 1.5s，不会卡满 180 秒）。
-         这一条不受自身发送宽限影响：主人在别的窗口持续打字仍要保护。
+         未激活，则 idle 很可能是桥自己发送时被重置的，不当作主人在打字。
+         ``fg_is_target`` 显式给 False（主人在微信主窗、目标子窗在后台）时
+         不享受这个宽限 —— 否则主人在主窗慢慢打字会被误当成自身 idle。
+      3. 前台是其他程序且 idle < fast_idle_ms → 延后。bridge 默认把
+         fast_idle_ms 设成 4000ms：中文输入/思考时 2~3 秒的停顿很常见，
+         旧的 1500ms 会在主人打字中途放行并抢走焦点。这一条不受自身发送
+         宽限影响：主人在别的窗口持续打字仍要保护。
     """
     if ime_active:
         return True, "输入法正在组合/选词"
@@ -639,7 +657,8 @@ def should_defer_fastpath(ime_active, idle_ms, fg_is_wechat,
         wechat = 4000.0
     if fg_is_wechat and idle < wechat:
         in_grace = False
-        if since_self_send_ms is not None and not draft_active:
+        if (since_self_send_ms is not None and not draft_active
+                and fg_is_target is not False):
             try:
                 since = float(since_self_send_ms)
                 grace_ms = max(0.0, float(self_send_grace_ms))
@@ -654,6 +673,66 @@ def should_defer_fastpath(ime_active, idle_ms, fg_is_wechat,
     return False, ""
 
 
+def should_defer_focus_action(ime_active, idle_ms, fg_is_target,
+                              typing_threshold_ms=4000,
+                              since_self_send_ms=None,
+                              self_send_grace_ms=2500,
+                              since_local_key_ms=None):
+    """纯函数：任何会 ``SetFocus`` / ``SendKeys`` / 置前窗口的动作是否该停手。
+
+    这是抢焦点前的最后一道复检，独立于“写值门禁”。规则：
+      1. 输入法正在组合/选词 → 延后；
+      2. idle 未达到 typing_threshold_ms → 延后。中文输入/思考停顿很容易
+         超过 1.5~2 秒，只有目标子窗在前台且确认是桥自己刚操作重置的 idle
+         （``since_self_send_ms`` 在宽限内）才放行；
+      3. 宽限只对「目标子窗在前台」生效：主人在主窗或别的程序里打字时，
+         idle 是真实用户活动，绝不能被自身发送宽限吞掉。
+      4. ``since_local_key_ms`` 是本次调用内**桥自己刚按下的键**（毫秒）。
+         独立子窗常驻后台时 ``SendKeys`` 也会重置系统 idle；此时 fg_is_target
+         为假，不能套用第 3 条的宽限，否则每次发图都会把自己的 Ctrl+V 误判成
+         「主人 875ms 内仍在打字」无限延后。这里只在 idle 与按键时刻基本重合
+         （差 <= 150ms，说明最后一次键鼠输入就是这次按键）且按键仍在宽限内时
+         豁免；主人在按键之后又敲了键会让 idle 明显小于 since_local_key_ms，
+         仍然严格延后；idle 明显大于按键时刻（说明按键没重置 idle）也不豁免。
+    """
+    if ime_active:
+        return True, "输入法正在组合/选词"
+    try:
+        idle = float(idle_ms)
+    except Exception:
+        return True, "读不到键鼠空闲时间，按仍在打字处理"
+    try:
+        threshold = max(0.0, float(typing_threshold_ms))
+    except (TypeError, ValueError):
+        threshold = 4000.0
+    if idle >= threshold:
+        return False, ""
+    try:
+        grace_ms = max(0.0, float(self_send_grace_ms))
+    except (TypeError, ValueError):
+        grace_ms = 2500.0
+    in_grace = False
+    if fg_is_target and since_self_send_ms is not None:
+        try:
+            since = float(since_self_send_ms)
+        except (TypeError, ValueError):
+            since = -1.0
+        in_grace = 0.0 <= since < grace_ms
+    if not in_grace and since_local_key_ms is not None:
+        try:
+            since_key = float(since_local_key_ms)
+        except (TypeError, ValueError):
+            since_key = -1.0
+        if 0.0 <= since_key < grace_ms \
+                and (since_key - 150.0) <= idle <= (since_key + 300.0):
+            in_grace = True
+    if in_grace:
+        return False, ""
+    if fg_is_target:
+        return True, "目标子窗在前台，且主人 %dms 内仍有键鼠活动" % int(idle)
+    return True, "主人 %dms 内仍在键鼠活动，绝不抢焦点" % int(idle)
+
+
 def draft_has_content(value):
     """纯函数：输入框值是否算「真实草稿」。
 
@@ -662,12 +741,143 @@ def draft_has_content(value):
     if value is None:
         return False
     try:
-        text = re.sub(r"[\u200b-\u200f\ufeff\u2060]", "", str(value)).strip()
+        text = _DRAFT_ZERO_WIDTH_RE.sub("", str(value)).strip()
     except Exception:
         return False
     if not text:
         return False
     return text not in _DRAFT_PLACEHOLDERS
+
+
+def draft_has_content_ignoring_image(value):
+    """纯函数：剔除图片粘贴占位符 U+FFFC 后，输入框是否仍有「真实草稿」。
+
+    微信收到 Ctrl+V 图片后，会在 ValuePattern 里写入 U+FFFC（对象替换符）
+    代表这张待发图片。它既不是主人补的字，也不是文字草稿 —— 纯 U+FFFC
+    （含零宽/空白）必须放行回车，否则「图已粘进聊天框却永远发不出去」。
+    一旦用户在图片后面补了真实文字（如 ``哈\uFFFC``），剔除占位符后仍有
+    可见文字，依然按草稿拦截，绝不把主人的字连图一起发出去。
+    """
+    if value is None:
+        return False
+    try:
+        text = str(value).replace("\uFFFC", "")
+    except Exception:
+        return False
+    return draft_has_content(text)
+
+
+def _安全码点(ch):
+    """把单个字符转成 ``U+XXXX``；绝不回显字符本身。"""
+    try:
+        return "U+%04X" % ord(ch)
+    except Exception:
+        return "U+????"
+
+
+def describe_draft_value(value):
+    """纯函数：输入框值的脱敏摘要，绝不输出任何正文字符。
+
+    只报告总长度、非空白字符数、零宽字符数、首尾 Unicode 码点，以及
+    ``empty / blank / invisible / control / punct / text`` 粗分类，
+    供日志区分「真草稿」与隐藏字符 / 异常占位符。None 与异常都安全。
+    """
+    if value is None:
+        return "len=0, nonblank=0, zw=0, head=-, tail=-, kind=none"
+    try:
+        text = str(value)
+    except Exception:
+        return "len=?, nonblank=?, zw=?, head=-, tail=-, kind=unknown"
+    total = len(text)
+    zero_width = len(_DRAFT_ZERO_WIDTH_RE.findall(text))
+    visible = _DRAFT_ZERO_WIDTH_RE.sub("", text)
+    chars = [ch for ch in visible if not ch.isspace()]
+    nonblank = len(chars)
+    head = _安全码点(text[0]) if text else "-"
+    tail = _安全码点(text[-1]) if text else "-"
+    if not text:
+        kind = "empty"
+    elif not chars:
+        # 只剩空白 / 零宽字符：区分正常空框与异常隐藏占位符
+        kind = "blank" if not text.strip() else "invisible"
+    elif all(unicodedata.category(ch)[0] == "C" for ch in chars):
+        kind = "control"
+    elif all(unicodedata.category(ch)[0] in ("P", "S", "Z") for ch in chars):
+        kind = "punct"
+    else:
+        kind = "text"
+    return "len=%d, nonblank=%d, zw=%d, head=%s, tail=%s, kind=%s" % (
+        total, nonblank, zero_width, head, tail, kind)
+
+
+def remember_popout_residue(hwnd, text, now=None):
+    """记住「桥自己写进这个子窗、但尚不能确认发出」的原文。
+
+    只记精确原文，且带 TTL / 条数上限。下一轮 ``send_via_popout_window``
+    只有在输入框内容与它**逐字相等**时才允许清掉；一旦主人又补了字，
+    内容不再相等，就按主人草稿处理，绝不误清。
+    """
+    try:
+        key = int(hwnd or 0)
+    except Exception:
+        key = 0
+    try:
+        value = str(text or "")
+    except Exception:
+        value = ""
+    if not key or not value.strip():
+        if key:
+            forget_popout_residue(key)
+        return False
+    ts = time.time() if now is None else float(now)
+    with _SELF_RESIDUE_LOCK:
+        _SELF_RESIDUE[key] = {"text": value, "ts": ts}
+        # 只保留最近的若干条，避免长期运行内存里堆残留。
+        if len(_SELF_RESIDUE) > _SELF_RESIDUE_MAX:
+            for old_key, _ in sorted(
+                    _SELF_RESIDUE.items(),
+                    key=lambda kv: float((kv[1] or {}).get("ts") or 0))[
+                        :len(_SELF_RESIDUE) - _SELF_RESIDUE_MAX]:
+                _SELF_RESIDUE.pop(old_key, None)
+    return True
+
+
+def popout_self_residue(hwnd, now=None):
+    """取回本桥写在该子窗的残留原文；过期 / 没有 / 参数坏都返回 ""。"""
+    try:
+        key = int(hwnd or 0)
+    except Exception:
+        return ""
+    if not key:
+        return ""
+    ts = time.time() if now is None else float(now)
+    with _SELF_RESIDUE_LOCK:
+        entry = _SELF_RESIDUE.get(key)
+        if not entry:
+            return ""
+        try:
+            age = ts - float(entry.get("ts") or 0)
+        except Exception:
+            age = _SELF_RESIDUE_TTL + 1
+        if age < 0 or age > _SELF_RESIDUE_TTL:
+            _SELF_RESIDUE.pop(key, None)
+            return ""
+        try:
+            return str(entry.get("text") or "")
+        except Exception:
+            return ""
+
+
+def forget_popout_residue(hwnd):
+    """清掉某个子窗的自身残留记录（已发出去 / 已清空 / 已确认不是自己的）。"""
+    try:
+        key = int(hwnd or 0)
+    except Exception:
+        return False
+    if not key:
+        return False
+    with _SELF_RESIDUE_LOCK:
+        return _SELF_RESIDUE.pop(key, None) is not None
 
 
 def foreground_is_popout(hwnd, foreground=None):
@@ -1245,12 +1455,16 @@ def read_control_value(edit):
     return None
 
 
-def clear_popout_input(edit, allow_keyboard=True):
+def clear_popout_input(edit, allow_keyboard=True, guard=None):
     """把独立子窗输入框清空；读不到值/清不干净返回 False（宁可放弃也不发重）。
 
     读不到内容时绝不 Ctrl+A/Delete 硬清 —— 无法区分主人草稿和残留，
     直接放弃这一条更安全。``allow_keyboard=False`` 时只允许 ValuePattern
     清空，绝不 SetFocus / SendKeys（纯后台门禁专用）。
+
+    ``guard`` 只在需要键盘清空时调用：它必须返回 True 才允许 ``SetFocus``/
+    ``SendKeys``。抢焦点前再查一次 IME / idle，避免门禁通过后主人刚好开始
+    打字时又被键盘清空动作抢走焦点。
     """
     value = read_control_value(edit)
     if value is None:
@@ -1271,9 +1485,22 @@ def clear_popout_input(edit, allow_keyboard=True):
         return True
     if not allow_keyboard:
         return False
+    if guard is not None:
+        try:
+            if not guard():
+                return False
+        except Exception:
+            return False
     keyboard_cleared = False
     try:
         edit.SetFocus()
+        # SetFocus 之后、真正敲键之前再确认一次：这中间主人可能刚开始打字。
+        if guard is not None:
+            try:
+                if not guard():
+                    return False
+            except Exception:
+                return False
         edit.SendKeys("{Ctrl}a{Delete}", waitTime=0.05)
         keyboard_cleared = True
     except Exception:
@@ -1767,8 +1994,6 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         _self_grace = max(0.0, float(self_send_grace_ms))
     except (TypeError, ValueError):
         _since_self, _self_grace = None, 0.0
-    self_send_in_grace = (_since_self is not None
-                          and 0.0 <= _since_self < _self_grace)
     try:
         typing_threshold = float(
             typing_threshold_ms if typing_threshold_ms is not None
@@ -1885,64 +2110,256 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         result["说"] = why
         log("⏸ 独立子窗写入门禁命中（%s）：%s" % (kind, why))
 
-    # 本次调用里已经写入输入框的待发段原文（精确比对，绝不删空白误判）
-    _written = {"seg": ""}
+    # 本次调用里已经写入输入框的待发段原文（精确比对，绝不删空白误判）。
+    # 初始值先接上「上一次调用失败留下的自身残留」：跨调用也要认得自己的字，
+    # 否则下一轮会把它当主人草稿，导致队列 180 秒反复延后甚至整组丢弃。
+    try:
+        _written = {"seg": popout_self_residue(hwnd)}
+    except Exception:
+        _written = {"seg": ""}
+    # 本次调用自己刚刚按过键/切过焦点的时刻（单调时钟）。用于第二次回车等
+    # 后续动作：idle 会被自己的按键重置，不能因此误判「主人又开始打字」。
+    _local_self_action = {"at": None}
+
+    def _mark_local_action():
+        _local_self_action["at"] = time.monotonic()
+
+    def _send_keys_local(edit_ctrl, keys, wait_time=0.05):
+        """桥自己敲键，并在**按键完成后**记录时刻。
+
+        时刻必须贴近按键本身：``should_defer_focus_action`` 用「idle 与按键
+        时刻是否重合」来区分「自己按键造成的 idle 重置」和「主人随后的新
+        输入」，提前记录会把这段误差算成主人活动。
+        """
+        edit_ctrl.SendKeys(keys, waitTime=wait_time)
+        _mark_local_action()
+
+    def _since_self_now():
+        """外部传入的「距上次桥自发」与本次调用内自发动作取更近者（毫秒）。"""
+        candidates = []
+        if _since_self is not None:
+            candidates.append(float(_since_self))
+        if _local_self_action["at"] is not None:
+            candidates.append(
+                max(0.0, (time.monotonic() - _local_self_action["at"]) * 1000.0))
+        return min(candidates) if candidates else None
+
+    def _forget_own_residue():
+        _written["seg"] = ""
+        try:
+            forget_popout_residue(hwnd)
+        except Exception:
+            pass
+
+    def _forget_own_residue_if_clean(edit_ctrl):
+        """只有在输入框确实空了/只剩 placeholder 时才忘掉自身残留。
+
+        查库确认发送成功时，UI 可能还来不及清空；此时保留 ``_written``，
+        下一段/下一轮才能把这段「已发但没清掉」的字安全清掉，而不是把它
+        误判成主人草稿。
+        """
+        try:
+            current = read_control_value(edit_ctrl)
+        except Exception:
+            return
+        if current is not None and not draft_has_content(current):
+            _forget_own_residue()
+
+    def _sync_own_residue(edit_ctrl):
+        """把「仍精确等于我们写入原文」的输入框内容登记为跨调用残留。
+
+        主人补过字（内容不再逐字相等）时绝不登记，避免下一轮误清主人草稿。
+        """
+        expected = _written["seg"]
+        if not expected:
+            return
+        try:
+            current = read_control_value(edit_ctrl)
+        except Exception:
+            current = None
+        if current is None:
+            return
+        if draft_has_content(current) and _norm(current) == _norm(expected):
+            # 存「输入框里实际读到的原文」，而不是写入前的 seg：微信可能把
+            # 换行/空白归一化，下一轮要用实际内容才能逐字认出来。
+            remember_popout_residue(hwnd, current)
+        elif not draft_has_content(current):
+            _forget_own_residue()
+
+    def _box_still_ours(edit_ctrl):
+        """输入框是否仍精确等于本次写入的原文（空框也算已发出）。"""
+        expected = _written["seg"]
+        if not expected:
+            return True
+        try:
+            current = read_control_value(edit_ctrl)
+        except Exception:
+            return False
+        if current is None:
+            return False
+        if not draft_has_content(current):
+            return True
+        return _norm(current) == _norm(expected)
+
+    def _try_clear_own_residue(edit_ctrl, background):
+        """只清「逐字等于自身残留」的内容；清不掉就登记，绝不碰主人草稿。"""
+        expected = _written["seg"]
+        if not expected:
+            return False
+        try:
+            current = read_control_value(edit_ctrl)
+        except Exception:
+            current = None
+        if current is None or current != expected:
+            return False
+        try:
+            cleared = clear_popout_input(
+                edit_ctrl, allow_keyboard=not background,
+                guard=None if background else (lambda: _focus_guard("清自身残留")))
+        except Exception:
+            cleared = False
+        finally:
+            # 键盘清空可能已经把焦点抢进子窗；无论清成没清成，立刻还回去。
+            if not background:
+                _restore_foreground_now()
+        if cleared:
+            _forget_own_residue()
+        else:
+            remember_popout_residue(hwnd, expected)
+        return bool(cleared)
+
+    def _focus_decision():
+        """抢焦点 / 置前 / 键盘动作前的联合复检，返回 ``(defer, kind, why)``。
+
+        独立子窗不是主人日常输入的地方；这里只守「IME / idle」这条源头门禁。
+        不再因为输入框里有字、主人补过字或读不到值而阻塞 —— 那些内容按残留
+        处理，门禁通过后由调用方安全清框/覆盖，避免队列被死草稿锁死。
+        """
+        active, ime_why = _ime_now()
+        if active:
+            return True, "ime", "输入法正在组合/选词（%s）" % (ime_why or "IME")
+        try:
+            fg_is_target = bool(fg_check(hwnd))
+        except Exception:
+            fg_is_target = False
+        idle = _idle_now()
+        threshold = max(_POPOUT_FG_IDLE_MS, float(typing_threshold or 0))
+        # 本次调用内桥自己刚按下的键（毫秒）；独立子窗在后台时 fg_is_target
+        # 为假，只能靠这个时刻证明「idle 是自己按键重置的」，不是主人在打字。
+        local_at = _local_self_action["at"]
+        since_local_key = None
+        if local_at is not None:
+            since_local_key = max(
+                0.0, (time.monotonic() - local_at) * 1000.0)
+        defer, why = should_defer_focus_action(
+            active, idle, fg_is_target,
+            typing_threshold_ms=threshold,
+            since_self_send_ms=_since_self_now(),
+            self_send_grace_ms=_self_grace,
+            since_local_key_ms=since_local_key,
+        )
+        if defer:
+            return True, "typing", why
+        return False, "", ""
+
+    def _focus_guard(label):
+        defer, kind, why = _focus_decision()
+        if not defer:
+            return True
+        _set_defer(kind, "%s前复检未通过：%s，延后发送" % (label, why))
+        return False
+
+    # `_focus_decision` 需要拿到当前 edit；在找到控件前保持空引用。
+    edit_ctrl_ref = [None]
+
+    def _clear_popout_residue_for_send(edit_ctrl, background):
+        """门禁已通过后清独立子窗残留；清不干净也不阻塞，交给 SetValue 覆盖。
+
+        独立子窗不是主人日常输入区，框里的字通常就是之前抢焦点/写入失败留下的。
+        纯后台只允许 ValuePattern；非纯后台才允许键盘清空，但键盘清空前仍过
+        ``_focus_guard``（IME/idle），因此不会在主人打字时抢焦点。
+        """
+        current = read_control_value(edit_ctrl)
+        if current is not None and not draft_has_content(current):
+            _forget_own_residue()
+            return True
+        cleared = False
+        try:
+            cleared = clear_popout_input(
+                edit_ctrl, allow_keyboard=not background,
+                guard=None if background else (lambda: _focus_guard("清子窗残留")))
+        except Exception:
+            cleared = False
+        finally:
+            if not background:
+                _restore_foreground_now()
+        if not cleared:
+            # 读不到 Value 时 clear_popout_input 会直接返回 False；这里再试一次
+            # 纯 ValuePattern 清空，仍失败也不 defer，后续 SetValue 会覆盖。
+            try:
+                pattern = edit_ctrl.GetValuePattern()
+                if pattern is not None:
+                    pattern.SetValue("")
+            except Exception:
+                pass
+            try:
+                now = read_control_value(edit_ctrl)
+                if now is not None and not draft_has_content(now):
+                    cleared = True
+            except Exception:
+                pass
+        if cleared:
+            _forget_own_residue()
+            log("🧹 独立子窗残留已清空，继续发送")
+        else:
+            log("ℹ 独立子窗有读不到/清不掉的残留，已过 IME/idle 门禁，继续写入覆盖")
+        return bool(cleared)
 
     def _background_guard(edit_ctrl, background):
         """写入前检查；命中返回 (kind, 说明)，否则 None。
 
-        纯后台模式额外检查「目标子窗正在前台」；但「在前台」本身不再等于
-        「主人正在打字」——还要同时命中输入法组合、真草稿、或 2 秒内仍有
-        键鼠活动才延后。只是停在前台（或刚被微信自己顶到前台）且主人已
-        停手 >= 2 秒时直接放行，避免白等 180 秒。
-
-        草稿与输入法组合无论哪种模式都绝不覆盖写入。只有输入框内容精确
-        等于「本次已写入待发段原文」时才视为自身残留，允许清掉后重写；
-        读不到内容时一律不冒险写入。
+        独立子窗只保留「输入法组合 / 键鼠 idle」这条源头门禁：
+          * 主人正在打字/选词 → 延后，绝不抢焦点；
+          * 门禁通过后，框里有字（自身残留、残留+补字、甚至读不到值）都按
+            残留处理，安全清框或直接覆盖，不再把队列卡在「主人草稿」上；
+          * 主窗的草稿保护不在这里，仍由 ``wechat_bridge._主窗有主人草稿`` 负责。
         """
-        fg_is_target = False
-        if background:
-            try:
-                fg_is_target = bool(fg_check(hwnd))
-            except Exception:
-                fg_is_target = False
         try:
-            has_draft = bool(draft_check(edit_ctrl))
+            fg_is_target = bool(fg_check(hwnd))
         except Exception:
-            has_draft = False
-        current = read_control_value(edit_ctrl)
-        if current is None:
-            return "typing", "读不到输入框内容，无法确认是否主人草稿，绝不冒险写入"
-        if has_draft or draft_has_content(current):
-            if bool(_written["seg"]) and current == _written["seg"]:
-                # 只清「本次确实由我们写入」的原文残留，绝不用删空白的 _norm。
-                # 纯后台模式只允许 ValuePattern 清空，绝不 SetFocus/SendKeys。
-                try:
-                    cleared = clear_popout_input(
-                        edit_ctrl, allow_keyboard=not background)
-                except Exception:
-                    cleared = False
-                if not cleared:
-                    if background:
-                        return "typing", "纯后台清理自身残留失败，延后发送"
-            else:
-                return "typing", "输入框已有非空草稿，绝不覆盖写入，延后发送"
+            fg_is_target = False
         active, why = _ime_now()
         if active:
             return "ime", "输入法正在组合/选词（%s），绝不写入，延后发送" % (why or "IME")
-        if fg_is_target:
-            idle = _idle_now()
-            if idle < _POPOUT_FG_IDLE_MS:
-                if self_send_in_grace:
-                    log("▶ 目标独立子窗在前台，idle=%dms，但距桥自发 %.0fms 在 %.0fms "
-                        "宽限内，按自身发送处理直接放行"
-                        % (idle, _since_self, _self_grace))
-                else:
-                    return "typing", (
-                        "目标独立子窗在前台，且主人 %dms 内仍有键鼠活动，延后发送" % idle)
-            else:
-                log("▶ 目标独立子窗在前台，但 idle=%dms >= %.0fms 且无草稿/IME，直接放行"
-                    % (idle, _POPOUT_FG_IDLE_MS))
+        idle = _idle_now()
+        threshold = max(_POPOUT_FG_IDLE_MS, float(typing_threshold or 0))
+        defer, why2 = should_defer_focus_action(
+            active, idle, fg_is_target,
+            typing_threshold_ms=threshold,
+            since_self_send_ms=_since_self_now(),
+            self_send_grace_ms=_self_grace,
+        )
+        if defer:
+            return "typing", "%s，延后发送" % why2
+        # 门禁已过：输入框里有字/读不到值都不再是阻塞条件，清掉或覆盖后继续。
+        current = read_control_value(edit_ctrl)
+        if current is None:
+            log("ℹ 独立子窗读不到输入框内容，已过 IME/idle 门禁，尝试清框/继续写入")
+            _clear_popout_residue_for_send(edit_ctrl, background)
+        elif draft_has_content(current):
+            log("🧹 独立子窗发现残留（%s），已过 IME/idle 门禁，安全清框后继续"
+                % describe_draft_value(current))
+            _clear_popout_residue_for_send(edit_ctrl, background)
+        else:
+            _forget_own_residue()
+        # 非纯后台路径若需要键盘清框，清框前的 _focus_guard 可能刚发现主人
+        # 又开始打字；这种情况下必须立刻停手，不能因为“不想卡队列”就硬写。
+        if result.get("defer"):
+            return (str(result.get("defer_kind") or "typing"),
+                    str(result.get("说") or "焦点复检未通过"))
+        if fg_is_target and idle < threshold:
+            log("▶ 目标独立子窗在前台，idle=%dms 在自身发送宽限内且无 IME，直接放行"
+                % idle)
         return None
 
     try:
@@ -1973,6 +2390,15 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         if edit is None:
             result["说"] = "找不到 chat_input_field"
             return result
+        edit_ctrl_ref[0] = edit
+        # 上一轮登记过自身残留、但输入框现在已经空了（主人清掉 / 微信吃掉）：
+        # 这条记录就不再有效，免得下一轮误伤。
+        try:
+            _cur0 = read_control_value(edit)
+            if _cur0 is not None and not draft_has_content(_cur0):
+                _forget_own_residue()
+        except Exception:
+            pass
         try:
             title = str(win32gui.GetWindowText(hwnd) or "")
         except Exception:
@@ -2012,6 +2438,9 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 """
                 try:
                     if wait_text_landed(seg, timeout):
+                        # 查库命中只说明消息已落库，输入框可能还没清空；
+                        # 只有真的空了才忘掉自身残留，否则留给下一段安全清掉。
+                        _forget_own_residue_if_clean(edit)
                         return True
                 except Exception:
                     pass
@@ -2023,7 +2452,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     cur_after = None
                 if cur_after is not None and not draft_has_content(cur_after):
                     log("ℹ 输入框已清空，按微信已发出处理（跳过回退防重发）")
-                    _written["seg"] = ""
+                    _forget_own_residue()
                     return True
                 return False
 
@@ -2035,60 +2464,91 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 return False
             # 1) UIA ValuePattern：不碰剪贴板、不动鼠标
             value_ok = False
+            unreadable_written = False
             try:
                 pattern = edit.GetValuePattern()
                 if pattern is not None:
                     pattern.SetValue(seg)
                     sleep(0.12)
+                    # 微信收到 SetValue 后可能自己把子窗顶到前台：立刻把焦点
+                    # 还给主人原窗口，后续 PostMessage 回车不依赖前台。
+                    _restore_foreground_now()
                     value = read_control_value(edit)
-                    if value is not None and _norm(value) == _norm(seg):
+                    if value is None:
+                        # 读不到回读不等于没写进去。已过 IME/idle 门禁且不阻塞，
+                        # 按「已写入」尝试后台回车；仍以查库结果为准。
+                        unreadable_written = True
+                        _written["seg"] = seg
+                        log("ℹ 独立子窗读不到回读值，按已写入尝试后台回车（不因此 defer）")
+                    elif _norm(value) == _norm(seg):
                         value_ok = True
                         _written["seg"] = seg
             except Exception as exc:
                 log("独立子窗 ValuePattern 不可用（转粘贴）：%r" % (exc,))
-            if value_ok:
+            if value_ok or unreadable_written:
+                if value_ok and not _box_still_ours(edit):
+                    _sync_own_residue(edit)
+                    _set_defer("typing", "写入后输入框内容已变化，先清残留再重试")
+                    return False
                 # 1a) 先试纯后台 PostMessage 回车（完全不抢焦点）：必须输入框明确清空且库里确认才算成
                 bg_sent = False
                 try:
                     if post_enter_fn(hwnd, edit):
                         sleep(0.25)
-                        if _confirm_after_enter(1.5):
+                        # SetValue/PostMessage 可能让微信自己把子窗顶到前台：
+                        # 立刻还焦点，不等查库确认（最长 1.5 秒，主人会在这段时间里被抢字）。
+                        _restore_foreground_now()
+                        if _confirm_after_enter(1.5, text_was_in_box=value_ok):
                             log("✨ 独立子窗纯后台回车已发（零抢焦点）")
                             bg_sent = True
                 except Exception:
                     bg_sent = False
+                finally:
+                    if not allow_focus_fallback:
+                        _restore_foreground_now()
                 if bg_sent:
                     return True
                 if not allow_focus_fallback:
-                    # 纯后台模式下绝不触碰 SetFocus / SendKeys / 剪贴板，尝试清掉残留并交回上层等空闲
-                    try:
-                        p_clr = edit.GetValuePattern()
-                        if p_clr is not None:
-                            p_clr.SetValue("")
-                    except Exception:
-                        pass
+                    # 纯后台模式下绝不触碰 SetFocus / SendKeys / 剪贴板。
+                    # 清残留只允许 ValuePattern；清不掉就登记为自身残留，下一轮再认。
+                    if not _try_clear_own_residue(edit, background=True):
+                        _sync_own_residue(edit)
                     result["need_focus"] = True
                     return False
-                # 1b) 后台消息未被 Qt 吃下：改走 SendKeys 回车，并在 80ms 后极速归还前台焦点
+                # 1b) 后台消息未被 Qt 吃下：改走 SendKeys 回车，并在 80ms 后极速归还前台焦点。
+                #     按键前必须重新过 IME/idle/内容复检：门禁通过后主人可能刚开始打字。
+                if not _focus_guard("SendKeys 回车"):
+                    _try_clear_own_residue(edit, background=True)
+                    return False
                 try:
-                    edit.SendKeys("{Enter}", waitTime=0.05)
+                    _send_keys_local(edit, "{Enter}")
                     sleep(0.08)
                 except Exception as exc:
                     log("独立子窗回车失败：%r" % (exc,))
                 finally:
                     _restore_foreground_now()
-                if _confirm_after_enter(5.0):
+                if _confirm_after_enter(5.0, text_was_in_box=value_ok):
                     return True
                 if already_sent(seg, 60) or segment_sent(seg):
+                    _forget_own_residue_if_clean(edit)
                     return True
+                # 补第二次回车前确认框里仍是我们的原文：主人补过字就绝不按回车，
+                # 否则会把主人的字跟这条一起发出去。
+                if not _box_still_ours(edit):
+                    _sync_own_residue(edit)
+                    _set_defer("typing", "补回车前输入框内容已变化（主人补字），延后发送")
+                    return False
+                if not _focus_guard("补回车"):
+                    _try_clear_own_residue(edit, background=True)
+                    return False
                 try:
-                    edit.SendKeys("{Enter}", waitTime=0.05)
+                    _send_keys_local(edit, "{Enter}")
                     sleep(0.08)
                 except Exception:
                     pass
                 finally:
                     _restore_foreground_now()
-                if _confirm_after_enter(3.0):
+                if _confirm_after_enter(3.0, text_was_in_box=value_ok):
                     return True
             if not allow_focus_fallback:
                 result["need_focus"] = True
@@ -2099,8 +2559,10 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             if guarded:
                 _set_defer(*guarded)
                 return False
-            if not clear_popout_input(edit):
-                log("⚠ 独立子窗输入框清不空，放弃这条以免发重")
+            if not clear_popout_input(
+                    edit, guard=lambda: _focus_guard("清框粘贴")):
+                if not result.get("defer"):
+                    log("⚠ 独立子窗输入框清不空，放弃这条以免发重")
                 return False
             try:
                 with clipboard_guard():
@@ -2111,35 +2573,51 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     _written["seg"] = seg
                     # 先单独粘贴并回读：确认非空 seg 真的进了输入框，回车后
                     # 的空框才算「微信吃掉了」，避免粘贴失败被误判为已发送。
-                    edit.SendKeys("{Ctrl}v", waitTime=0.05)
+                    if not _focus_guard("粘贴"):
+                        _sync_own_residue(edit)
+                        return False
+                    _send_keys_local(edit, "{Ctrl}v")
                     # 等微信读完剪贴板再恢复主人的文本，免得粘成空
                     sleep(0.3)
+                    _restore_foreground_now()
                     try:
                         pasted = read_control_value(edit)
                     except Exception:
                         pasted = None
                     text_was_in_box = (
                         pasted is not None and _norm(pasted) == _norm(seg))
-                    edit.SendKeys("{Enter}", waitTime=0.05)
+                    if not _focus_guard("粘贴后回车"):
+                        _sync_own_residue(edit)
+                        return False
+                    _send_keys_local(edit, "{Enter}")
                     sleep(0.35)
             except Exception as exc:
                 log("✗ 独立子窗粘贴发送异常：%r" % (exc,))
+                _sync_own_residue(edit)
                 return False
             finally:
                 _restore_foreground_now()
             if _confirm_after_enter(6.0, text_was_in_box):
-                _written["seg"] = ""
+                _forget_own_residue_if_clean(edit)
                 return True
+            if not _box_still_ours(edit):
+                _sync_own_residue(edit)
+                _set_defer("typing", "补回车前输入框内容已变化（主人补字），延后发送")
+                return False
+            if not _focus_guard("粘贴后补回车"):
+                _try_clear_own_residue(edit, background=True)
+                return False
             try:
-                edit.SendKeys("{Enter}", waitTime=0.05)
+                _send_keys_local(edit, "{Enter}")
                 sleep(0.08)
             except Exception:
                 pass
             finally:
                 _restore_foreground_now()
             if _confirm_after_enter(3.0, text_was_in_box):
-                _written["seg"] = ""
+                _forget_own_residue_if_clean(edit)
                 return True
+            _sync_own_residue(edit)
             return False
 
         if text:
@@ -2187,13 +2665,30 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                         result["说"] = "图放剪贴板失败"
                         return result
                     sleep(0.1)
+                    # 发图必须真实聚焦子窗：聚焦前重新过 IME/idle 联合门禁，
+                    # 主人刚开始打字就延后，绝不把焦点抢进子窗。
+                    if not _focus_guard("发图聚焦"):
+                        return result
                     try:
                         edit.SetFocus()
                     except Exception:
                         pass
-                    edit.SendKeys("{Ctrl}v", waitTime=0.05)
+                    _send_keys_local(edit, "{Ctrl}v")
                     sleep(0.8)
-                    edit.SendKeys("{Enter}", waitTime=0.05)
+                    _restore_foreground_now()
+                    try:
+                        _cur_img = read_control_value(edit)
+                    except Exception:
+                        _cur_img = None
+                    # 粘贴图片后微信用 U+FFFC 占位；只有剔除该占位符后仍有
+                    # 真实文字，才说明主人刚补了草稿，此时绝不能按回车把主人
+                    # 的字和图片一起发出去（纯占位符不算草稿，必须放行发送）。
+                    if _cur_img is not None and draft_has_content_ignoring_image(_cur_img):
+                        _set_defer("typing", "发图后输入框出现文字（可能主人补字），延后发送")
+                        return result
+                    if not _focus_guard("发图回车"):
+                        return result
+                    _send_keys_local(edit, "{Enter}")
                     sleep(0.08)
             except Exception as exc:
                 log("✗ 独立子窗发图异常：%r" % (exc,))
@@ -2228,6 +2723,13 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         result["说"] = repr(exc)
         return result
     finally:
+        # 失败/中断路径统一登记「仍精确等于自身写入原文」的残留，下一轮才认得出，
+        # 不会把它当主人草稿把队列锁死。主人补过字的内容绝不登记。
+        try:
+            if edit_ctrl_ref[0] is not None:
+                _sync_own_residue(edit_ctrl_ref[0])
+        except Exception:
+            pass
         for path in temp_images + prepared_images:
             try:
                 os.unlink(path)

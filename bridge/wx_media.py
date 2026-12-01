@@ -48,6 +48,9 @@ __all__ = [
     "parse_system_event",
     "parse_voice_meta",
     "parse_emoji_attrs",
+    "sticker_ref_id",
+    "sticker_ref_marker",
+    "append_sticker_ref",
     "is_allowed_sticker_url",
     "fetch_sticker_bytes",
     "transcribe_voice",
@@ -1370,6 +1373,53 @@ def parse_emoji_attrs(raw):
         if not value.lower().startswith(("http://", "https://")):
             out[name] = ""
     return out
+
+
+_STICKER_REF_RE = re.compile(r"^[0-9a-f]{8}$", re.I)
+
+
+def sticker_ref_id(value):
+    """给一张表情包生成 8 位十六进制短引用（纯函数，不碰磁盘）。
+
+    优先用微信表情 XML 里的 32 位 md5 前 8 位；没有 md5 时退回
+    “规范化绝对路径的 sha1 前 8 位”。同一个文件每次得到同一个引用，
+    桥接重启、宿主换会话都不会漂。空值 / 非法值返回空串，绝不生成
+    ``[表情包#]`` 这种空引用。
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if _EMOJI_MD5_RE.match(raw):
+        return raw[:8].lower()
+    try:
+        stem = os.path.splitext(os.path.basename(raw))[0]
+    except Exception:
+        stem = ""
+    # 落盘文件名就是 md5：缓存命中 / 重启后也能从路径反推出稳定短号。
+    if _EMOJI_MD5_RE.match(stem or ""):
+        return stem[:8].lower()
+    try:
+        canonical = os.path.normcase(os.path.abspath(raw))
+    except Exception:
+        canonical = raw
+    return hashlib.sha1(canonical.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def sticker_ref_marker(handle):
+    """把短号包成模型可见的引用标记 ``[表情包#a1b2c3d4]``；非法短号返回空串。"""
+    h = str(handle or "").strip().lower().lstrip("#＃")
+    return "[表情包#%s]" % h if _STICKER_REF_RE.match(h) else ""
+
+
+def append_sticker_ref(text, handle):
+    """在正文末尾补一个表情包短引用标记；已有同一个标记则不重复追加。"""
+    body = str(text or "").rstrip()
+    marker = sticker_ref_marker(handle)
+    if not marker:
+        return body
+    if marker in body:
+        return body
+    return (body + (" " if body else "") + marker).strip()
 
 
 def _audio_endpoint(base: str) -> str:
