@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BRIDGE = os.path.abspath(os.path.join(HERE, "..", "bridge"))
 sys.path.insert(0, BRIDGE)
 
-from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user, is_placeholder_chat_title, pick_chat_title  # noqa: E402
+from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user, is_placeholder_chat_title, pick_chat_title, resolve_mention_aliases, build_self_names  # noqa: E402
 from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,  # noqa: E402
                      backoff_label, pacing_summary, TIER_FIXED, TIER_NORMAL,
                      TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_COOLDOWN, TIER_MENTION,
@@ -41,6 +41,24 @@ ROW_CAT_AT = {"t": T0 + 20, "谁": "群友甲", "文": "@小鲸鱼 你说呢", "
 
 def is_master(sid, name):
     return sid == "wxid_master"
+
+
+def test_resolve_mention_aliases_merges_config_and_cli():
+    assert resolve_mention_aliases(
+        ["小助手", " 旺财 ", "小助手"], ["老板", "旺财"]) == ["小助手", "旺财", "老板"]
+    assert resolve_mention_aliases("小助手, 旺财，老板\n小助手") == ["小助手", "旺财", "老板"]
+    assert resolve_mention_aliases(None, "") == []
+    assert resolve_mention_aliases("", ["  ", "老板", "老板"]) == ["老板"]
+
+
+def test_build_self_names_dedup_and_no_hardcoded_product_name():
+    assert build_self_names(["小助手", "小助手"], "本机昵称", "本机昵称") == [
+        "小助手", "本机昵称", "自己"]
+    assert build_self_names([], "", "") == ["自己"]
+    assert build_self_names(None, "  ", None) == ["自己"]
+    names = build_self_names(["小助手"], "昵称", "备注")
+    assert "小鲸鱼" not in names
+    assert "大肥鱼" not in names
 
 
 def test_split_pure_master():

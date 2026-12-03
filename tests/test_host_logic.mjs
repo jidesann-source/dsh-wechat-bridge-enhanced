@@ -108,6 +108,7 @@ const 默认配置 = {
   日记目录: '',
   主人: [],
   主人显示名: '',
+  点名触发词: [],
   屏蔽: ['微信运动', '微信团队'],
   黑名单: {},
   群回复间隔秒: 30,
@@ -178,6 +179,36 @@ test('normalizeConfig：已知键不会把未知键带丢（保存设置的核�
   const got = normalizeConfig(原, 默认配置)
   assert.deepEqual(got.批量群, ['示例群A', '示例群B'])
   assert.equal(got.自定义, 42)
+})
+
+test('normalizeConfig：点名触发词支持数组/中英文逗号，空值回空数组并限量', () => {
+  assert.deepEqual(
+    normalizeConfig({ 点名触发词: [' 小助手 ', '', '旺财', '小助手'] }, 默认配置).点名触发词,
+    ['小助手', '旺财'],
+  )
+  assert.deepEqual(
+    normalizeConfig({ 点名触发词: '小助手, 旺财，老板\n小助手' }, 默认配置).点名触发词,
+    ['小助手', '旺财', '老板'],
+  )
+  assert.deepEqual(normalizeConfig({}, 默认配置).点名触发词, [])
+  for (const 空 of [null, undefined, '', [], '  ']) {
+    assert.deepEqual(normalizeConfig({ 点名触发词: 空 }, 默认配置).点名触发词, [], JSON.stringify(空))
+  }
+  const 超长 = 'x'.repeat(50)
+  assert.equal(
+    normalizeConfig({ 点名触发词: [超长] }, 默认配置).点名触发词[0].length,
+    40,
+  )
+  const 一堆 = Array.from({ length: 60 }, (_, i) => `n${i}`)
+  const 截断 = normalizeConfig({ 点名触发词: 一堆 }, 默认配置).点名触发词
+  assert.equal(截断.length, 50)
+  assert.equal(截断[0], 'n0')
+})
+
+test('normalizeConfig：未知键不会被点名触发词归一化带走', () => {
+  const got = normalizeConfig({ 点名触发词: ['小助手'], 未来字段: { 开: true } }, 默认配置)
+  assert.deepEqual(got.点名触发词, ['小助手'])
+  assert.deepEqual(got.未来字段, { 开: true })
 })
 
 test('normalizeConfig：补齐 批量群 / 表情标记 / 群过期秒 / 上线撒娇三件套', () => {

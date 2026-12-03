@@ -1032,15 +1032,15 @@ def _split_pat_text(text):
 
 def _pat_at_me(text: str, target: str = "", self_names=None, self_wxids=None,
                from_wxid="", patted_name="", from_name="") -> bool:
-    """拍一拍是否拍到了自己 / 小鲸鱼。
+    """拍一拍是否拍到了自己 / 本机昵称。
 
     - 先用 wxid 做确定性判定：本机 wxid 命中才算；明确非本机 wxid 直接排除，
       群里第三人昵称恰好同名也不会误判。
     - `self_names` 只比对「被拍方」；`patted_name == "自己"` 只有本机拍自己才算。
-    - 纯文本无 wxid 时，允许「🐳小鲸鱼」这类装饰性自称（仅长度 >=2 的非泛化别名）。
+    - 纯文本无 wxid 时，允许「🐳某昵称」这类装饰性自称（仅长度 >=2 的非泛化别名）。
     """
     if self_names is None:
-        names = ["小鲸鱼", "自己"]
+        names = ["自己"]
     else:
         if isinstance(self_names, (str, bytes)):
             self_names = [self_names]
@@ -1085,7 +1085,7 @@ def _pat_at_me(text: str, target: str = "", self_names=None, self_wxids=None,
         return True
     if patted_name and patted_name in names:
         return True
-    # 纯文本无 wxid：允许「🐳小鲸鱼」这类装饰性本机昵称
+    # 纯文本无 wxid：允许「🐳某昵称」这类装饰性本机昵称
     if not target and not from_wxid and patted_name:
         for name in names:
             n = str(name or "").strip()

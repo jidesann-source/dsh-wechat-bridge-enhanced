@@ -34,6 +34,58 @@ CHAT_TITLE_PLACEHOLDERS = frozenset({
 })
 
 
+def _split_aliases(value):
+    """把 list / 逗号（中英文）/ 换行分隔的字符串洗成去空名字列表。"""
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)):
+        values = [value]
+    else:
+        try:
+            values = list(value)
+        except TypeError:
+            values = [value]
+    out = []
+    for item in values:
+        for part in re.split(r"[,，\n\r]+", str(item or "")):
+            name = part.strip()
+            if name:
+                out.append(name)
+    return out
+
+
+def resolve_mention_aliases(cfg_aliases, cli_aliases=None):
+    """合并「点名触发词」配置与 CLI --aliases：去重、去空、保留顺序。
+
+    cfg_aliases 兼容 list 或逗号 / 中文逗号 / 换行分隔的字符串。
+    """
+    out = []
+    for name in _split_aliases(cfg_aliases) + _split_aliases(cli_aliases):
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def build_self_names(aliases, nick_name="", remark=""):
+    """拼出本机自称：触发词 + 当前微信昵称 + 备注 + 通用的「自己」。
+
+    不再内置任何产品向昵称；去重去空并保留首次出现顺序。
+    """
+    if isinstance(aliases, (str, bytes)):
+        values = [aliases]
+    else:
+        try:
+            values = list(aliases or [])
+        except TypeError:
+            values = []
+    out = []
+    for item in values + [nick_name, remark, "自己"]:
+        name = str(item or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
 def _clean_chat_title(text):
     """会话标题规范化：去首尾空白，再剥掉末尾的人数括号。"""
     s = str(text or "").strip()

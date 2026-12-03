@@ -52,7 +52,7 @@ from wx_batch import (plan_packages, batch_text, hint_for, strip_silence, image_
                      STREAK_MUTE_LIMIT, STREAK_MUTE_SEC, should_mute_streak,
                      append_mute_buffer, pop_mute_buffer, format_mute_recap,
                      chat_target_matches, is_placeholder_chat_title,
-                     match_popout_window)
+                     match_popout_window, resolve_mention_aliases, build_self_names)
 from wx_media import (
     RecentMessageCache, parse_appmsg_xml, format_card_content,
     download_media_thumb, parse_video_meta, analyze_local_video,
@@ -172,8 +172,10 @@ SEND_ENABLED = True
 SKIP_OLDER = 15.0
 POLL_SEC = 2.0
 # 群里只有被点名才转（正文里带这些词之一）。私聊不受这个限制。
+# ALIASES = 设置页「点名触发词」+ CLI --aliases（refresh_config 时合并）。
 ALIASES = []
-DEFAULT_ALIASES = "大肥鱼,鲸鲸,鲸鱼娘,鲸鱼,肥鱼,小鲸鱼"
+CLI_ALIASES = []
+DEFAULT_ALIASES = ""
 # 这些群走「攒一小段再一次交给它」的批量模式。配置里的 "批量群" 优先，
 # 没有这个键时用这里这份（设置页保存会把那个键抹掉，所以要有兜底）。
 DEFAULT_批量群 = []
@@ -386,6 +388,8 @@ CFG = {
     "主人": [],
     "屏蔽": [],
     "黑名单": {},
+    # 群里不带 @ 直接喊这些名字也算点名；默认空 = 只认微信 @ 与本机昵称/备注。
+    "点名触发词": [],
     # 批量群节奏（2026-11-30 改成可调）；真值由 refresh_config 从配置里拉
     "批量群": [],
     "批最短秒": 30,
@@ -578,6 +582,20 @@ def _运维配置_磁盘():
     return out
 
 
+def _点名触发词_磁盘():
+    """设置页「点名触发词」的磁盘兜底；老宿主不传这个键时读 json。"""
+    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
+    path = os.path.join(home, "wechat-bridge-config.json")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    return resolve_mention_aliases(data.get("点名触发词"))
+
+
 def _浮点(value, default=0.0, cap=None):
     """配置里的数字：坏值退默认、负数归零、可选封顶。"""
     try:
@@ -589,7 +607,7 @@ def _浮点(value, default=0.0, cap=None):
 
 def refresh_config():
     """问宿主要一次配置。设置页改完不用重启桥接。"""
-    global CFG, CFG_TS
+    global CFG, CFG_TS, ALIASES
     r = http_json("/dsh-wechat-bridge/state")
     c = (r or {}).get("配置") if isinstance(r, dict) else None
     if not isinstance(c, dict):
@@ -601,6 +619,9 @@ def refresh_config():
             "日记目录": str(c.get("日记目录") or "").strip(),
             "主人": [str(x).strip() for x in (c.get("主人") or []) if str(x).strip()],
             "屏蔽": [str(x).strip() for x in (c.get("屏蔽") or []) if str(x).strip()],
+            # 群里不带 @ 直接喊这些名字也算点名（支持 list 或逗号分隔字符串）。
+            "点名触发词": (resolve_mention_aliases(c.get("点名触发词"))
+                        if "点名触发词" in c else _点名触发词_磁盘()),
             # 绑定过的聊天名：这几个永远放行「会话存在」检查，改名/查库抽风都不误丢
             "绑定名": [str(b.get("聊天") or "").strip() for b in (c.get("绑定") or [])
                     if str(b.get("聊天") or "").strip()],
@@ -673,6 +694,8 @@ def refresh_config():
                     CFG[_k] = str(_运维[_k] or "").strip()
             except Exception:
                 pass
+        # 设置页改完「点名触发词」立即合并进全局 ALIASES，无需重启桥接。
+        ALIASES = resolve_mention_aliases(CFG.get("点名触发词"), CLI_ALIASES)
         CFG_TS = time.time()
         return True
     except Exception as e:
@@ -681,7 +704,7 @@ def refresh_config():
 
 
 def parse_args():
-    global DSH, TOKEN, ONLY_CHATS, SEND_ENABLED, SKIP_OLDER, POLL_SEC, ALIASES
+    global DSH, TOKEN, ONLY_CHATS, SEND_ENABLED, SKIP_OLDER, POLL_SEC, CLI_ALIASES
 
     p = argparse.ArgumentParser(description="DSH WeChat bridge")
     p.add_argument("--dsh", default=os.environ.get("DSH_ORIGIN", "http://127.0.0.1:3080"))
@@ -697,7 +720,7 @@ def parse_args():
     DSH = str(a.dsh).rstrip("/")
     TOKEN = str(a.token or "")
     ONLY_CHATS = [x.strip() for x in str(a.only or "").split(",") if x.strip()]
-    ALIASES = [x.strip() for x in str(a.aliases or "").split(",") if x.strip()]
+    CLI_ALIASES = resolve_mention_aliases(a.aliases)
     SEND_ENABLED = not a.no_send
     SKIP_OLDER = float(a.skip_older or 15.0)
     POLL_SEC = float(a.poll or 2.0)
@@ -4262,19 +4285,28 @@ def main():
     # 撤回原话缓存：按 (会话, msg id) 记最近 120 条纯文本
     recent_cache = RecentMessageCache(max_size=120)
     def 本机自称():
-        """默认自称 + 本机微信资料里的昵称/备注，全部安全去重。"""
-        names = list(dict.fromkeys([*(ALIASES or []), "小鲸鱼", "自己"]))
+        """当前生效的触发词 + 本机微信资料里的昵称/备注，全部安全去重。"""
+        info = {}
         try:
             info = db.get_self_info() or {}
-            for key in ("nick_name", "remark"):
-                name = str(info.get(key) or "").strip()
-                if name and name not in names:
-                    names.append(name)
         except Exception:
-            pass
-        return names
+            info = {}
+        return build_self_names(
+            ALIASES, info.get("nick_name"), info.get("remark"))
 
-    SELF_NAMES = 本机自称()
+    # 以 CFG_TS 为版本号缓存：refresh_config() 一完成，下一次解析就用新触发词。
+    SELF_NAMES = []
+    _自称缓存 = {"cfg_ts": None, "names": []}
+
+    def 当前本机自称():
+        nonlocal SELF_NAMES
+        if _自称缓存["cfg_ts"] != CFG_TS:
+            SELF_NAMES = 本机自称()
+            _自称缓存["names"] = SELF_NAMES
+            _自称缓存["cfg_ts"] = CFG_TS
+        return SELF_NAMES
+
+    SELF_NAMES = 当前本机自称()
 
     def 本机wxids():
         """实时取当前登录微信号；兼容账号延迟就绪 / 换号。"""
@@ -5533,7 +5565,7 @@ def main():
             if raw and not _重投 and _像系统消息:
                 try:
                     系统事件 = parse_system_event(
-                        raw, mtype, recent_cache=recent_cache, self_names=SELF_NAMES,
+                        raw, mtype, recent_cache=recent_cache, self_names=当前本机自称(),
                         name_resolver=拍一拍查名(username), self_wxids=本机wxids())
                 except Exception as exc:
                     log("系统事件解析失败（当普通消息）：", repr(exc))
@@ -5917,6 +5949,9 @@ def main():
         CFG["群上下文条数"], "开" if CFG["日记"] else "关",
         "/".join(CFG["主人"]) or "（没设）", len(CFG["屏蔽"]),
         len(CFG.get("黑名单") or {}), _黑))
+    log("点名触发词：%s" % (
+        "、".join(ALIASES) if ALIASES
+        else "（空，仅认微信 @ 和当前微信昵称）"))
     log("批量群：%s｜最短 %d 秒｜安静 %d 秒｜最长 %d 秒｜过期 %d 秒｜自适应 %s" % (
         "、".join(CFG.get("批量群") or []) or "（无）",
         CFG["批最短秒"], CFG["批静默秒"], CFG["批最长秒"], CFG["批过期秒"],

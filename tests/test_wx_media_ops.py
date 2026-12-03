@@ -367,7 +367,8 @@ def test_pat_textual_system_message_default_self_names():
     res = wx_media.parse_system_event("群友 拍了拍 小鲸鱼", "10000")
     assert res["kind"] == "pat"
     assert res["text"] == "[拍一拍] 群友 拍了拍 小鲸鱼"
-    assert res["at_me"] is True
+    # 去硬编码后默认只认「自己」：没显式传小鲸鱼时不再把它当本机自称
+    assert res["at_me"] is False
     assert res["from_name"] == "群友"
     assert res["patted_name"] == "小鲸鱼"
 
@@ -383,9 +384,16 @@ def test_pat_strips_html_tags_and_detects_wo():
     assert res["at_me"] is True
 
 
-def test_pat_default_names_include_xiaojingyu():
+def test_pat_default_names_do_not_include_xiaojingyu():
     res = wx_media.parse_system_event("某乙 拍了拍 小鲸鱼", "", None)
+    assert res["kind"] == "pat" and res["at_me"] is False
+
+
+def test_pat_textual_system_message_custom_self_names():
+    res = wx_media.parse_system_event(
+        "某乙 拍了拍 自定义昵称", "", None, self_names=["自定义昵称", "自己"])
     assert res["kind"] == "pat" and res["at_me"] is True
+    assert res["patted_name"] == "自定义昵称"
 
 
 def test_resolve_pat_sender_name_prefers_db_name_over_group_card():
