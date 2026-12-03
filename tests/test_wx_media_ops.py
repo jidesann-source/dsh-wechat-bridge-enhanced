@@ -388,6 +388,18 @@ def test_pat_default_names_include_xiaojingyu():
     assert res["kind"] == "pat" and res["at_me"] is True
 
 
+def test_resolve_pat_sender_name_prefers_db_name_over_group_card():
+    # 有有效个人昵称/备注时，不被拍一拍的群名片覆盖，防止人物卡反复横跳
+    assert wx_media.resolve_pat_sender_name("测试昵称A", "测试群名片B", "wxid_demo_pat_sender") == "测试昵称A"
+    # db 查不到（返回空、wxid 原串或通用占位）时，退回拍一拍可读显示名
+    assert wx_media.resolve_pat_sender_name("", "测试群名片B", "wxid_demo_pat_sender") == "测试群名片B"
+    assert wx_media.resolve_pat_sender_name("wxid_demo_pat_sender", "测试群名片B", "wxid_demo_pat_sender") == "测试群名片B"
+    assert wx_media.resolve_pat_sender_name("某人", "测试群名片B", "wxid_demo_pat_sender") == "测试群名片B"
+    # 两侧都是裸 wxid 或占位词时返回空串
+    assert wx_media.resolve_pat_sender_name("wxid_abc", "群友", "wxid_abc") == ""
+    assert wx_media.resolve_pat_sender_name("", "某人", "user_1") == ""
+
+
 def test_pat_appmsg_type62_resolves_wxid_placeholder_and_self_wxid():
     raw = (
         '<msg><appmsg><type>62</type><patinfo>'

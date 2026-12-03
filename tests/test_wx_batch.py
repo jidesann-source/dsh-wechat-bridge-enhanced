@@ -17,9 +17,20 @@ from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,
                      backoff_label, pacing_summary, TIER_FIXED, TIER_NORMAL,
                      TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_COOLDOWN, TIER_MENTION,
                      BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC,
-                     HOT_WINDOW_SEC, HOT_COOLDOWN_STREAK)
+                     HOT_WINDOW_SEC, HOT_COOLDOWN_STREAK,
+                     STREAK_MUTE_LIMIT, STREAK_MUTE_SEC, should_mute_streak,
+                     HINT_PLAIN, resolve_streak_policy,
+                     STREAK_TIER_FIXED, STREAK_TIER_FLOOD, STREAK_TIER_SLOW,
+                     STREAK_TIER_NORMAL)
+from wx_batch import (MUTE_BUFFER_MAX_ROWS, MUTE_BUFFER_TTL_SEC,  # noqa: E402
+                      append_mute_buffer, pop_mute_buffer, format_mute_recap)
 from wx_window import (draft_has_content, draft_has_content_ignoring_image,  # noqa: E402
-                       should_defer_focus_action)
+                       should_defer_focus_action, is_virtual_display_monitor,
+                       pick_parking_monitor, pick_physical_monitor,
+                       compute_park_rect, rect_in_monitor,
+                       is_rect_on_virtual_display,
+                       rect_within_virtual_desktop, should_park_window)
+import wx_window  # noqa: E402
 
 T0 = 1795930000
 ROW_MASTER = {"t": T0, "谁": "主人A", "文": "把驱动装上", "at": False, "sid": "wxid_master"}
@@ -99,6 +110,12 @@ def test_hint_for_mixed_owner():
 def test_hint_for_plain():
     pkg = {"rows": [ROW_CAT], "owner": False, "at_me": False}
     assert hint_for(pkg, False).startswith("（这一小段攒着一起给你看的。")
+
+
+def test_hint_plain_allows_several_messages():
+    assert "最多一句" not in HINT_PLAIN
+    assert "短说或连发几句都行" in HINT_PLAIN
+    assert "别写长篇大论" in HINT_PLAIN
 
 
 def test_silence_only_marker():
@@ -833,6 +850,590 @@ def test_focus_guard_still_blocks_new_user_input_after_key():
     assert should_defer_focus_action(
         False, 3000, False, typing_threshold_ms=4000,
         since_local_key_ms=100)[0] is True
+
+
+ROW_PLAIN = {"t": T0 + 30, "谁": "群友甲", "文": "接着聊", "at": False, "sid": "wxid_cat"}
+
+
+def test_streak_mute_below_limit():
+    muted, reason = should_mute_streak(
+        STREAK_MUTE_LIMIT - 1, T0 + 60, T0 + 100, [ROW_PLAIN], is_master)
+    assert muted is False and reason == ""
+
+
+def test_streak_mute_hits_at_limit_without_mention():
+    muted, reason = should_mute_streak(
+        STREAK_MUTE_LIMIT, T0 + 60, T0 + 100, [ROW_PLAIN], is_master)
+    assert (muted, reason) == (True, "streak_mute")
+
+
+def test_streak_mute_released_by_at_me():
+    muted, reason = should_mute_streak(
+        STREAK_MUTE_LIMIT + 1, T0 + 60, T0 + 100, [ROW_CAT_AT], is_master)
+    assert (muted, reason) == (False, "at_me")
+
+
+def test_streak_mute_released_by_master():
+    muted, reason = should_mute_streak(
+        STREAK_MUTE_LIMIT + 1, T0 + 60, T0 + 100, [ROW_MASTER], is_master)
+    assert (muted, reason) == (False, "master")
+
+
+def test_streak_mute_released_after_cooldown():
+    # 距上次发言刚好满 600 秒 → 冷却期满放行
+    muted, reason = should_mute_streak(
+        STREAK_MUTE_LIMIT, T0 + 100 - STREAK_MUTE_SEC, T0 + 100,
+        [ROW_PLAIN], is_master)
+    assert (muted, reason) == (False, "expired")
+
+
+def test_resolve_streak_policy_adaptive_tiers():
+    slow = resolve_streak_policy({"count": 2, "senders": 2, "flood": False})
+    assert slow == {"tier": STREAK_TIER_SLOW, "limit": 6,
+                    "cool_sec": 180.0, "cooldown_streak": 4}
+    normal = resolve_streak_policy({"count": 5, "senders": 2, "flood": False})
+    assert normal == {"tier": STREAK_TIER_NORMAL, "limit": 5,
+                      "cool_sec": 300.0, "cooldown_streak": 3}
+    flood = resolve_streak_policy({"count": 9, "senders": 1, "flood": True})
+    assert flood == {"tier": STREAK_TIER_FLOOD, "limit": 3,
+                     "cool_sec": 480.0, "cooldown_streak": 2}
+
+
+def test_resolve_streak_policy_fixed_and_zero_disables_mute():
+    fixed = resolve_streak_policy(
+        {"count": 99, "senders": 9, "flood": True},
+        adaptive=False, fixed_limit=4, fixed_cool_sec=90)
+    assert fixed == {"tier": STREAK_TIER_FIXED, "limit": 4,
+                     "cool_sec": 90.0, "cooldown_streak": 3}
+    zero = resolve_streak_policy(
+        {"flood": True}, adaptive=False, fixed_limit=0, fixed_cool_sec=0)
+    assert zero == {"tier": STREAK_TIER_FIXED, "limit": 0,
+                    "cool_sec": 0.0, "cooldown_streak": 2}
+
+
+def test_should_mute_streak_custom_limit_and_cool_sec():
+    now = T0 + 100
+    rows = [ROW_PLAIN]
+    assert should_mute_streak(
+        4, now - 10, now, rows, is_master, limit=5, cool_sec=90) == (False, "")
+    assert should_mute_streak(
+        5, now - 100, now, rows, is_master, limit=5, cool_sec=90) == (False, "expired")
+    assert should_mute_streak(
+        5, now - 10, now, rows, is_master, limit=5, cool_sec=200) == (True, "streak_mute")
+
+
+def test_should_mute_streak_limit_zero_never_mutes():
+    now = T0 + 100
+    assert should_mute_streak(
+        999, now - 10, now, [ROW_PLAIN], is_master, limit=0, cool_sec=0) == (False, "")
+    assert should_mute_streak(
+        999, 0, now, [ROW_PLAIN], is_master, limit=-3, cool_sec=600) == (False, "")
+
+
+def test_batch_pacing_custom_cooldown_streak():
+    now = T0 + 100
+    rows = _rows(1, t=now - 1)
+    p_hot = batch_pacing(
+        rows, now, BASE_MIN, BASE_SILENCE, BASE_MAX, idle=10,
+        last_spoke_at=now - 10, consecutive_replies=3, cooldown_streak=5)
+    assert p_hot["tier"] == TIER_HOT and p_hot["cooldown"] is False
+    p_cd = batch_pacing(
+        rows, now, BASE_MIN, BASE_SILENCE, BASE_MAX, idle=10,
+        last_spoke_at=now - 10, consecutive_replies=3, cooldown_streak=3)
+    assert p_cd["tier"] == TIER_COOLDOWN and p_cd["cooldown"] is True
+    p_default = batch_pacing(
+        rows, now, BASE_MIN, BASE_SILENCE, BASE_MAX, idle=10,
+        last_spoke_at=now - 10, consecutive_replies=HOT_COOLDOWN_STREAK)
+    assert p_default["tier"] == TIER_COOLDOWN
+
+
+# ---------- 熔断静默积压缓冲（方案 A，2026-12-02）----------
+
+def test_append_mute_buffer_strips_media_at_sid_to_light_summary():
+    now = T0 + 100
+    buf = append_mute_buffer(None, [
+        {"t": now - 5, "谁": "猫哥", "文": "  看这个  ", "at": True,
+         "sid": "wxid_cat", "图": ["a.png"], "图型": "图片",
+         "表情引用": [{"handle": "h1", "path": "a.png"}]},
+        {"t": now - 3, "谁": "", "文": "", "图": ["b.png"]},
+    ], now)
+    assert buf["dropped"] == 0
+    rows = buf["rows"]
+    assert len(rows) == 2
+    assert rows[0] == {"t": now - 5, "谁": "猫哥", "文": "看这个"}
+    assert set(rows[0]) == {"t", "谁", "文"}     # at/sid/图/图型/表情引用 全部剥离
+    assert rows[1]["谁"] == "某人" and rows[1]["文"] == "（图）"
+    assert MUTE_BUFFER_MAX_ROWS >= 1 and MUTE_BUFFER_TTL_SEC > 0
+
+
+def test_append_mute_buffer_truncates_to_latest_and_accumulates_dropped():
+    now = T0 + 1000
+    # 新行按时间递增传入；t 用 now-i，文保留唯一标记
+    old = [{"t": now - i, "谁": "甲", "文": "旧%d" % i} for i in range(4)]
+    b1 = append_mute_buffer(None, old, now, max_rows=3)
+    assert [r["文"] for r in b1["rows"]] == ["旧1", "旧2", "旧3"]
+    assert b1["dropped"] == 1
+    fresh = [{"t": now + 1, "谁": "乙", "文": "新1"},
+             {"t": now + 2, "谁": "乙", "文": "新2"}]
+    b2 = append_mute_buffer(b1, fresh, now + 2, max_rows=3)
+    assert [r["文"] for r in b2["rows"]] == ["旧3", "新1", "新2"]
+    assert b2["dropped"] == 3
+    # 原 buf 不被原地修改
+    assert [r["文"] for r in b1["rows"]] == ["旧1", "旧2", "旧3"]
+
+
+def test_mute_buffer_ttl_expires_single_row_and_zeroes_dropped_when_all_gone():
+    now = T0 + 5000
+    stale_t = now - MUTE_BUFFER_TTL_SEC - 10
+    # 单条过长：旧行清掉，保留新行，dropped 保留（尚有有效行）
+    buf = {"rows": [{"t": stale_t, "谁": "甲", "文": "过期"}], "dropped": 4}
+    kept = append_mute_buffer(buf, [], now)
+    assert kept["rows"] == [] and kept["dropped"] == 0
+    # 一旧一新：只清旧的，dropped 保留
+    mixed = {"rows": [{"t": stale_t, "谁": "甲", "文": "过期"},
+                      {"t": now - 1, "谁": "乙", "文": "有效"}], "dropped": 4}
+    out = append_mute_buffer(mixed, [], now)
+    assert [r["文"] for r in out["rows"]] == ["有效"] and out["dropped"] == 4
+    # 全部过期：dropped 归零，pop 返回空
+    expired = {"rows": [{"t": stale_t, "谁": "甲", "文": "过期"}], "dropped": 5}
+    assert append_mute_buffer(expired, [], now) == {"rows": [], "dropped": 0}
+    assert pop_mute_buffer(expired, now) == ([], 0)
+    assert pop_mute_buffer(None, now) == ([], 0)
+
+
+def test_format_mute_recap_with_and_without_dropped_and_empty():
+    import time
+    stamp = time.strftime("%H:%M", time.localtime(T0))
+    rows = [{"t": T0, "谁": "猫哥", "文": "在吗"},
+            {"t": 0, "谁": "", "文": ""}]
+    text = format_mute_recap(rows)
+    assert text == (
+        "（以下为刚才连聊熔断静默期间错过的群聊记录（共 2 条），仅作背景参考：\n"
+        "[%s] 猫哥：在吗\n[??:??] 某人：（图）\n）" % stamp)
+    with_drop = format_mute_recap([rows[0]], dropped=3)
+    assert "共 1 条，已省略更早 3 条" in with_drop
+    assert with_drop.endswith("[%s] 猫哥：在吗\n）" % stamp)
+    assert format_mute_recap([], dropped=9) == ""
+
+
+# ---------- 虚拟屏优先自动泊车（纯逻辑） ----------
+
+def _mon(device_name, adapter_name="", monitor_name="", device_id="",
+         is_primary=False, monitor_rect=(0, 0, 1920, 1080),
+         work_rect=(0, 0, 1920, 1040)):
+    return {
+        "device_name": device_name,
+        "adapter_name": adapter_name,
+        "monitor_name": monitor_name,
+        "device_id": device_id,
+        "is_primary": is_primary,
+        "monitor_rect": monitor_rect,
+        "work_rect": work_rect,
+    }
+
+
+def test_is_virtual_display_monitor():
+    physical_nv = _mon(r"\\.\DISPLAY1", "NVIDIA GeForce RTX 4090",
+                       "Generic PnP Monitor", r"MONITOR\DELA1B2")
+    physical_amd = _mon(r"\\.\DISPLAY2", "AMD Radeon RX 7900 XTX",
+                        "Generic PnP Monitor", r"MONITOR\GSM5B7")
+    assert is_virtual_display_monitor(physical_nv) is False
+    assert is_virtual_display_monitor(physical_amd) is False
+    assert is_virtual_display_monitor(_mon(
+        r"\\.\DISPLAY3", "GameViewer Virtual Display Adapter",
+        "Virtual Display", r"MONITOR\GAMEVIEWER")) is True
+    assert is_virtual_display_monitor(_mon(
+        r"\\.\DISPLAY4", "MTT Virtual Display Driver", "MTTVDD",
+        r"ROOT\MTTVDD\0000")) is True
+    assert is_virtual_display_monitor(_mon(
+        r"\\.\DISPLAY5", "Parsec Virtual Display Adapter", "", "")) is True
+    assert is_virtual_display_monitor(None) is False
+
+
+def test_pick_parking_monitor_prefers_virtual_and_single_none():
+    primary = _mon(r"\\.\DISPLAY1", "Intel UHD Graphics", is_primary=True)
+    physical = _mon(r"\\.\DISPLAY2", "NVIDIA GeForce RTX 4090",
+                    monitor_rect=(1920, 0, 3840, 1080),
+                    work_rect=(1920, 0, 3840, 1040))
+    virtual = _mon(r"\\.\DISPLAY3", "GameViewer Virtual Display Adapter",
+                   "Virtual Display", "MONITOR\\GAMEVIEWER",
+                   monitor_rect=(3840, 0, 5760, 1080),
+                   work_rect=(3840, 0, 5760, 1040))
+    assert pick_parking_monitor([primary, physical, virtual]) is virtual
+    assert pick_parking_monitor([primary, physical]) is physical
+    assert pick_parking_monitor([primary]) is None
+    assert pick_parking_monitor([]) is None
+    # work_rect 宽高为 0 的副屏不参与泊车
+    broken = _mon(r"\\.\DISPLAY4", "Virtual Display",
+                  monitor_rect=(5760, 0, 7680, 1080),
+                  work_rect=(5760, 0, 5760, 1080))
+    assert pick_parking_monitor([primary, broken]) is None
+
+
+def test_compute_park_rect_main_and_popout_slots():
+    work = (100, 50, 2100, 1130)       # 2000 x 1080
+    x, y, w, h = compute_park_rect(work, is_main=True)
+    assert (w, h) == (1120, 760)
+    assert 100 <= x and 50 <= y and x + w <= 2100 and y + h <= 1130
+    assert x >= 100 + 12 and y >= 50 + 12
+
+    current = (300, 200, 1360, 880)    # 1060 x 680
+    r0 = compute_park_rect(work, current_rect=current, slot_index=0,
+                           is_main=False)
+    r1 = compute_park_rect(work, current_rect=current, slot_index=1,
+                           is_main=False)
+    assert (r0[2], r0[3]) == (1060, 680)
+    assert (r1[0], r1[1]) == (r0[0] + 36, r0[1] + 32)
+    for x, y, w, h in (r0, r1):
+        assert x >= 100 + 12 and y >= 50 + 12
+        assert x + w <= 2100 - 12 and y + h <= 1130 - 12
+
+    small = compute_park_rect(work, current_rect=(10, 10, 100, 100),
+                              is_main=False)
+    assert small[2] >= 420 and small[3] >= 420
+    tiny = compute_park_rect((0, 0, 100, 90), current_rect=(0, 0, 900, 900),
+                             slot_index=3, is_main=False)
+    assert tiny[0] >= 0 and tiny[1] >= 0
+    assert tiny[0] + tiny[2] <= 100 and tiny[1] + tiny[3] <= 90
+
+
+def test_rect_within_virtual_desktop_and_should_park():
+    primary = _mon(r"\\.\DISPLAY1", "Intel UHD Graphics", is_primary=True,
+                   monitor_rect=(0, 0, 1920, 1080),
+                   work_rect=(0, 0, 1920, 1040))
+    virtual = _mon(r"\\.\DISPLAY2", "GameViewer Virtual Display Adapter",
+                   "Virtual Display", "MONITOR\\GAMEVIEWER",
+                   monitor_rect=(1920, 0, 3840, 1080),
+                   work_rect=(1920, 0, 3840, 1040))
+    monitors = [primary, virtual]
+    assert rect_in_monitor((2000, 100, 2800, 700),
+                           virtual["monitor_rect"]) is True
+    assert rect_in_monitor((100, 100, 900, 700),
+                           virtual["monitor_rect"]) is False
+    assert rect_within_virtual_desktop((2000, 100, 2800, 700), monitors) is True
+    assert rect_within_virtual_desktop((1900, 100, 2100, 700), monitors) is True
+    assert rect_within_virtual_desktop((-5000, 100, -4200, 700), monitors) is False
+    assert should_park_window(5, 5) is False
+    assert should_park_window(5, 6) is True
+    assert should_park_window(5, None) is True
+    assert should_park_window(5, None, on_physical_user_open=True) is False
+
+
+def test_pick_physical_monitor_and_is_rect_on_virtual_display():
+    primary = _mon(r"\\.\DISPLAY2", "NVIDIA GeForce", is_primary=True,
+                   monitor_rect=(0, 0, 2048, 1152),
+                   work_rect=(0, 0, 2048, 1104))
+    physical = _mon(r"\\.\DISPLAY1", "NVIDIA GeForce", is_primary=False,
+                    monitor_rect=(-2560, 0, -853, 1067),
+                    work_rect=(-2560, 0, -853, 1019))
+    virtual = _mon(r"\\.\DISPLAY20", "Virtual Display Driver",
+                   "Generic PnP Monitor", "MONITOR\\MTT1337",
+                   monitor_rect=(-4480, -1079, -2560, 1),
+                   work_rect=(-4480, -1079, -2560, -47))
+    monitors = [virtual, physical, primary]
+    assert pick_physical_monitor(monitors) is primary
+    assert pick_physical_monitor([virtual, physical]) is physical
+    assert pick_physical_monitor([virtual]) is None
+    assert is_rect_on_virtual_display((-4468, -1067, -3348, -307), monitors) is True
+    assert is_rect_on_virtual_display((100, 100, 1200, 860), monitors) is False
+    assert is_rect_on_virtual_display((-2000, 100, -1000, 800), monitors) is False
+
+
+def test_fix_window_keeps_physical_position_and_recovers_from_virtual():
+    import types
+    from unittest import mock
+
+    primary = _mon(r"\\.\DISPLAY2", "NVIDIA GeForce", is_primary=True,
+                   monitor_rect=(0, 0, 2048, 1152),
+                   work_rect=(0, 0, 2048, 1104))
+    virtual = _mon(r"\\.\DISPLAY20", "Virtual Display Driver",
+                   "Generic PnP Monitor", "MONITOR\\MTT1337",
+                   monitor_rect=(-4480, -1079, -2560, 1),
+                   work_rect=(-4480, -1079, -2560, -47))
+    monitors = [virtual, primary]
+    setpos_calls = []
+
+    class FakeWin32Gui:
+        visible = True
+        iconic = False
+        rect = (120, 80, 1120, 800)
+
+        @staticmethod
+        def IsWindowVisible(_h):
+            return FakeWin32Gui.visible
+
+        @staticmethod
+        def IsIconic(_h):
+            return FakeWin32Gui.iconic
+
+        @staticmethod
+        def GetWindowRect(_h):
+            return FakeWin32Gui.rect
+
+        @staticmethod
+        def SetWindowPos(h, z, x, y, w, height, flags):
+            setpos_calls.append((h, z, x, y, w, height, flags))
+
+        @staticmethod
+        def ShowWindow(*_a):
+            raise AssertionError("未配固定窗口时不该强显窗口")
+
+    fake_win32con = types.SimpleNamespace(
+        SWP_NOACTIVATE=0x0010, SWP_NOZORDER=0x0004, SW_SHOWNOACTIVATE=4)
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=types.SimpleNamespace(
+            GetForegroundWindow=lambda: 999)))
+
+    with mock.patch.dict(sys.modules, {
+        "win32gui": FakeWin32Gui,
+        "win32con": fake_win32con,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "find_main_window", lambda *_a: 777), \
+            mock.patch.object(wx_window, "list_active_monitors", lambda: monitors), \
+            mock.patch.object(wx_window, "_update_normal_position", lambda *_a: True):
+        assert wx_window.fix_window({"副屏常驻": True, "固定窗口": None}) is True
+        assert setpos_calls == []
+        FakeWin32Gui.iconic = True
+        FakeWin32Gui.rect = (-32000, -32000, -31840, -31972)
+        assert wx_window.fix_window({"副屏常驻": True}) is True
+        assert setpos_calls == []
+        FakeWin32Gui.iconic = False
+        FakeWin32Gui.rect = (-4468, -1067, -3348, -307)
+        assert wx_window.fix_window({"副屏常驻": True}) is True
+        assert len(setpos_calls) == 1
+        assert setpos_calls[0][2] >= 0 and setpos_calls[0][3] >= 0
+
+
+def test_restore_window_never_parks_main_to_virtual():
+    import types
+    from unittest import mock
+
+    class FakeWin32Gui:
+        shown = []
+
+        @staticmethod
+        def ShowWindow(h, cmd):
+            FakeWin32Gui.shown.append((h, cmd))
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=types.SimpleNamespace(
+            GetForegroundWindow=lambda: 2002, IsWindow=lambda _h: True)))
+
+    def _forbid_park(*_a, **_k):
+        raise AssertionError("主窗 restore_window 不该调用 park_window_to_monitor")
+
+    with mock.patch.dict(sys.modules, {
+        "ctypes": fake_ctypes,
+        "win32gui": FakeWin32Gui,
+    }), mock.patch.object(wx_window, "park_window_to_monitor", _forbid_park), \
+            mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: True), \
+            mock.patch.object(wx_window, "window_belongs_to_wechat", lambda _h: False):
+        wx_window.restore_window(
+            {"hwnd": 888, "foreground": 321, "visible": True, "iconic": True,
+             "was_on_physical_open": False},
+            {"副屏常驻": True},
+        )
+    assert FakeWin32Gui.shown == [(888, 6)]
+
+
+def test_ensure_gui_main_window_passes_main_hwnd_and_recovers_misbound():
+    calls = []
+
+    class FakeGUI:
+        def __init__(self, hwnd=None):
+            calls.append(("init", hwnd))
+            self.main_hwnd = hwnd or 1444668
+            self._uia_window_kind = (self.main_hwnd, "main")
+
+        def use_window(self, hwnd):
+            calls.append(("use_window", hwnd))
+            self.main_hwnd = hwnd
+            self._uia_window_kind = (hwnd, "main")
+            return True
+
+    gui_box = {"gui": None}
+    revealed = []
+    parked = []
+    quieted = []
+
+    # 1) 初始化必须显式把 find_main_window 找到的主窗 hwnd 传给 WeChatGUI
+    gui = wx_window.ensure_gui_main_window(
+        gui_box=gui_box,
+        gui_cls=FakeGUI,
+        cfg={"副屏常驻": True},
+        fix_fn=lambda *_a: calls.append(("fix", True)),
+        find_main_fn=lambda *_a: 9001,
+        quiet_fn=lambda g: quieted.append(g.main_hwnd),
+        park_fn=lambda *_a: parked.append(True),
+        reveal_fn=lambda h, *_a: revealed.append(h),
+    )
+    assert gui.main_hwnd == 9001
+    assert ("init", 9001) in calls
+    assert revealed == [9001]
+    assert quieted == [9001]
+    assert parked == [True]
+
+    # 2) 一旦缓存对象偏离主窗（如误绑到独立子窗 1444668 / kind='chat'），自动切回主窗
+    gui.main_hwnd = 1444668
+    gui._uia_window_kind = (1444668, "chat")
+    gui2 = wx_window.ensure_gui_main_window(
+        gui_box=gui_box,
+        gui_cls=FakeGUI,
+        cfg={"副屏常驻": True},
+        find_main_fn=lambda *_a: 9001,
+    )
+    assert gui2 is gui
+    assert gui2.main_hwnd == 9001
+    assert ("use_window", 9001) in calls
+
+    # 3) 若 use_window 失败，则丢弃脏缓存并以主窗 hwnd 重建
+    class BrokenUseWindowGUI(FakeGUI):
+        def use_window(self, _hwnd):
+            return False
+
+    broken = BrokenUseWindowGUI(hwnd=1444668)
+    broken._uia_window_kind = (1444668, "chat")
+    gui_box["gui"] = broken
+    gui3 = wx_window.ensure_gui_main_window(
+        gui_box=gui_box,
+        gui_cls=FakeGUI,
+        cfg={"副屏常驻": True},
+        fix_fn=lambda *_a: True,
+        find_main_fn=lambda *_a: 9002,
+        quiet_fn=lambda g: quieted.append(g.main_hwnd),
+        park_fn=lambda *_a: parked.append(True),
+        reveal_fn=lambda h, *_a: revealed.append(h),
+    )
+    assert gui3 is not broken
+    assert gui3.main_hwnd == 9002
+    assert ("init", 9002) in calls
+
+
+def test_normalize_popout_rect_for_dpi_and_oversize_clamp():
+    import types
+    from unittest import mock
+
+    # 125% / 150% 物理屏尺寸折算回 100% 虚拟屏，并钳位异常巨宽
+    r_125 = wx_window.normalize_popout_rect_for_dpi(
+        (0, 0, 953, 808), src_dpi=120, dst_dpi=96)
+    assert r_125 == (0, 0, 762, 646)
+    r_150 = wx_window.normalize_popout_rect_for_dpi(
+        (0, 0, 1140, 1020), src_dpi=144, dst_dpi=96)
+    assert r_150 == (0, 0, 760, 680)
+    r_huge = wx_window.normalize_popout_rect_for_dpi(
+        (0, 0, 1844, 1008), src_dpi=96, dst_dpi=96)
+    assert r_huge == (0, 0, 1060, 820)
+
+    # 历史遗留 1844x1008 即使已停在虚拟屏工作区内，重泊也会缩回正常上限
+    virtual = _mon(r"\\.\DISPLAY20", "Virtual Display Driver",
+                   "Generic PnP Monitor", "MONITOR\\MTT1337",
+                   monitor_rect=(2560, 1599, 4480, 2679),
+                   work_rect=(2560, 1599, 4480, 2631))
+    virtual["dpi"] = 96
+    setpos_calls = []
+
+    class FakeWin32Gui:
+        @staticmethod
+        def IsWindow(_h):
+            return True
+
+        @staticmethod
+        def IsIconic(_h):
+            return False
+
+        @staticmethod
+        def GetWindowRect(_h):
+            return (2572, 1611, 2572 + 1844, 1611 + 1008)
+
+        @staticmethod
+        def SetWindowPos(h, z, x, y, w, height, flags):
+            setpos_calls.append((h, z, x, y, w, height, flags))
+
+    fake_win32con = types.SimpleNamespace(
+        HWND_BOTTOM=1, SWP_NOACTIVATE=0x0010, SWP_NOZORDER=0x0004)
+    with mock.patch.dict(sys.modules, {
+        "win32gui": FakeWin32Gui,
+        "win32con": fake_win32con,
+    }), mock.patch.object(wx_window, "_update_normal_position", lambda *_a: True):
+        ok = wx_window.park_window_to_monitor(
+            555, virtual, cfg={"副屏常驻": True}, is_main=False)
+    assert ok is True
+    assert len(setpos_calls) == 1
+    assert setpos_calls[0][4] == 1060 and setpos_calls[0][5] == 820
+
+
+def test_park_popout_windows_single_monitor_recovers_offscreen():
+    import types
+    from unittest import mock
+
+    primary = _mon(r"\\.\DISPLAY1", "NVIDIA GeForce", is_primary=True,
+                   monitor_rect=(0, 0, 2560, 1600),
+                   work_rect=(0, 0, 2560, 1528))
+    rects = {
+        101: (3200, 100, 3960, 780),   # 拔外接屏后掉出单屏桌面
+        102: (100, 100, 860, 780),     # 已在物理主屏内
+    }
+    recovered = []
+    sunk = []
+
+    class FakeWin32Gui:
+        @staticmethod
+        def GetWindowRect(h):
+            return rects[h]
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=types.SimpleNamespace(
+            GetForegroundWindow=lambda: 999)))
+    with mock.patch.dict(sys.modules, {
+        "ctypes": fake_ctypes,
+        "win32gui": FakeWin32Gui,
+    }), mock.patch.object(wx_window, "list_active_monitors", lambda: [primary]), \
+            mock.patch.object(wx_window, "enum_popout_windows",
+                              lambda *_a: [{"hwnd": 101}, {"hwnd": 102}]), \
+            mock.patch.object(wx_window, "ensure_window_visible_on_desktop",
+                              lambda h, **_k: recovered.append(h) or True), \
+            mock.patch.object(wx_window, "sink_window",
+                              lambda h, *_a: sunk.append(h) or True):
+        cnt = wx_window.park_popout_windows({"副屏常驻": True})
+    assert cnt == 1
+    assert recovered == [101]
+    assert sunk == [101]
+
+
+def test_sanitize_normal_position_fixes_offscreen_and_virtual():
+    from unittest import mock
+
+    primary = _mon(r"\\.\DISPLAY1", "NVIDIA GeForce", is_primary=True,
+                   monitor_rect=(0, 0, 2560, 1600),
+                   work_rect=(0, 0, 2560, 1528))
+    virtual = _mon(r"\\.\DISPLAY20", "Virtual Display Driver",
+                   "Generic PnP Monitor", "MONITOR\\MTT1337",
+                   monitor_rect=(2560, 1599, 4480, 2679),
+                   work_rect=(2560, 1599, 4480, 2631))
+    monitors = [primary, virtual]
+    updated = []
+
+    # 1) 正常落在物理屏 → 不动
+    with mock.patch.object(wx_window, "_get_normal_position", lambda _h: (100, 100, 1220, 860)), \
+            mock.patch.object(wx_window, "_update_normal_position",
+                              lambda *a: updated.append(a) or True):
+        assert wx_window.sanitize_normal_position(777, monitors=monitors) is True
+        assert updated == []
+
+    # 2) 停在已拔外接屏离线坐标 → 修正到主屏工作区
+    with mock.patch.object(wx_window, "_get_normal_position", lambda _h: (-2000, 50, -880, 810)), \
+            mock.patch.object(wx_window, "_update_normal_position",
+                              lambda *a: updated.append(a) or True):
+        assert wx_window.sanitize_normal_position(777, monitors=monitors) is True
+        assert len(updated) == 1
+        assert 0 <= updated[0][1] < 2560 and 0 <= updated[0][2] < 1528
+
+    # 3) 误落在虚拟屏 → 修正回物理主屏
+    with mock.patch.object(wx_window, "_get_normal_position", lambda _h: (2572, 1611, 3692, 2371)), \
+            mock.patch.object(wx_window, "_update_normal_position",
+                              lambda *a: updated.append(a) or True):
+        assert wx_window.sanitize_normal_position(777, monitors=monitors) is True
+        assert len(updated) == 2
 
 
 if __name__ == "__main__":

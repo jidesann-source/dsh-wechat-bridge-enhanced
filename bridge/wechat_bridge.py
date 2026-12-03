@@ -46,15 +46,18 @@ from wx_batch import (plan_packages, batch_text, hint_for, strip_silence, image_
                      merge_room_names, prune_room_names, name_map_from_table, at_names,
                      resolve_takeover, batch_pacing, backoff_after, backoff_label,
                      backoff_active, pacing_summary, TIER_FIXED, TIER_MENTION,
+                     resolve_streak_policy, recent_stats,
                      BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC, FLOOD_WINDOW_SEC,
                      HOT_WINDOW_SEC, COOLDOWN_RESET_SEC, JITTER_MAX,
+                     STREAK_MUTE_LIMIT, STREAK_MUTE_SEC, should_mute_streak,
+                     append_mute_buffer, pop_mute_buffer, format_mute_recap,
                      chat_target_matches, is_placeholder_chat_title,
                      match_popout_window)
 from wx_media import (
     RecentMessageCache, parse_appmsg_xml, format_card_content,
     download_media_thumb, parse_video_meta, analyze_local_video,
     is_video_file_card, resolve_bili_short_url,
-    parse_system_event, parse_voice_meta, parse_emoji_attrs,
+    parse_system_event, resolve_pat_sender_name, parse_voice_meta, parse_emoji_attrs,
     sticker_ref_id, append_sticker_ref,
     fetch_sticker_bytes, transcribe_voice, prepare_image_for_paste,
     clipboard_text_guard,
@@ -65,11 +68,12 @@ from wx_ops import (
 )
 from wx_window import (
     detect_fullscreen_app, detect_ime_active, draft_has_content,
-    enum_popout_windows, find_main_window, find_popout_input, fix_window, get_idle_ms,
-    install_cursor_guard_click, popout_display_names, read_control_value,
+    ensure_gui_main_window, enum_popout_windows, find_main_window,
+    find_popout_input, fix_window, get_idle_ms,
+    install_cursor_guard_click, park_popout_windows, popout_display_names, read_control_value,
     put_image_dib, restore_window, restrict_to_wechat_processes,
-    send_via_popout_window, set_clipboard_text, should_defer_fastpath,
-    snapshot_window, strong_foreground, wait_for_user_idle,
+    sanitize_normal_position, send_via_popout_window, set_clipboard_text,
+    should_defer_fastpath, snapshot_window, strong_foreground, wait_for_user_idle,
     wait_for_user_idle_strict, watch_minimized, wechat_is_foreground,
     window_belongs_to_wechat,
 )
@@ -508,6 +512,20 @@ def _批节奏_磁盘():
                 out[k] = max(0.0, float(data[k] or 0))
         except Exception:
             pass
+    # 连聊熔断三键也走磁盘兜底：老宿主不传时仍能按 json 生效。
+    if "连聊熔断自适应" in data:
+        out["连聊熔断自适应"] = bool(data.get("连聊熔断自适应"))
+    if "连聊熔断轮数" in data:
+        try:
+            out["连聊熔断轮数"] = max(0, min(50, int(data.get("连聊熔断轮数") or 0)))
+        except Exception:
+            pass
+    if "连聊熔断冷却秒" in data:
+        try:
+            out["连聊熔断冷却秒"] = max(
+                0.0, min(3600.0, float(data.get("连聊熔断冷却秒") or 0)))
+        except Exception:
+            pass
     return out
 
 
@@ -601,6 +619,12 @@ def refresh_config():
             "批过期秒": max(0.0, float(c.get("批过期秒") or 120)),
             # 2026-11-30：批自适应总开关（默认开）。关掉 = 严格用上面四个基准值。
             "批自适应": bool(c.get("批自适应", True)),
+            # 连聊熔断：自适应 = 按群热度动态三档；关掉 = 用固定轮数/冷却秒。
+            "连聊熔断自适应": bool(c.get("连聊熔断自适应", True)),
+            "连聊熔断轮数": max(0, min(50, int(
+                c.get("连聊熔断轮数") if c.get("连聊熔断轮数") is not None else 5))),
+            "连聊熔断冷却秒": max(0.0, min(3600.0, float(
+                c.get("连聊熔断冷却秒") if c.get("连聊熔断冷却秒") is not None else 300))),
             # 2026-11-30：独立子窗直发 / 副屏沉底常驻 / 用户活跃避让 / 全屏护航（默认都开）
             "优先独立子窗": bool(c.get("优先独立子窗", True)),
             "副屏常驻": bool(c.get("副屏常驻", True)),
@@ -622,6 +646,11 @@ def refresh_config():
         for _k, _v in _批节奏_磁盘().items():
             if _k not in c and _v:
                 CFG[_k] = _v
+        # 上面这轮会漏掉 False / 0（假值），连聊熔断三键单独兜底。
+        _批节奏兜底 = _批节奏_磁盘()
+        for _k in ("连聊熔断自适应", "连聊熔断轮数", "连聊熔断冷却秒"):
+            if _k not in c and _k in _批节奏兜底:
+                CFG[_k] = _批节奏兜底[_k]
         if "批自适应" not in c:
             CFG["批自适应"] = _批自适应_磁盘()
         for _k, _v in _窗口开关_磁盘().items():
@@ -2161,15 +2190,16 @@ def main():
         return fix_window(CFG, log, 强制)
 
     def get_gui():
-        if gui_box["gui"] is None:
-            _固定窗口(强制=True)
-            gui_box["gui"] = WeChatGUI()
-            # 静音 wechatauto 的 ensure_visible / bring_to_front / _minimize_blockers：
-            # 防止发送时它偷偷最小化遮挡窗口、硬抢前台。图片/切会话的显式前台路径
-            # 由本文件自己控制，不受这三个空操作影响。
-            静音窗口操作(gui_box["gui"])
-            log("WeChatGUI 已就绪（窗口操作已静音）")
-        return gui_box["gui"]
+        return ensure_gui_main_window(
+            gui_box=gui_box,
+            gui_cls=WeChatGUI,
+            cfg=CFG,
+            log=log,
+            fix_fn=lambda cfg, lg, force: _固定窗口(强制=force),
+            find_main_fn=lambda lg: find_main_window(lg),
+            quiet_fn=静音窗口操作,
+            park_fn=park_popout_windows,
+        )
 
     def _强设前台(hwnd):
         return strong_foreground(hwnd, log)
@@ -2561,6 +2591,8 @@ def main():
 
                 h = _微信主窗()
                 if h:
+                    if not CFG.get("固定窗口"):
+                        sanitize_normal_position(h, log=log)
                     win32gui.ShowWindow(h, 9)          # SW_RESTORE
                     # 恢复显示会按系统记的「正常位置」把窗口打回旧尺寸（600×541 的窄窗口），
                     # 窄窗口的会话列表/搜索框不在 UIA 树里，切会话必失败 —— 摆回来
@@ -2914,6 +2946,12 @@ def main():
                     if 可见 and _取idle_ms() >= 1500:
                         if send_lock.acquire(blocking=False):
                             try:
+                                # 每 60 秒轻量归位一次滞留在物理屏的独立子窗；
+                                # 失败静默，绝不影响保活主流程。
+                                try:
+                                    park_popout_windows(CFG, log)
+                                except Exception:
+                                    pass
                                 gui = gui_box.get("gui")
                                 if gui is not None:
                                     # 只读缓存引擎，不在保活线程里新建/激活窗口
@@ -5113,6 +5151,7 @@ def main():
     批近期 = {}             # chat -> [{"t": 消息时间, "sid": 发送人}] 最近 2 分钟
     批退避 = {}             # chat -> 连续 [不回] 的批数
     批连聊 = {}             # chat -> 未被点名连续自发接话的轮数（防和群里其他 AI 无限对飙）
+    批熔断积压 = {}  # chat -> {"rows": [...], "dropped": int}
     批上次发言 = {}         # chat -> 小鲸鱼上次实际发言的时间
     批上次消息 = {}         # chat -> 最后收到消息的时间（算 15 分钟静默复位）
     批点名 = set()          # batchId -> 本批有人 at_me
@@ -5289,15 +5328,31 @@ def main():
                             批退避[chat] = 0
                         退避 = 0
                         log("批退避归零（%s）：群静默超过 15 分钟" % chat)
-                    if 连聊 and 上次发言 and now - 上次发言 > COOLDOWN_RESET_SEC:
-                        with 批锁:
-                            批连聊[chat] = 0
-                        连聊 = 0
+                    # 按群近 60 秒热度选连聊熔断档位；自适应关掉则用固定配置。
+                    stats = recent_stats(近期, now)
+                    mute_policy = resolve_streak_policy(
+                        stats,
+                        adaptive=bool(CFG.get("连聊熔断自适应", True)),
+                        fixed_limit=CFG.get("连聊熔断轮数", 5),
+                        fixed_cool_sec=CFG.get("连聊熔断冷却秒", 300))
+                    连聊熔断轮数 = int(mute_policy.get("limit") or 0)
+                    连聊冷却秒 = float(mute_policy.get("cool_sec") or 0.0)
+                    if 连聊 and 上次发言:
+                        # 满硬熔断阈值后必须等满该档冷却秒才归零；limit=0 表示不熔断。
+                        if 连聊熔断轮数 > 0 and 连聊 >= 连聊熔断轮数:
+                            该归零 = (now - 上次发言) >= 连聊冷却秒
+                        else:
+                            该归零 = (now - 上次发言) > COOLDOWN_RESET_SEC
+                        if 该归零:
+                            with 批锁:
+                                批连聊[chat] = 0
+                            连聊 = 0
                     节奏 = batch_pacing(
                         b["rows"], now, 基准最短, 基准静默, 基准最长,
                         recent=近期, idle=闲, last_spoke_at=上次发言,
                         backoff_streak=退避, adaptive=自适应,
-                        consecutive_replies=连聊, jitter=抖动)
+                        consecutive_replies=连聊, jitter=抖动,
+                        cooldown_streak=mute_policy["cooldown_streak"])
                     if 节奏.get("backoff_reset"):
                         with 批锁:
                             批连聊[chat] = 0
@@ -5312,6 +5367,10 @@ def main():
                     if not ((长 >= 最短秒 and 闲 >= 静默秒) or 长 >= 最长秒):
                         continue                  # 还在攒，接着等
                     if 闲 > 过期秒:
+                        if 连聊熔断轮数 > 0 and 连聊 >= 连聊熔断轮数 and b.get("rows"):
+                            with 批锁:
+                                批熔断积压[chat] = append_mute_buffer(
+                                    批熔断积压.get(chat), b["rows"][-20:], now)
                         with 批锁:
                             批.pop(chat, None)
                         log("批量过期（%.0f 秒没人说话）丢掉：%s" % (闲, chat))
@@ -5323,6 +5382,28 @@ def main():
                     if not b or not b["rows"]:
                         continue
                     rows = b["rows"][-20:]
+                    muted, mute_reason = should_mute_streak(
+                        连聊, 上次发言, now, rows, is_master,
+                        limit=连聊熔断轮数, cool_sec=连聊冷却秒)
+                    if mute_reason in ("expired", "at_me", "master") and 连聊 > 0:
+                        with 批锁:
+                            批连聊[chat] = 0
+                        if mute_reason == "expired":
+                            log("连聊熔断解除（%s）：档位=%s｜轮数=%d｜冷却=%.0f 秒｜冷却已满" % (
+                                chat, mute_policy["tier"], 连聊熔断轮数, 连聊冷却秒))
+                    if muted:
+                        with 批锁:
+                            批熔断积压[chat] = append_mute_buffer(
+                                批熔断积压.get(chat), rows, now)
+                            积压条数 = len(批熔断积压[chat].get("rows") or [])
+                        log("连聊熔断（%s）：档位=%s｜轮数=%d｜冷却=%.0f 秒｜"
+                            "未被点名连续自发接话已满 %d 轮，"
+                            "跳过转进 DSH（剩余冷却 %.0f 秒，静默积压 %d 条）" % (
+                                chat, mute_policy["tier"], 连聊熔断轮数, 连聊冷却秒,
+                                连聊,
+                                max(0.0, 连聊冷却秒 - (now - 上次发言)),
+                                积压条数))
+                        continue
                     批点名本批 = any(bool(r.get("at")) for r in rows)
                     batchId = "b-" + hashlib.md5(
                         ("%s|%.3f|%.3f" % (chat, b["首"], now)).encode("utf-8")
@@ -5339,6 +5420,15 @@ def main():
                     if not pkgs:
                         continue
                     mixed = len(pkgs) > 1 or (pkgs[0]["owner"] and len(pkgs[0]["rows"]) < len(rows))
+                    # 熔断期间积压的静默记录：只要走到正常放行就取出（不依赖 mute_reason，
+                    # 到点提前归零也会走这里），仅附加到第 1 包。
+                    with 批锁:
+                        raw_buf = 批熔断积压.pop(chat, None)
+                    recap_rows, recap_dropped = pop_mute_buffer(raw_buf, now)
+                    recap_text = format_mute_recap(recap_rows, recap_dropped)
+                    if recap_text:
+                        log("熔断静默记录（%s）：附带 %d 条，省略更早 %d 条" % (
+                            chat, len(recap_rows), recap_dropped))
                     ok_all = True
                     for i, pk in enumerate(pkgs):
                         if i > 0 and not ok_all:
@@ -5346,6 +5436,8 @@ def main():
                             break
                         pkg_rows = pk["rows"]
                         正文 = batch_text(chat, pkg_rows, hint_for(pk, mixed))
+                        if i == 0 and recap_text:
+                            正文 = recap_text + "\n" + 正文
                         最后 = pkg_rows[-1]
                         batch_senders = []
                         _seen_sid = set()
@@ -5573,15 +5665,11 @@ def main():
                 nickname = db.get_nickname(sender) or ""
             except Exception:
                 pass
-            # 拍一拍的显示名（微信 title / 群名片）优先，别被空昵称或「某人 / 群友」覆盖；
-            # 查名全失败时保持空串，绝不把裸 wxid 写进人物卡。
-            if _pat_from_name and _pat_from_name not in (
-                    "你", "我", "某人", "系统", "系统消息", "群友", "微信里的人"):
-                nickname = _pat_from_name
-            if _pat_from_id and (not nickname or nickname == _pat_from_id
-                                 or str(nickname).strip().lower().startswith("wxid_")):
-                # db.get_nickname 查不到时会原样返回 wxid，这里按「查名失败」处理
-                nickname = ""
+            # 拍一拍统一与普通消息保持「个人昵称/备注优先」，仅在 db_name 无效时再用拍一拍
+            # 显示名（微信 title / 群名片）兜底，避免群名片与个人昵称来回覆盖误触改名检测。
+            if _pat_from_id or _pat_from_name:
+                nickname = resolve_pat_sender_name(
+                    nickname, _pat_from_name, _pat_from_id or sender)
             is_group = str(username).endswith("@chatroom")
 
             # 屏蔽名单：微信运动之类，既不读也不回，日记也不记
@@ -5683,7 +5771,7 @@ def main():
                 hint = (
                     "（这条点名了你，必须回。）"
                     if at_me
-                    else "（没点你名：想插就插一句，一句就够，别追着说；不想接就只回 [不回]。）"
+                    else "（没点你名：想插话就自然接话，短说或连发几句都行，别写长篇大论；不想接就只回 [不回]。）"
                 )
                 content = (prefix or "") + hint + content
 

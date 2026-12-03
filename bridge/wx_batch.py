@@ -12,7 +12,7 @@ import re
 
 HINT_MENTION = "（有人点你名了，必须回。）"
 HINT_MIXED_OWNER = "（主人在这批里说了话；这几句是他说的。）"
-HINT_PLAIN = "（这一小段攒着一起给你看的。想插就插一句，最多一句，别追着说；不想接就只回 [不回]。）"
+HINT_PLAIN = "（这一小段攒着一起给你看的。想插话就自然接话，短说或连发几句都行，别写长篇大论；不想接就只回 [不回]。）"
 
 # 「[不回]」的几种写法：方括号、中文六角括号，中间允许空格
 SILENCE_MARK = re.compile(r"[\[【]\s*不回\s*[\]】]")
@@ -490,6 +490,14 @@ HOT_WINDOW_SEC = 55.0            # 伙伴发言后 55 秒内算热聊（收紧�
 HOT_COOLDOWN_STREAK = 2          # 未被点名连续自发接话满 2 轮，下一轮自动进入连聊降温
 COOLDOWN_FACTOR = 1.4            # 连聊降温倍率：常态基准 ×1.4（上限 90 秒）
 COOLDOWN_RESET_SEC = 180.0       # 超过 3 分钟没开口，连聊计数自动归零
+# 兼容旧常量：新逻辑走 resolve_streak_policy 的动态三档，默认值仍保留。
+STREAK_MUTE_LIMIT = 3            # 未被点名连续自发接话满 3 轮触发连聊熔断
+STREAK_MUTE_SEC = 600.0          # 连聊熔断静默冷却 10 分钟（600 秒）
+# 动态三档：按群近 60 秒活跃度自动切轮数 / 冷却秒。
+STREAK_TIER_FIXED = "固定配置"
+STREAK_TIER_FLOOD = "密群刷屏"
+STREAK_TIER_SLOW = "慢聊宽松"
+STREAK_TIER_NORMAL = "常态水群"
 MENTION_SILENCE_SEC = 5.0        # 点名：只要静默 5 秒就发
 FLOOD_WINDOW_SEC = 60.0          # 刷屏看最近 60 秒
 FLOOD_MSG_COUNT = 8              # 近 60 秒 >= 8 条 = 刷屏
@@ -545,9 +553,36 @@ def recent_stats(recent, now, window=FLOOD_WINDOW_SEC):
     }
 
 
+def resolve_streak_policy(stats, adaptive=True, fixed_limit=5,
+                          fixed_cool_sec=300.0):
+    """连聊熔断策略：自适应时按群活跃度动态切三档，关掉则用固定配置。
+
+    stats 来自 recent_stats()：count 近 60 秒条数、senders 发言人数、
+    flood 是否刷屏。返回 tier / limit / cool_sec / cooldown_streak。
+    limit 允许为 0（固定配置里填 0 = 完全关闭熔断）。
+    """
+    s = stats or {}
+    if not adaptive:
+        n = max(0, int(fixed_limit or 0))
+        return {
+            "tier": STREAK_TIER_FIXED,
+            "limit": n,
+            "cool_sec": max(0.0, float(fixed_cool_sec or 0.0)),
+            "cooldown_streak": max(1, n - 1) if n >= 2 else 2,
+        }
+    if s.get("flood"):
+        return {"tier": STREAK_TIER_FLOOD, "limit": 3,
+                "cool_sec": 480.0, "cooldown_streak": 2}
+    if int(s.get("count") or 0) <= 2 and int(s.get("senders") or 0) <= 2:
+        return {"tier": STREAK_TIER_SLOW, "limit": 6,
+                "cool_sec": 180.0, "cooldown_streak": 4}
+    return {"tier": STREAK_TIER_NORMAL, "limit": 5,
+            "cool_sec": 300.0, "cooldown_streak": 3}
+
+
 def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=None,
                  idle=0.0, last_spoke_at=0.0, backoff_streak=0, adaptive=True,
-                 consecutive_replies=0, jitter=0.0):
+                 consecutive_replies=0, jitter=0.0, cooldown_streak=None):
     """算这一批「现在」该用的节奏。
 
     参数：
@@ -559,8 +594,9 @@ def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=Non
       last_spoke_at        伙伴上次在这个群实际发言的时间（0 = 没发过）
       backoff_streak       连续 [不回] 的批数
       adaptive             False = 严格退回基准值
-      consecutive_replies  未被点名连续自发接话的轮数（满 2 轮触发连聊降温）
+      consecutive_replies  未被点名连续自发接话的轮数（满 cooldown_streak 轮触发连聊降温）
       jitter               本批固定随机抖动系数 [-0.25, +0.25]（默认 0.0 供纯单测）
+      cooldown_streak      连聊降温阈值；None = 沿用 HOT_COOLDOWN_STREAK 向后兼容
 
     返回 dict：tier / min / silence / max / backoff / backoff_streak /
               backoff_reset / at_me / reason / stats / cooldown
@@ -575,6 +611,8 @@ def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=Non
     at_me = any(bool(r.get("at")) for r in rows)
     streak = max(0, int(backoff_streak or 0))
     consec = max(0, int(consecutive_replies or 0))
+    cd_streak = (max(1, int(cooldown_streak))
+                 if cooldown_streak is not None else HOT_COOLDOWN_STREAK)
     jit = max(-JITTER_MAX, min(JITTER_MAX, _数(jitter)))
     stats = recent_stats(
         recent if recent is not None else
@@ -621,8 +659,8 @@ def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=Non
                         FLOOD_WINDOW_SEC, stats["count"], stats["senders"],
                         "（高频对线）" if stats["high"] else ""))
 
-    # 连聊降温：未被点名却连续自发接话 >= 2 轮，主动退出热聊/慢聊快接，放慢留白
-    if consec >= HOT_COOLDOWN_STREAK and last_spoke_at and 0 <= now - _数(last_spoke_at) <= COOLDOWN_RESET_SEC:
+    # 连聊降温：未被点名却连续自发接话 >= cooldown_streak 轮，主动退出热聊/慢聊快接，放慢留白
+    if consec >= cd_streak and last_spoke_at and 0 <= now - _数(last_spoke_at) <= COOLDOWN_RESET_SEC:
         cd_min = min(BACKOFF_MIN_CAP_SEC, max(base_min, SLOW_MIN_SEC) * COOLDOWN_FACTOR)
         return 结果(TIER_COOLDOWN, cd_min, max(base_silence, 9.0), max(base_max, 110.0),
                     "连续自发接话 %d 轮，主动放慢呼吸感" % consec, cooldown=True)
@@ -726,3 +764,107 @@ def resolve_takeover(entries, pairs, pending, now):
         else:
             pend[g] = p
     return table, pend
+
+
+def should_mute_streak(consecutive_replies, last_spoke_at, now, rows,
+                       is_master_fn=None, limit=STREAK_MUTE_LIMIT,
+                       cool_sec=STREAK_MUTE_SEC):
+    """「群聊连聊硬熔断」判定：未被点名连续自发接话满 limit 轮时静默。
+
+    返回 (是否熔断, 原因)：
+      - limit <= 0（关闭熔断）           -> (False, "")
+      - 未满 limit                        -> (False, "")
+      - 已满且距上次发言 >= cool_sec      -> (False, "expired") 冷却期满解除
+      - 本批有人 @ 我                     -> (False, "at_me")    点名立刻放行
+      - 本批有主人发言                    -> (False, "master")   主人立刻放行
+      - 其余                              -> (True, "streak_mute")
+    """
+    n_limit = int(limit or 0)
+    if n_limit <= 0:
+        return False, ""
+    n_cool = float(cool_sec or 0.0)
+    if int(consecutive_replies or 0) < n_limit:
+        return False, ""
+    if float(last_spoke_at or 0) > 0 and \
+            (float(now) - float(last_spoke_at)) >= n_cool:
+        return False, "expired"
+    for r in rows or []:
+        if bool(r.get("at")):
+            return False, "at_me"
+    if is_master_fn is not None:
+        for r in rows or []:
+            if is_master_fn(r.get("sid"), r.get("谁")):
+                return False, "master"
+    return True, "streak_mute"
+
+
+# 熔断静默期间错过的群聊，暂存成轻量摘要；恢复放行时作为背景附在首包前。
+MUTE_BUFFER_MAX_ROWS = 30
+MUTE_BUFFER_TTL_SEC = 1800.0
+
+
+def append_mute_buffer(buf, rows, now, max_rows=MUTE_BUFFER_MAX_ROWS,
+                       ttl_sec=MUTE_BUFFER_TTL_SEC):
+    """把新错过的行并入积压缓冲（纯函数，不改传入的 buf）。
+
+    只保留 t/谁/文 三个字段：图、表情引用、at、sid 等一律剥离，避免唤醒时
+    带图爆 token 或干扰权限判定。返回 {"rows": kept, "dropped": dropped}。
+    """
+    now = float(now)
+    ttl_sec = float(ttl_sec)
+    max_rows = max(1, int(max_rows))
+    old_rows = []
+    dropped = 0
+    if isinstance(buf, dict):
+        old_rows = list(buf.get("rows") or [])
+        dropped = int(buf.get("dropped") or 0)
+        old_rows = [r for r in old_rows
+                    if isinstance(r, dict)
+                    and (now - float(r.get("t") or 0)) <= ttl_sec]
+        if not old_rows:
+            dropped = 0
+    fresh = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        item = {
+            "t": float(r.get("t") or now),
+            "谁": str(r.get("谁") or "某人"),
+            "文": (str(r.get("文") or "").strip() or "（图）"),
+        }
+        if (now - item["t"]) <= ttl_sec:
+            fresh.append(item)
+    merged = old_rows + fresh
+    if len(merged) > max_rows:
+        dropped += len(merged) - max_rows
+        merged = merged[-max_rows:]
+    return {"rows": merged, "dropped": dropped}
+
+
+def pop_mute_buffer(buf, now, ttl_sec=MUTE_BUFFER_TTL_SEC):
+    """取出仍未过期的积压行；全部过期或不是 dict 时返回 ([], 0)。"""
+    if not isinstance(buf, dict):
+        return [], 0
+    now = float(now)
+    ttl_sec = float(ttl_sec)
+    valid = [r for r in (buf.get("rows") or [])
+             if isinstance(r, dict)
+             and (now - float(r.get("t") or 0)) <= ttl_sec]
+    if not valid:
+        return [], 0
+    return valid, int(buf.get("dropped") or 0)
+
+
+def format_mute_recap(rows, dropped=0):
+    """把积压行拼成一段背景说明；没有有效行时返回空串。"""
+    if not rows:
+        return ""
+    lines = []
+    for r in rows:
+        t = float(r.get("t") or 0)
+        stamp = time.strftime("%H:%M", time.localtime(t)) if t else "??:??"
+        lines.append("[%s] %s：%s" % (
+            stamp, r.get("谁") or "某人", (r.get("文") or "（图）").strip()))
+    drop_note = ("，已省略更早 %d 条" % int(dropped)) if int(dropped or 0) > 0 else ""
+    return ("（以下为刚才连聊熔断静默期间错过的群聊记录（共 %d 条%s），"
+            "仅作背景参考：\n%s\n）" % (len(rows), drop_note, "\n".join(lines)))

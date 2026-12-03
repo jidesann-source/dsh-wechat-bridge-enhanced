@@ -1277,6 +1277,37 @@ def _extract_pat(raw_text, self_names=None, name_resolver=None, self_wxids=None)
     }
 
 
+_GENERIC_PAT_SENDER_NAMES = frozenset({
+    "你", "我", "某人", "系统", "系统消息", "群友", "微信里的人",
+})
+
+
+def resolve_pat_sender_name(db_name, pat_name="", wxid=""):
+    """拍一拍入站发送人署名：个人昵称/备注优先，查不到才用拍一拍显示名兜底。
+
+    普通消息一直报 db.get_nickname(sender) 的个人昵称/备注；若拍一拍用群名片覆盖个人昵称，
+    同一个 wxid 会在「个人昵称 ↔ 群名片」之间反复横跳并误触发宿主改名检测。
+    """
+    uid = str(wxid or "").strip()
+
+    def _clean_valid(val):
+        s = str(val or "").strip()
+        if not s:
+            return ""
+        if uid and s == uid:
+            return ""
+        if s.lower().startswith("wxid_"):
+            return ""
+        if s in _GENERIC_PAT_SENDER_NAMES:
+            return ""
+        return s
+
+    primary = _clean_valid(db_name)
+    if primary:
+        return primary
+    return _clean_valid(pat_name)
+
+
 def parse_system_event(raw, mtype="", recent_cache=None, self_names=None,
                        name_resolver=None, self_wxids=None):
     """识别撤回 / 拍一拍系统消息。

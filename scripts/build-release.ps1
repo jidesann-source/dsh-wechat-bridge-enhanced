@@ -90,6 +90,18 @@ New-Item -ItemType Directory -Path $installerDest -Force | Out-Null
 Copy-Item -LiteralPath $tgz.FullName -Destination (Join-Path $stage $tgz.Name)
 Copy-Item -LiteralPath "$root\README.md" -Destination "$stage\README.md"
 Copy-Item -LiteralPath "$root\LICENSE" -Destination "$stage\LICENSE"
+# 新人上手材料：人设模板 + 使用指南一并放进离线包，保持根目录 / docs 结构。
+$agentsTemplate = Join-Path $root "AGENTS.template.md"
+if (-not (Test-Path -LiteralPath $agentsTemplate -PathType Leaf)) {
+    throw "AGENTS.template.md 不存在：$agentsTemplate"
+}
+Copy-Item -LiteralPath $agentsTemplate -Destination (Join-Path $stage "AGENTS.template.md") -Force
+$docsSrc = Join-Path $root "docs"
+if (Test-Path -LiteralPath $docsSrc -PathType Container) {
+    $docsDest = Join-Path $stage "docs"
+    New-Item -ItemType Directory -Path $docsDest -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $docsSrc "*") -Destination $docsDest -Recurse -Force
+}
 # Copy each file by relative path; -LiteralPath would not expand * and silently skip installer scripts.
 foreach ($f in $installerFiles) {
     $rel = $f.FullName.Substring($installerSrc.Length).TrimStart('\', '/')
