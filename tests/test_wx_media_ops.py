@@ -4479,6 +4479,32 @@ def test_wx_window_popout_read_none_does_not_lock_queue():
     assert wx_window.popout_self_residue(777) == ""
 
 
+def test_wx_ops_should_apply_pacing_delay_skips_retries_and_urgent():
+    assert wx_ops.should_apply_pacing_delay(0, False) is True
+    assert wx_ops.should_apply_pacing_delay(1, False) is False
+    assert wx_ops.should_apply_pacing_delay(5, False) is False
+    assert wx_ops.should_apply_pacing_delay(0, True) is False
+    assert wx_ops.should_apply_pacing_delay("0", False) is True
+    assert wx_ops.should_apply_pacing_delay("2", False) is False
+
+
+def test_wx_ops_extract_heartbeat_commands():
+    assert wx_ops.extract_heartbeat_commands(None) == []
+    assert wx_ops.extract_heartbeat_commands({"ok": True}) == []
+    cmds = wx_ops.extract_heartbeat_commands({
+        "ok": True,
+        "commands": [
+            {"action": "repark_popouts", "payload": {"a": 1}},
+            "  repark_popouts  ",
+            {"action": ""},
+            123,
+        ],
+    })
+    assert len(cmds) == 2
+    assert cmds[0] == {"action": "repark_popouts", "payload": {"a": 1}}
+    assert cmds[1] == {"action": "repark_popouts", "payload": {}}
+
+
 if __name__ == "__main__":
     import traceback
 

@@ -65,6 +65,7 @@ from wx_media import (
 from wx_ops import (
     HealthTracker, calc_typing_delay, calc_reply_pacing_delay, calc_defer_retry,
     cleanup_old_files, notify_windows, send_with_defer_retry,
+    should_apply_pacing_delay, extract_heartbeat_commands,
 )
 from wx_window import (
     detect_fullscreen_app, detect_ime_active, draft_has_content,
@@ -103,11 +104,11 @@ except Exception:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_PATH = os.path.join(HERE, "bridge.log")
-# 2026-11-30：日志改成滚动 + 双写。原 bridge.log 以前每次启动都被截断，重启就丢现场；
-# 现在追加写、按 5MB 滚动 3 份，同时在 ~/.dsh/logs 留一份好翻的。
+# 日志滚动单写：优先写 ~/.dsh/logs/wechat-bridge.log（2MB × 3 份），避免双写两份重复大日志；
+# 仅主日志目录不可写时才兜底落到 bridge.log。
 LOG_HOME = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
 LOG_HOME_PATH = os.path.join(LOG_HOME, "logs", "wechat-bridge.log")
-LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_MAX_BYTES = 2 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
 _LOG = None
 _LOG_LOCK = threading.Lock()
@@ -116,13 +117,27 @@ _LOG_LOCK = threading.Lock()
 UIA_COMPAT = True
 
 
+class _SafeRotatingFileHandler(RotatingFileHandler):
+    """Windows 下若旧进程或外部工具占用日志文件，滚动重命名遇 PermissionError 时静默跳过。"""
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except PermissionError:
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except Exception:
+                    pass
+
+
 def make_rotating_handler(path, max_bytes=LOG_MAX_BYTES, backup_count=LOG_BACKUP_COUNT):
     """建一个 UTF-8 滚动文件 handler；目录不存在就自动建。"""
     folder = os.path.dirname(os.path.abspath(path))
     if folder:
         os.makedirs(folder, exist_ok=True)
-    h = RotatingFileHandler(path, maxBytes=int(max_bytes),
-                            backupCount=int(backup_count), encoding="utf-8")
+    h = _SafeRotatingFileHandler(path, maxBytes=int(max_bytes),
+                                 backupCount=int(backup_count), encoding="utf-8")
     h.setFormatter(logging.Formatter("%(message)s"))
     return h
 
@@ -143,11 +158,16 @@ def _get_logger():
                 old.close()
             except Exception:
                 pass
+        added = False
         for path in (LOG_HOME_PATH, LOG_PATH):
             try:
                 logger.addHandler(make_rotating_handler(path))
+                added = True
+                break
             except Exception:
                 pass
+        if not added:
+            logger.addHandler(logging.NullHandler())
         _LOG = logger
         return logger
 
@@ -4116,22 +4136,23 @@ def main():
                         index = 1
                     if gid:
                         组内序号[gid] = max(int(组内序号.get(gid, 0)), index + 1)
-                    if index > 0 and not item.get("urgent"):
-                        delay = raw_delay if raw_delay > 0 \
-                            else calc_typing_delay(item.get("text") or "")
-                        if delay > 0:
-                            log("拟人停顿 %.1f 秒（拆条第 %d 条）" % (delay, index + 1))
-                            time.sleep(delay)
-                    elif index == 0 and not item.get("urgent"):
-                        # 群聊首条也加轻量阅读+打字拟人停顿（带随机抖动），避免模型回完 1 秒准点秒弹
-                        if str(item.get("chat") or "") in (CFG.get("批量群") or []):
-                            first_delay = calc_reply_pacing_delay(
-                                item.get("text") or "",
-                                jitter=random.uniform(-0.25, 0.25),
-                            )
-                            if first_delay > 0:
-                                log("拟人停顿 %.1f 秒（群聊首条打字）" % first_delay)
-                                time.sleep(first_delay)
+                    if should_apply_pacing_delay(延后次数, item.get("urgent")):
+                        if index > 0:
+                            delay = raw_delay if raw_delay > 0 \
+                                else calc_typing_delay(item.get("text") or "")
+                            if delay > 0:
+                                log("拟人停顿 %.1f 秒（拆条第 %d 条）" % (delay, index + 1))
+                                time.sleep(delay)
+                        elif index == 0:
+                            # 群聊首条也加轻量阅读+打字拟人停顿（带随机抖动），避免模型回完 1 秒准点秒弹
+                            if str(item.get("chat") or "") in (CFG.get("批量群") or []):
+                                first_delay = calc_reply_pacing_delay(
+                                    item.get("text") or "",
+                                    jitter=random.uniform(-0.25, 0.25),
+                                )
+                                if first_delay > 0:
+                                    log("拟人停顿 %.1f 秒（群聊首条打字）" % first_delay)
+                                    time.sleep(first_delay)
 
                     # ⭐ 发送放进子线程带超时：微信窗口被最小化/被抢焦点时，UIA 有可能一直等下去，
                     #    以前就这么把整条出站循环堵死了 —— 后面的消息全卡在这儿不发。
@@ -5869,7 +5890,28 @@ def main():
         while True:
             # 心跳失败静默：老宿主没这个路由也正常，不能因此刷日志/掉线
             try:
-                http_json("/dsh-wechat-bridge/heartbeat", health.snapshot())
+                hb_payload = health.snapshot()
+                try:
+                    _mw = find_main_window(None)
+                    if _mw:
+                        import win32gui as _wg
+                        if not _wg.IsIconic(_mw):
+                            _l, _t, _r, _b = _wg.GetWindowRect(_mw)
+                            if (_r - _l) >= 320 and (_b - _t) >= 240:
+                                hb_payload["main_window_rect"] = {
+                                    "左": int(_l), "上": int(_t),
+                                    "宽": int(_r - _l), "高": int(_b - _t),
+                                }
+                except Exception:
+                    pass
+                hb_resp = http_json("/dsh-wechat-bridge/heartbeat", hb_payload)
+                for _cmd in extract_heartbeat_commands(hb_resp):
+                    if _cmd.get("action") == "repark_popouts":
+                        try:
+                            park_popout_windows(CFG, log)
+                            log("已执行宿主指令：重新泊车所有独立子窗到副屏")
+                        except Exception as _pe:
+                            log("执行重新泊车副屏指令失败：", repr(_pe))
             except Exception:
                 pass
 

@@ -621,3 +621,37 @@ def notify_windows(title, message):
         return True
     except Exception:
         return False
+
+
+def should_apply_pacing_delay(retries=0, urgent=False):
+    """纯函数：判断本条出站是否应执行拟人打字停顿。
+
+    延后重试（retries > 0）或紧急消息（urgent=True）必须跳过拟人停顿：
+    首次发送前已经等待过，重试阶段再白睡 3~6 秒极易错过主人停手空窗，
+    把正常消息拖到 180 秒延后上限被放弃。
+    """
+    if urgent:
+        return False
+    try:
+        return int(retries or 0) <= 0
+    except Exception:
+        return True
+
+
+def extract_heartbeat_commands(resp):
+    """纯函数：从宿主 /heartbeat 响应里提取待执行的运维指令列表。"""
+    if not isinstance(resp, dict):
+        return []
+    raw = resp.get("commands")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if isinstance(item, dict):
+            action = str(item.get("action") or "").strip()
+            if action:
+                out.append({"action": action, "payload": item.get("payload") or {}})
+        elif isinstance(item, str) and item.strip():
+            out.append({"action": item.strip(), "payload": {}})
+    return out
+

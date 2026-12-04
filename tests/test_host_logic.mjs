@@ -83,6 +83,9 @@ const {
   BUILTIN_CHAT_BASE_PROMPT,
   shouldInjectChatBase,
   evaluateBridgeCapabilities,
+  detectBiliToolFromNames,
+  detectBiliToolFromProfile,
+  resolveBiliCapability,
 } = await import(模块地址)
 
 // 再拿一份命名空间：新增导出还没实现时，只有 chatId 用例失败，不会拖垮整份文件。
@@ -155,6 +158,8 @@ const 默认配置 = {
   大事件总结时间: '23:50',
   大事件日报私聊主人: false,
   内置聊天基座: true,
+  视觉走宿主账号: true,
+  宿主辅助模型: '',
 }
 
 test('normalizeConfig：保留手写 json 里的未知 / 高级键', () => {
@@ -2938,6 +2943,71 @@ test('evaluateBridgeCapabilities：可选生态 / 语音缺失不会进 missingR
   assert.equal(r.items.find((x) => x.key === 'ecosystem').status, 'warn')
 })
 
+test('detectBiliToolFromNames：识别字符串和对象形态的 B 站看片工具', () => {
+  assert.equal(detectBiliToolFromNames(['bash', 'bili_humanism_read']), 'bili_humanism')
+  assert.equal(detectBiliToolFromNames([{ name: 'wx_say' }, { id: 'bili_humanism' }]), 'bili_humanism')
+  assert.equal(detectBiliToolFromNames([{ name: 'her_transcript' }]), 'her')
+  assert.equal(detectBiliToolFromNames(['her_watch']), 'her')
+  assert.equal(detectBiliToolFromNames(['bash', 'wx_say']), '')
+  assert.equal(detectBiliToolFromNames(null), '')
+})
+
+test('detectBiliToolFromProfile：仅在启用且已安装时识别 dsh-bili-humanism', () => {
+  assert.equal(
+    detectBiliToolFromProfile({
+      bundles: ['@deepseek-ai/dsh-base', 'dsh-bili-humanism'],
+      dependencies: { 'dsh-bili-humanism': '1.11.5' },
+      installedPackages: ['dsh-bili-humanism'],
+    }),
+    'bili_humanism',
+  )
+  // 若用户已从 bundles 禁用，即使 dependencies 还在也不能算就绪
+  assert.equal(
+    detectBiliToolFromProfile({
+      bundles: ['@deepseek-ai/dsh-base'],
+      dependencies: { 'dsh-bili-humanism': '1.11.5' },
+      installedPackages: ['dsh-bili-humanism'],
+    }),
+    '',
+  )
+  // 若目录实际未装，也不能算就绪
+  assert.equal(
+    detectBiliToolFromProfile({
+      bundles: ['dsh-bili-humanism'],
+      installedPackages: [],
+    }),
+    '',
+  )
+  // 无 bundles 字段时允许退回 dependencies
+  assert.equal(
+    detectBiliToolFromProfile({
+      dependencies: { 'dsh-bili-humanism': '^1.0.0' },
+      installedPackages: ['dsh-bili-humanism'],
+    }),
+    'bili_humanism',
+  )
+})
+
+test('resolveBiliCapability：默认会话未命中时穿透其它活会话与 profile 兜底', () => {
+  assert.equal(
+    resolveBiliCapability({
+      toolLists: [['bash', 'wx_say'], ['wx_say', 'her_watch']],
+      profilePkg: { dsh: { profile: { bundles: ['dsh-bili-humanism'] } } },
+      installedPackages: ['dsh-bili-humanism'],
+    }),
+    'her',
+  )
+  assert.equal(
+    resolveBiliCapability({
+      toolLists: [['bash', 'wx_say']],
+      profilePkg: { dsh: { profile: { bundles: ['dsh-bili-humanism'] } } },
+      installedPackages: ['dsh-bili-humanism'],
+    }),
+    'bili_humanism',
+  )
+  assert.equal(resolveBiliCapability({ toolLists: [[]], profilePkg: null }), '')
+})
+
 test('normalizeConfig：内置聊天基座默认开，只有明确 false 才关', () => {
   assert.equal(normalizeConfig({}, 默认配置).内置聊天基座, true)
   assert.equal(normalizeConfig(null, 默认配置).内置聊天基座, true)
@@ -2951,5 +3021,443 @@ test('normalizeConfig：内置聊天基座非法值回退 true，未知键照旧
     assert.equal(got.内置聊天基座, true, JSON.stringify(值))
     assert.equal(got.自定义键, 42)
   }
+})
+
+// ---------- client.js 设置页六分页渲染回归测试 ----------
+
+test('client.js：六分页架构可正常注册、全页签切换渲染无异常且顶栏响应脏态', async () => {
+  const fs = await import('node:fs')
+  const vm = await import('node:vm')
+  const { fileURLToPath } = await import('node:url')
+  const clientPath = fileURLToPath(new URL('../lib/client.js', import.meta.url))
+  const code = fs.readFileSync(clientPath, 'utf8')
+
+  const createMockReact = () => {
+    let states = []
+    let refs = []
+    let stateIdx = 0
+    let refIdx = 0
+    let activeSetterCount = 0
+    const ReactMock = {
+      createElement(type, props, ...children) {
+        return { type, props: props || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }
+      },
+      useState(init) {
+        const i = stateIdx++
+        if (states.length <= i) states.push(typeof init === 'function' ? init() : init)
+        const setter = (val) => {
+          activeSetterCount++
+          states[i] = typeof val === 'function' ? val(states[i]) : val
+        }
+        return [states[i], setter]
+      },
+      useRef(init) {
+        const i = refIdx++
+        if (refs.length <= i) refs.push({ current: init })
+        return refs[i]
+      },
+      useCallback(fn) { return fn },
+      useEffect() {},
+    }
+    const renderTree = (Comp, props = {}) => {
+      stateIdx = 0
+      refIdx = 0
+      const expand = (node) => {
+        if (!node || typeof node !== 'object') return node
+        if (typeof node.type === 'function') {
+          // 独立子组件用独立迷你 hooks 槽展开一次即可
+          const saved = { states, refs, stateIdx, refIdx }
+          states = []
+          refs = []
+          stateIdx = 0
+          refIdx = 0
+          try {
+            return expand(node.type(node.props || {}))
+          } finally {
+            states = saved.states
+            refs = saved.refs
+            stateIdx = saved.stateIdx
+            refIdx = saved.refIdx
+          }
+        }
+        return { ...node, children: (node.children || []).map(expand) }
+      }
+      return expand(Comp(props))
+    }
+    return { ReactMock, renderTree, getSetterCount: () => activeSetterCount }
+  }
+
+  const collectText = (node) => {
+    if (node == null || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(collectText).join(' ')
+    return (node.children || []).map(collectText).join(' ')
+  }
+  const findButtons = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (node.type === 'button') out.push(node)
+    for (const c of node.children || []) findButtons(c, out)
+    return out
+  }
+  const findCheckboxes = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (node.type === 'input' && node.props && node.props.type === 'checkbox') out.push(node)
+    for (const c of node.children || []) findCheckboxes(c, out)
+    return out
+  }
+
+  const { ReactMock, renderTree } = createMockReact()
+  const store = new Map()
+  let registered = null
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    AbortController,
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    window: {
+      localStorage: {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+      },
+      __ModuleLoader__: {
+        load({ factory }) {
+          const mod = factory((name) => {
+            if (name === 'react') return ReactMock
+            throw new Error('unexpected require: ' + name)
+          })
+          mod.apply({
+            get(k) {
+              if (k !== 'slots') return undefined
+              return {
+                inject(_slot, fn) { fn() },
+                register(meta, Comp) { registered = { meta, Comp } },
+              }
+            },
+          })
+        },
+      },
+    },
+  }
+  vm.runInNewContext(code, sandbox, { filename: 'client.js' })
+  assert.ok(registered && registered.meta.id === 'wechat-bridge')
+
+  const { Comp } = registered
+  // 首帧未拉到数据时应安全显示「读取中…」
+  const loadingTree = renderTree(Comp)
+  assert.match(collectText(loadingTree), /读取中/)
+
+  // 注入完整模拟态，逐个切遍 6 个一级页签与记忆 3 个二级子页
+  const mockState = {
+    ok: true,
+    版本: '1.4.0',
+    DSH地址: 'http://127.0.0.1:4196',
+    桥接: { 运行中: true, 运行秒: 42, python: 'python.exe', venv就绪: true, 依赖就绪: true, 进程日志: ['bridge ok'] },
+    日志: ['host ok'],
+    活着的会话: [{ id: 'session-11112222', 标题: '默认测试会话' }],
+    最近聊天: [{ 名: '测试群', 类型: '群聊', 成员: ['张三'] }],
+    绑定情况: [{ 聊天: '测试群', 会话标题: '默认测试会话', 活着: true }],
+    健康: { 微信在线: true, UIA存活: true, 独立子窗: ['测试群'], 队列积压: 0, 看图缓存条数: 12, 人物卡数量: 1, 膨胀会话: [], 最近拦截: [], 上报新鲜: true, 上报距秒: 2 },
+    能力体检: { readyCount: 6, totalCount: 6, hasAgentsMd: true, wsTitle: 'wechat', items: [{ key: 'agents', label: '人设', status: 'ok', summary: '已就绪' }] },
+    人物卡: { wxid_demo: { name: '张三', nickname: '阿三', count: 5, tags: ['爱接梗'], note: '测试印象' } },
+    好感度: { wxid_demo: { name: '张三', score: 12.6, n: 63 } },
+    用量: { users: { wxid_demo: { name: '张三', input: 10000, output: 2000, cacheRead: 500000, turns: 5, days: { '2026-12-05': { input: 10000, output: 2000, cacheRead: 500000, turns: 5 } } } } },
+    配置: {
+      总开关: true,
+      试运行: false,
+      默认会话: 'session-11112222',
+      绑定: [{ 聊天: '测试群', 会话: 'session-11112222' }],
+      屏蔽: [],
+      黑名单: {},
+      主人: ['wxid_owner'],
+      点名触发词: ['助手'],
+      批量群: ['测试群'],
+      看图: true,
+      语音转文字: true,
+      下线自动告别: true,
+      每日大事件总结: true,
+      聊天外号: { 冰群: '测试群' },
+    },
+  }
+
+  // 直接通过 mock React 第 0 个 state（态）喂入模拟态
+  // 重新以带预置状态的加载方式触发，确保 hooks 顺序真实
+  const { ReactMock: React2, renderTree: render2 } = (() => {
+    const m = createMockReact()
+    const origUseState = m.ReactMock.useState
+    let injected = false
+    m.ReactMock.useState = (init) => {
+      if (!injected && init === null) {
+        injected = true
+        return origUseState(mockState)
+      }
+      return origUseState(init)
+    }
+    return m
+  })()
+
+  let Comp2 = null
+  const sandbox2 = {
+    ...sandbox,
+    window: {
+      ...sandbox.window,
+      __ModuleLoader__: {
+        load({ factory }) {
+          const mod = factory(() => React2)
+          mod.apply({
+            get: () => ({
+              inject: (_s, fn) => fn(),
+              register: (_m, C) => { Comp2 = C },
+            }),
+          })
+        },
+      },
+    },
+  }
+  vm.runInNewContext(code, sandbox2, { filename: 'client.js' })
+
+  const clickTab = (tree, labelPrefix) => {
+    const btn = findButtons(tree).find((b) => collectText(b).includes(labelPrefix))
+    assert.ok(btn, `找不到按钮: ${labelPrefix}`)
+    btn.props.onClick()
+    return render2(Comp2)
+  }
+
+  let tree = render2(Comp2)
+  assert.match(collectText(tree), /健康仪表盘/)
+  assert.match(collectText(tree), /用量与费用看板/)
+  assert.match(collectText(tree), /新手上手 & 能力体检/)
+  assert.match(collectText(tree), /已保存/)
+
+  // 切去 路由与权限
+  tree = clickTab(tree, '路由与权限')
+  assert.match(collectText(tree), /会话路由/)
+  assert.match(collectText(tree), /点名触发词/)
+  assert.match(collectText(tree), /屏蔽与黑名单/)
+
+  // 切去 聊天与多模态（验证语音独立成卡 + 通道自测按钮 + 改开关让顶栏亮起「有未保存改动」）
+  tree = clickTab(tree, '聊天与多模态')
+  assert.match(collectText(tree), /说话与表情/)
+  assert.match(collectText(tree), /视觉看图/)
+  assert.match(collectText(tree), /测试当前通道/)
+  assert.match(collectText(tree), /语音听写/)
+  const cbs = findCheckboxes(tree)
+  assert.ok(cbs.length >= 4)
+  cbs[0].props.onChange({ target: { checked: false } })
+  tree = render2(Comp2)
+  assert.match(collectText(tree), /有未保存改动/)
+  assert.match(collectText(tree), /保存设置/)
+
+  // 切去 群聊与节奏
+  tree = clickTab(tree, '群聊与节奏')
+  assert.match(collectText(tree), /群聊频率与批量节奏/)
+  assert.match(collectText(tree), /连聊熔断/)
+  assert.match(collectText(tree), /会话自动轮换/)
+
+  // 切去 记忆与档案（并切遍 3 个子页，验证「自动清理天数」已归位人物卡、好感度可见）
+  tree = clickTab(tree, '记忆与档案')
+  assert.match(collectText(tree), /群友人物卡管理/)
+  assert.match(collectText(tree), /自动清理天数/)
+  assert.match(collectText(tree), /张三/)
+  assert.match(collectText(tree), /好感 12\.6/)
+  tree = clickTab(tree, '聊天窗口外号')
+  assert.match(collectText(tree), /冰群 → 测试群/)
+  tree = clickTab(tree, '群日记与大事件')
+  assert.match(collectText(tree), /群聊大事件记忆库/)
+  assert.match(collectText(tree), /大事件总结时间/)
+
+  // 切去 运维与诊断（验证依赖默认折叠 + 抓取窗口 + 脱敏导出 + 进程/宿主日志切换 + 关于）
+  tree = clickTab(tree, '运维与诊断')
+  assert.match(collectText(tree), /环境与 Python 依赖/)
+  assert.match(collectText(tree), /窗口护航与底层参数/)
+  assert.match(collectText(tree), /抓取当前微信窗口/)
+  assert.match(collectText(tree), /配置脱敏导出/)
+  assert.match(collectText(tree), /bridge ok/)
+  tree = clickTab(tree, '宿主日志')
+  assert.match(collectText(tree), /host ok/)
+  assert.match(collectText(tree), /检查更新/)
+})
+
+// ---------- host_llm.js（DSH 原生免密钥通道）与 host_ops.js（轮转 / 版本 / 脱敏导入导出）----------
+
+test('host_llm.js：目录枚举、优先选轻量识图模型、文本与看图调用全通', async () => {
+  const {
+    parseHostModelSpec,
+    listHostLlmCatalog,
+    resolveHostLlmSelection,
+    callHostLlmText,
+    callHostLlmVision,
+  } = await import(new URL('../lib/host_llm.js', import.meta.url).href)
+
+  assert.deepEqual(parseHostModelSpec('deepseek::deepseek-flash'), { provider: 'deepseek', model: 'deepseek-flash' })
+  assert.deepEqual(parseHostModelSpec('deepseek-flash'), { provider: '', model: 'deepseek-flash' })
+  assert.equal(parseHostModelSpec(''), null)
+
+  let saveImageCalls = 0
+  let streamCalls = 0
+  const fakeCtx = {
+    agentDefaultModel: {
+      currentSelection: () => ({ provider: 'deepseek-account-platform', model: 'deepseek-reasoner' }),
+    },
+    get(name) {
+      if (name === 'llm') {
+        return {
+          listProviders: () => [{ id: 'deepseek-account-platform', name: 'DeepSeek 账号' }],
+          listModels: async () => [
+            { id: 'deepseek-reasoner', name: 'Reasoner', inputModalities: ['text'] },
+            { id: 'deepseek-flash', name: 'Flash', inputModalities: ['text', 'image'] },
+          ],
+          resolveModelInfo: async (_p, m) => ({
+            inputModalities: m === 'deepseek-flash' ? ['text', 'image'] : ['text'],
+          }),
+          resolveCallConfig: async (cfg) => ({ ...cfg, resolved: true }),
+          prepareCall: async (base) => ({
+            stream: async function* () {
+              streamCalls++
+              assert.equal(base.resolved, true)
+              yield { type: 'text-delta', text: '测试回复' }
+              yield { type: 'finish', reason: { kind: 'stop' } }
+            },
+          }),
+        }
+      }
+      if (name === 'attachments') {
+        return {
+          saveImage: async (img) => {
+            saveImageCalls++
+            return { attachmentId: 'att-1', mediaType: img.mediaType }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+
+  const cat = await listHostLlmCatalog(fakeCtx, { force: true })
+  assert.equal(cat.available, true)
+  assert.equal(cat.providers.length, 1)
+  assert.equal(cat.providers[0].models.find((m) => m.id === 'deepseek-flash').image, true)
+
+  // 默认模型是不支持图的 reasoner 时，看图自动优选同账号下支持图的 deepseek-flash
+  const selImg = await resolveHostLlmSelection(fakeCtx, {}, { requireImage: true })
+  assert.deepEqual(selImg, { ok: true, provider: 'deepseek-account-platform', model: 'deepseek-flash' })
+
+  // 显式指定不支持图的模型用于看图时明确拒绝
+  const selBad = await resolveHostLlmSelection(
+    fakeCtx,
+    { 宿主辅助模型: 'deepseek-account-platform::deepseek-reasoner' },
+    { requireImage: true },
+  )
+  assert.equal(selBad.ok, false)
+
+  const txt = await callHostLlmText(fakeCtx, {}, { system: 's', user: 'u' })
+  assert.equal(txt.ok, true)
+  assert.equal(txt.文, '测试回复')
+
+  const vis = await callHostLlmVision(fakeCtx, {}, {
+    dataBuf: Buffer.from([0xff, 0xd8, 0xff]),
+    mime: 'image/jpeg',
+    fileName: 'a.jpg',
+    prompt: '描述',
+  })
+  assert.equal(vis.ok, true)
+  assert.equal(vis.描述, '测试回复')
+  assert.equal(saveImageCalls, 1)
+  assert.equal(streamCalls, 2)
+})
+
+test('host_ops.js：版本比较（含 -enhanced.N）、日志轮转与脱敏导出安全导入', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const {
+    appendRotatingLog,
+    compareVersions,
+    sanitizeConfigForExport,
+    mergeImportedSafeConfig,
+    shouldLogHeartbeat,
+  } = await import(new URL('../lib/host_ops.js', import.meta.url).href)
+
+  // 心跳日志降噪：首次/状态变化必记，稳定态 30 分钟内静默、满 30 分钟保活记一次
+  assert.equal(shouldLogHeartbeat('', '1|1', 1000, 0), true)
+  assert.equal(shouldLogHeartbeat('1|1', '1|1', 60_000, 1000), false)
+  assert.equal(shouldLogHeartbeat('1|1', '0|1', 60_000, 1000), true)
+  assert.equal(shouldLogHeartbeat('1|1', '1|brk', 60_000, 1000), true)
+  assert.equal(shouldLogHeartbeat('1|1', '1|1', 1000 + 30 * 60_000, 1000), true)
+
+  assert.equal(compareVersions('1.4.0-enhanced.6', '1.4.0-enhanced.5'), 1)
+  assert.equal(compareVersions('1.4.0-enhanced.5', '1.4.0'), 1)
+  assert.equal(compareVersions('1.4.0-enhanced.5', '1.4.0-enhanced.5'), 0)
+  assert.equal(compareVersions('1.5.0', '1.4.0-enhanced.9'), 1)
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-host-ops-'))
+  try {
+    const logPath = path.join(dir, 'host.log')
+    const bigLine = 'A'.repeat(40 * 1024) + '\n'
+    appendRotatingLog(logPath, bigLine, { maxBytes: 64 * 1024, backupCount: 2 })
+    appendRotatingLog(logPath, bigLine, { maxBytes: 64 * 1024, backupCount: 2 })
+    appendRotatingLog(logPath, 'fresh-line\n', { maxBytes: 64 * 1024, backupCount: 2 })
+    assert.equal(fs.existsSync(logPath + '.1'), true)
+    assert.match(fs.readFileSync(logPath, 'utf8'), /fresh-line/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+
+  const secretCfg = {
+    看图: true,
+    视觉走宿主账号: true,
+    群回复间隔秒: 45,
+    视觉密钥: 'sk-secret-never-export',
+    令牌: 'tok-secret',
+    主人: ['wxid_private'],
+    绑定: [{ 聊天: '私密群', 会话: 'session-1' }],
+    屏蔽: ['私密人'],
+    黑名单: { 私密群: ['某人'] },
+  }
+  const exported = sanitizeConfigForExport(secretCfg)
+  assert.equal(exported.config.群回复间隔秒, 45)
+  assert.equal(exported.config.视觉密钥, undefined)
+  assert.equal(exported.config.令牌, undefined)
+  assert.equal(exported.config.主人, undefined)
+  assert.equal(exported.config.绑定, undefined)
+  assert.equal(exported.config.黑名单, undefined)
+
+  // 即使恶意导入 JSON 里夹带密钥/主人/绑定，也必须被白名单彻底忽略
+  const imp = mergeImportedSafeConfig(secretCfg, {
+    config: {
+      群回复间隔秒: 20,
+      视觉密钥: 'sk-evil',
+      主人: ['wxid_hacker'],
+      绑定: [],
+    },
+  })
+  assert.equal(imp.ok, true)
+  assert.equal(imp.merged.群回复间隔秒, 20)
+  assert.equal(imp.merged.视觉密钥, 'sk-secret-never-export')
+  assert.deepEqual(imp.merged.主人, ['wxid_private'])
+  assert.equal(imp.merged.绑定.length, 1)
+})
+
+test('host_logic.js：视觉走宿主账号归一化与能力体检免密钥绿灯', () => {
+  assert.equal(normalizeConfig({}, 默认配置).视觉走宿主账号, true)
+  assert.equal(normalizeConfig({ 视觉走宿主账号: false }, 默认配置).视觉走宿主账号, false)
+  assert.equal(normalizeConfig({ 宿主辅助模型: ' p::m ' }, 默认配置).宿主辅助模型, 'p::m')
+
+  const cap = evaluateBridgeCapabilities({
+    hasMaster: true,
+    hasBindings: true,
+    hasVisionKey: false,
+    hasHostLlm: true,
+    hasAgentsMd: true,
+    agentsMdLength: 300,
+    voiceEnabled: true,
+    memeCount: 10,
+    biliTool: 'bili_humanism',
+  })
+  const visItem = cap.items.find((x) => x.key === 'vision')
+  assert.equal(visItem.status, 'ok')
+  assert.match(visItem.summary, /免填密钥/)
 })
 

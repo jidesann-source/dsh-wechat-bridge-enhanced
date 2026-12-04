@@ -20,6 +20,9 @@ $node = if (Test-Path "C:\Program Files\nodejs\node.exe") { "C:\Program Files\no
 Write-Host "=== 1. Syntax checks ===" -ForegroundColor Cyan
 & $Python -m py_compile "$root\bridge\wechat_bridge.py" "$root\bridge\wx_batch.py" "$root\bridge\wx_media.py" "$root\bridge\wx_ops.py" "$root\bridge\wx_window.py"
 & $node --check "$root\lib\host_logic.js"
+& $node --check "$root\lib\host_llm.js"
+& $node --check "$root\lib\host_ops.js"
+& $node --check "$root\lib\vision.js"
 & $node --check "$root\lib\host.js"
 & $node --check "$root\lib\client.js"
 
