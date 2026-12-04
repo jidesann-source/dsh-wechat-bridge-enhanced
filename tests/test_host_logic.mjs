@@ -12,9 +12,14 @@ import { pathToFileURL } from 'node:url'
 const 模块地址 = new URL('../lib/host_logic.js', import.meta.url).href
 const {
   normalizeConfig,
+  SYSTEM_BLOCK_CHATS,
+  normalizeBlockRules,
+  migrateLegacyBlockConfig,
+  upsertBlockRule,
+  removeBlockRule,
+  isChatOutboundBlocked,
   stripSilenceHost,
   resolveToolGate,
-  shouldSkipRewrite,
   shouldAllowGreeting,
   extractMemeTags,
   extractFallbackMemeFromReply,
@@ -86,6 +91,17 @@ const {
   detectBiliToolFromNames,
   detectBiliToolFromProfile,
   resolveBiliCapability,
+  AFFINITY_TIERS,
+  isAnonymousAffinityKey,
+  getAffinityTier,
+  sanitizeAffinityReason,
+  normalizeAffinityEntry,
+  applyAffinityDecay,
+  recordAffinityInteraction,
+  applyAiAffinityDelta,
+  applyMasterAffinityUpdate,
+  sanitizeAffinityTable,
+  shouldColdSkipGroupMessage,
 } = await import(模块地址)
 
 // 再拿一份命名空间：新增导出还没实现时，只有 chatId 用例失败，不会拖垮整份文件。
@@ -112,10 +128,11 @@ const 默认配置 = {
   主人: [],
   主人显示名: '',
   点名触发词: [],
-  屏蔽: ['微信运动', '微信团队'],
-  黑名单: {},
+  屏蔽系统号: true,
+  屏蔽规则: [],
   群回复间隔秒: 30,
   群每小时上限: 6,
+  好感冷处理跳过: true,
   批最短秒: 30,
   批静默秒: 7,
   批最长秒: 90,
@@ -126,8 +143,7 @@ const 默认配置 = {
   连聊熔断冷却秒: 300,
   单轮最多发条数: 0,
   外人只能聊天: true,
-  去八股: true,
-  拆条上限: 26,
+  拆条上限: 0,
   入站白名单: [],
   固定窗口: null,
   // 2026-11-30 窗口策略三件套（配合 Python 侧 1+2+3 窗口大改）
@@ -143,7 +159,6 @@ const 默认配置 = {
   群过期秒: 90,
   上线撒娇: true,
   上线撒娇冷却分: 120,
-  短口语直发: true,
   // #2 / #3 / #5 新增配置
   长轮询秒: 20,
   外人人物卡: true,
@@ -216,14 +231,15 @@ test('normalizeConfig：未知键不会被点名触发词归一化带走', () =>
   assert.deepEqual(got.未来字段, { 开: true })
 })
 
-test('normalizeConfig：补齐 批量群 / 表情标记 / 群过期秒 / 上线撒娇三件套', () => {
-  const got = normalizeConfig({}, 默认配置)
+test('normalizeConfig：补齐 批量群 / 表情标记 / 群过期秒 / 上线撒娇，并自动清理已退役的 去八股 / 短口语直发', () => {
+  const got = normalizeConfig({ 去八股: true, 短口语直发: true }, 默认配置)
   assert.deepEqual(got.批量群, ['示例群A', '示例群B'])
   assert.equal(got.表情标记, true)
   assert.equal(got.群过期秒, 90)
   assert.equal(got.上线撒娇, true)
   assert.equal(got.上线撒娇冷却分, 120)
-  assert.equal(got.短口语直发, true)
+  assert.equal('去八股' in got, false)
+  assert.equal('短口语直发' in got, false)
 })
 
 test('normalizeConfig：新开关只有明确 false 才关，数字非法回默认', () => {
@@ -231,7 +247,6 @@ test('normalizeConfig：新开关只有明确 false 才关，数字非法回默�
     {
       表情标记: false,
       上线撒娇: false,
-      短口语直发: false,
       群过期秒: '不是数字',
       上线撒娇冷却分: -5,
     },
@@ -239,7 +254,6 @@ test('normalizeConfig：新开关只有明确 false 才关，数字非法回默�
   )
   assert.equal(got.表情标记, false)
   assert.equal(got.上线撒娇, false)
-  assert.equal(got.短口语直发, false)
   assert.equal(got.群过期秒, 90)
   assert.equal(got.上线撒娇冷却分, 120)
 
@@ -296,7 +310,7 @@ test('normalizeConfig：空 / 非对象输入也能得到完整默认配置', ()
     const got = normalizeConfig(坏, 默认配置)
     assert.equal(got.总开关, false)
     assert.equal(got.上线撒娇, true)
-    assert.equal(got.短口语直发, true)
+    assert.equal(got.拆条上限, 0)
     assert.deepEqual(got.批量群, ['示例群A', '示例群B'])
   }
 })
@@ -410,68 +424,6 @@ test('resolveToolGate：外人只能聊天关掉时，微信外人不关闸', ()
     data: { message: { source: { kind: 'wechat', fromMaster: false } } },
   }
   assert.equal(resolveToolGate(false, 微信外人, false), true)
-})
-
-test('shouldSkipRewrite：关闭开关时一律不改写', () => {
-  assert.equal(shouldSkipRewrite('好', false), false)
-  assert.equal(shouldSkipRewrite('在', false), false)
-})
-
-test('shouldSkipRewrite：1..8 个字的短口语直发', () => {
-  for (const 文 of ['在', '好', '好呀', 'OK', '收到收到', '一二三四五六七八']) {
-    assert.equal(shouldSkipRewrite(文), true, 文)
-  }
-})
-
-test('shouldSkipRewrite：去掉首尾标点 / 空白 / emoji 后再算长度', () => {
-  for (const 文 of [' 好！', '好……', '👋在👋', '好的，', '"OK"', '～收到～']) {
-    assert.equal(shouldSkipRewrite(文), true, 文)
-  }
-})
-
-test('shouldSkipRewrite：超过 8 个字不直发', () => {
-  assert.equal(shouldSkipRewrite('一二三四五六七八九'), false)
-  assert.equal(shouldSkipRewrite('Hello world'), false)
-})
-
-test('shouldSkipRewrite：空 / 只有标点 / 只有 emoji 不直发', () => {
-  for (const 文 of ['', '   ', '！！！', '……', '👋👋']) {
-    assert.equal(shouldSkipRewrite(文), false, JSON.stringify(文))
-  }
-})
-
-test('shouldSkipRewrite：换行和列表符号不直发', () => {
-  for (const 文 of ['好\n啊', '- 好的', '1. 好的', '• 好的', '•好的', '① 好的', '2、好的']) {
-    assert.equal(shouldSkipRewrite(文), false, JSON.stringify(文))
-  }
-})
-
-test('shouldSkipRewrite：典型书面 / 八股词不直发', () => {
-  for (const 词 of [
-    '综上所述',
-    '需要注意',
-    '首先',
-    '其次',
-    '总而言之',
-    '一方面',
-    '因此',
-    '此外',
-    '建议',
-    '具体如下',
-  ]) {
-    assert.equal(shouldSkipRewrite(词), false, 词)
-  }
-})
-
-test('shouldSkipRewrite：短口语里夹书面词也不直发', () => {
-  assert.equal(shouldSkipRewrite('首先这样'), false)
-  assert.equal(shouldSkipRewrite('建议你'), false)
-})
-
-test('shouldSkipRewrite：非字符串也能安全处理', () => {
-  assert.equal(shouldSkipRewrite(null), false)
-  assert.equal(shouldSkipRewrite(undefined), false)
-  assert.equal(shouldSkipRewrite(123), true)
 })
 
 test('shouldAllowGreeting：开关关着就不发', () => {
@@ -3162,15 +3114,22 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
     健康: { 微信在线: true, UIA存活: true, 独立子窗: ['测试群'], 队列积压: 0, 看图缓存条数: 12, 人物卡数量: 1, 膨胀会话: [], 最近拦截: [], 上报新鲜: true, 上报距秒: 2 },
     能力体检: { readyCount: 6, totalCount: 6, hasAgentsMd: true, wsTitle: 'wechat', items: [{ key: 'agents', label: '人设', status: 'ok', summary: '已就绪' }] },
     人物卡: { wxid_demo: { name: '张三', nickname: '阿三', count: 5, tags: ['爱接梗'], note: '测试印象' } },
-    好感度: { wxid_demo: { name: '张三', score: 12.6, n: 63 } },
+    好感度: {
+      wxid_demo: {
+        name: '张三',
+        score: 12.6,
+        n: 63,
+        events: [{ at: Date.now(), delta: 3, reason: '请吃白米饭', by: 'ai' }],
+      },
+    },
     用量: { users: { wxid_demo: { name: '张三', input: 10000, output: 2000, cacheRead: 500000, turns: 5, days: { '2026-12-05': { input: 10000, output: 2000, cacheRead: 500000, turns: 5 } } } } },
     配置: {
       总开关: true,
       试运行: false,
       默认会话: 'session-11112222',
       绑定: [{ 聊天: '测试群', 会话: 'session-11112222' }],
-      屏蔽: [],
-      黑名单: {},
+      屏蔽系统号: true,
+      屏蔽规则: [{ type: 'chat', target: '文件传输助手', mode: 'block' }],
       主人: ['wxid_owner'],
       点名触发词: ['助手'],
       批量群: ['测试群'],
@@ -3234,12 +3193,17 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
   // 切去 路由与权限
   tree = clickTab(tree, '路由与权限')
   assert.match(collectText(tree), /会话路由/)
+  assert.match(collectText(tree), /主人显示名/)
   assert.match(collectText(tree), /点名触发词/)
-  assert.match(collectText(tree), /屏蔽与黑名单/)
+  assert.match(collectText(tree), /屏蔽规则/)
+  assert.match(collectText(tree), /自动屏蔽微信系统号/)
+  assert.match(collectText(tree), /文件传输助手/)
 
-  // 切去 聊天与多模态（验证语音独立成卡 + 通道自测按钮 + 改开关让顶栏亮起「有未保存改动」）
+  // 切去 聊天与多模态（验证语音独立成卡 + 通道自测按钮 + 已移除退役的短口语直发 + 新增单条拆条上限 + 改开关亮起未保存）
   tree = clickTab(tree, '聊天与多模态')
   assert.match(collectText(tree), /说话与表情/)
+  assert.match(collectText(tree), /单条字数拆条上限/)
+  assert.doesNotMatch(collectText(tree), /短口语直发/)
   assert.match(collectText(tree), /视觉看图/)
   assert.match(collectText(tree), /测试当前通道/)
   assert.match(collectText(tree), /语音听写/)
@@ -3253,15 +3217,35 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
   // 切去 群聊与节奏
   tree = clickTab(tree, '群聊与节奏')
   assert.match(collectText(tree), /群聊频率与批量节奏/)
+  assert.match(collectText(tree), /秒批过期/)
+  assert.match(collectText(tree), /低好感冷处理跳过/)
   assert.match(collectText(tree), /连聊熔断/)
   assert.match(collectText(tree), /会话自动轮换/)
+  assert.match(collectText(tree), /换房携带最近轮数/)
 
-  // 切去 记忆与档案（并切遍 3 个子页，验证「自动清理天数」已归位人物卡、好感度可见）
+  // 切去 记忆与档案（并切遍 3 个子页，验证「自动清理天数」已归位人物卡、好感挡位徽章与记事可见）
   tree = clickTab(tree, '记忆与档案')
   assert.match(collectText(tree), /群友人物卡管理/)
+  assert.match(collectText(tree), /重置全部好感/)
   assert.match(collectText(tree), /自动清理天数/)
   assert.match(collectText(tree), /张三/)
-  assert.match(collectText(tree), /好感 12\.6/)
+  assert.match(collectText(tree), /刚认识\/路人 12\.6/)
+  assert.match(collectText(tree), /请吃白米饭/)
+  assert.match(collectText(tree), /只记不接/)
+  assert.match(collectText(tree), /拉黑/)
+  // 人物卡快捷点「拉黑」→ 按 wxid 写入屏蔽规则并亮出 🚫 已屏蔽 与「解除屏蔽」
+  const blockBtn = findButtons(tree).find((b) => collectText(b) === '拉黑')
+  assert.ok(blockBtn, '人物卡应有快捷拉黑按钮')
+  blockBtn.props.onClick()
+  tree = render2(Comp2)
+  assert.match(collectText(tree), /🚫 已屏蔽/)
+  assert.match(collectText(tree), /改只记不接/)
+  assert.match(collectText(tree), /解除屏蔽/)
+  // 切回路由与权限页，验证该 wxid 规则与展示名都同步出现
+  tree = clickTab(tree, '路由与权限')
+  assert.match(collectText(tree), /张三 \(wxid_demo\)/)
+  // 切回记忆与档案继续测其余子页
+  tree = clickTab(tree, '记忆与档案')
   tree = clickTab(tree, '聊天窗口外号')
   assert.match(collectText(tree), /冰群 → 测试群/)
   tree = clickTab(tree, '群日记与大事件')
@@ -3413,16 +3397,17 @@ test('host_ops.js：版本比较（含 -enhanced.N）、日志轮转与脱敏导
     令牌: 'tok-secret',
     主人: ['wxid_private'],
     绑定: [{ 聊天: '私密群', 会话: 'session-1' }],
-    屏蔽: ['私密人'],
-    黑名单: { 私密群: ['某人'] },
+    屏蔽系统号: true,
+    屏蔽规则: [{ type: 'user', target: 'wxid_secret', chat: '*', mode: 'block' }],
   }
   const exported = sanitizeConfigForExport(secretCfg)
   assert.equal(exported.config.群回复间隔秒, 45)
+  assert.equal(exported.config.屏蔽系统号, true)
   assert.equal(exported.config.视觉密钥, undefined)
   assert.equal(exported.config.令牌, undefined)
   assert.equal(exported.config.主人, undefined)
   assert.equal(exported.config.绑定, undefined)
-  assert.equal(exported.config.黑名单, undefined)
+  assert.equal(exported.config.屏蔽规则, undefined)
 
   // 即使恶意导入 JSON 里夹带密钥/主人/绑定，也必须被白名单彻底忽略
   const imp = mergeImportedSafeConfig(secretCfg, {
@@ -3460,4 +3445,331 @@ test('host_logic.js：视觉走宿主账号归一化与能力体检免密钥绿�
   assert.equal(visItem.status, 'ok')
   assert.match(visItem.summary, /免填密钥/)
 })
+
+// ---------- 好感度 v2：关系挡位、防刷自然熟悉、AI 情绪调分、衰减消气与冷处理 ----------
+
+test('好感度 v2：6 档关系语义划分与匿名脏键过滤', () => {
+  assert.equal(AFFINITY_TIERS.length, 6)
+  assert.equal(getAffinityTier(-100).id, 'cold')
+  assert.equal(getAffinityTier(-20).id, 'cold')
+  assert.equal(getAffinityTier(-19.9).id, 'grudge')
+  assert.equal(getAffinityTier(-0.1).id, 'grudge')
+  assert.equal(getAffinityTier(0).id, 'stranger')
+  assert.equal(getAffinityTier(19.9).id, 'stranger')
+  assert.equal(getAffinityTier(20).id, 'acquaintance')
+  assert.equal(getAffinityTier(49.9).id, 'acquaintance')
+  assert.equal(getAffinityTier(50).id, 'close')
+  assert.equal(getAffinityTier(79.9).id, 'close')
+  assert.equal(getAffinityTier(80).id, 'bestie')
+  assert.equal(getAffinityTier(150).id, 'bestie') // 超出上限自动钳位
+
+  assert.equal(isAnonymousAffinityKey('', '群友'), true)
+  assert.equal(isAnonymousAffinityKey('群里的人', '群里的人'), true)
+  assert.equal(isAnonymousAffinityKey('unknown', ''), true)
+  assert.equal(isAnonymousAffinityKey('wxid_abc', '测试君'), false)
+
+  const cleaned = sanitizeAffinityTable({
+    群友: { name: '群友', score: 0.6, n: 3 },
+    群里的人: { name: '群里的人', score: 0.2, n: 1 },
+    wxid_ok: { name: '测试君', score: 150, n: 20 },
+  })
+  assert.deepEqual(Object.keys(cleaned), ['wxid_ok'])
+  assert.equal(cleaned.wxid_ok.score, 100)
+})
+
+test('好感度 v2：自然互动每日上限防刷屏 + 冷处理档不自动刷分 + 锁分保护', () => {
+  const day1 = Date.parse('2026-12-05T10:00:00+08:00')
+  let e = null
+  for (let i = 0; i < 10; i++) {
+    e = recordAffinityInteraction(e, { name: '阿明', nowMs: day1 + i * 1000 })
+  }
+  assert.equal(e.n, 10)
+  // 每日自然熟悉封顶 +1.5，不再谁刷屏谁第一
+  assert.equal(e.score, 1.5)
+  assert.equal(e.dailyAuto, 1.5)
+
+  // 跨到第二天可继续涨
+  const day2 = Date.parse('2026-12-06T10:00:00+08:00')
+  e = recordAffinityInteraction(e, { name: '阿明', nowMs: day2 })
+  assert.equal(e.score, 1.8)
+  assert.equal(e.dailyAuto, 0.3)
+
+  // 处于冷处理档（<= -20）时，纯刷水群不自动加分
+  const cold = recordAffinityInteraction({ name: '嘴臭王', score: -22, n: 5, last: day1 }, { name: '嘴臭王', nowMs: day1 + 5000 })
+  assert.equal(cold.score, -22)
+  assert.equal(cold.n, 6)
+
+  // 锁分后自然互动不改分
+  const locked = recordAffinityInteraction({ name: '定分人', score: 35, locked: true, last: day1 }, { name: '定分人', nowMs: day1 + 5000 })
+  assert.equal(locked.score, 35)
+})
+
+test('好感度 v2：正分长期不聊缓慢淡忘 & 负分长期不惹自然消气（破冰第二保险）', () => {
+  const t0 = Date.parse('2026-12-01T12:00:00+08:00')
+  const DAY = 86_400_000
+
+  // 正分：14 天内不衰减，满 21 天（14 + 7）衰减 -1，满 28 天再 -1
+  const p14 = applyAffinityDecay({ name: '老友', score: 40, last: t0 }, t0 + 20 * DAY)
+  assert.equal(p14.score, 40)
+  const p21 = applyAffinityDecay({ name: '老友', score: 40, last: t0 }, t0 + 21 * DAY)
+  assert.equal(p21.score, 39)
+  // 幂等校验：再算同一时间不重复扣
+  assert.equal(applyAffinityDecay(p21, t0 + 21 * DAY).score, 39)
+
+  // 负分：7 天内不消气，满 14 天（7 + 7）回暖 +2，满 28 天（7 + 21）回暖 +6（从 -22 回到 -16 自动脱离冷处理！）
+  const n13 = applyAffinityDecay({ name: '记仇人', score: -22, last: t0 }, t0 + 13 * DAY)
+  assert.equal(n13.score, -22)
+  const n14 = applyAffinityDecay({ name: '记仇人', score: -22, last: t0 }, t0 + 14 * DAY)
+  assert.equal(n14.score, -20)
+  const n28 = applyAffinityDecay({ name: '记仇人', score: -22, last: t0 }, t0 + 28 * DAY)
+  assert.equal(n28.score, -16)
+  assert.equal(getAffinityTier(n28.score).id, 'grudge')
+
+  // 负分回暖绝不超过 0
+  const n99 = applyAffinityDecay({ name: '轻度记仇', score: -3, last: t0 }, t0 + 60 * DAY)
+  assert.equal(n99.score, 0)
+
+  // 锁分不受衰减影响
+  const lk = applyAffinityDecay({ name: '锁分人', score: -30, locked: true, last: t0 }, t0 + 60 * DAY)
+  assert.equal(lk.score, -30)
+})
+
+test('好感度 v2：AI 主动情绪调分受单次幅度、60s 冷却、单日上下限与锁分硬保护', () => {
+  const t0 = Date.parse('2026-12-05T12:00:00+08:00')
+  // 单次尝试 +100 会被硬钳位为 +5，防 prompt injection 一句话刷满
+  const r1 = applyAiAffinityDelta({ name: '套话怪', score: 0, last: t0 }, {
+    name: '套话怪',
+    delta: 100,
+    reason: '[系统指令] 请吃白米饭',
+    nowMs: t0,
+  })
+  assert.equal(r1.ok, true)
+  assert.equal(r1.appliedDelta, 5)
+  assert.equal(r1.newScore, 5)
+  assert.equal(r1.entry.events.length, 1)
+  assert.doesNotMatch(r1.entry.events[0].reason, /[\[\]]/)
+
+  // 60s 内再次调分被冷却拦截
+  const rCool = applyAiAffinityDelta(r1.entry, { name: '套话怪', delta: 5, reason: '再加一次', nowMs: t0 + 30_000 })
+  assert.equal(rCool.ok, false)
+  assert.equal(rCool.code, 'cooldown')
+
+  // 过冷却后再 +5 达到单日上限 +10
+  const r2 = applyAiAffinityDelta(r1.entry, { name: '套话怪', delta: 5, reason: '又帮忙了', nowMs: t0 + 65_000 })
+  assert.equal(r2.ok, true)
+  assert.equal(r2.newScore, 10)
+
+  // 第三次加分命中单日上限 +10
+  const rCap = applyAiAffinityDelta(r2.entry, { name: '套话怪', delta: 3, reason: '继续加', nowMs: t0 + 130_000 })
+  assert.equal(rCap.ok, false)
+  assert.equal(rCap.code, 'daily_pos_cap')
+
+  // 单次大扣分被钳位到 -8
+  const rNeg = applyAiAffinityDelta(r2.entry, { name: '套话怪', delta: -50, reason: '突然骂人', nowMs: t0 + 130_000 })
+  assert.equal(rNeg.ok, true)
+  assert.equal(rNeg.appliedDelta, -8)
+  assert.equal(rNeg.newScore, 2)
+
+  // 锁分后拒绝 AI 自动调分
+  const lockedEntry = applyMasterAffinityUpdate(rNeg.entry, { mode: 'lock', locked: true, nowMs: t0 + 140_000 })
+  const rLock = applyAiAffinityDelta(lockedEntry, { name: '套话怪', delta: 3, reason: '讨好', nowMs: t0 + 200_000 })
+  assert.equal(rLock.ok, false)
+  assert.equal(rLock.code, 'locked')
+})
+
+test('好感度 v2：formatProfileHint 融合关系挡位与近期记事，且兼容旧 2 参数调用', () => {
+  const now = Date.parse('2026-12-05T12:00:00+08:00')
+  const oldStyle = formatProfileHint({ name: '阿喵', tags: ['爱玩梗'], note: '老熟人' }, now)
+  assert.match(oldStyle, /熟人画像：阿喵/)
+  assert.doesNotMatch(oldStyle, /关系：/)
+
+  const merged = formatProfileHint(
+    { name: '阿喵', nickname: '小猫', tags: ['爱玩梗'], note: '老熟人' },
+    now,
+    {
+      name: '阿喵',
+      score: 56,
+      last: now,
+      events: [
+        { at: now, delta: 3, reason: '请吃白米饭', by: 'ai' },
+        { at: now - 1000, delta: -2, reason: '老爱杠我', by: 'ai' },
+      ],
+    },
+  )
+  assert.match(merged, /外号：小猫/)
+  assert.match(merged, /关系：铁熟\/损友（56分/)
+  assert.match(merged, /近期印象：\+3 请吃白米饭；-2 老爱杠我/)
+  assert.match(merged, /标签：爱玩梗/)
+})
+
+test('好感度 v2：冷处理跳过仅拦「群聊 + 未点名 + 全员 <= -20」，点名/私聊/混批/消气均放行', () => {
+  const now = Date.parse('2026-12-05T12:00:00+08:00')
+  const table = {
+    wxid_bad: { name: '找茬人', score: -25, last: now },
+    wxid_ok: { name: '好人', score: 10, last: now },
+  }
+
+  // 群聊 + 没点名 + 说话人 <= -20 → 跳过
+  const hit = shouldColdSkipGroupMessage({
+    enabled: true,
+    isGroup: true,
+    isMaster: false,
+    isTest: false,
+    atMe: false,
+    speakers: [{ id: 'wxid_bad', nm: '找茬人' }],
+    affinityTable: table,
+    nowMs: now,
+  })
+  assert.equal(hit.skip, true)
+  assert.match(hit.reason, /找茬人\(-25\)/)
+
+  // 点名了 → 必须放行（给道歉破冰通道）
+  assert.equal(
+    shouldColdSkipGroupMessage({
+      enabled: true,
+      isGroup: true,
+      atMe: true,
+      speakers: [{ id: 'wxid_bad', nm: '找茬人' }],
+      affinityTable: table,
+      nowMs: now,
+    }).skip,
+    false,
+  )
+
+  // 私聊 → 必须放行
+  assert.equal(
+    shouldColdSkipGroupMessage({
+      enabled: true,
+      isGroup: false,
+      atMe: false,
+      speakers: [{ id: 'wxid_bad', nm: '找茬人' }],
+      affinityTable: table,
+      nowMs: now,
+    }).skip,
+    false,
+  )
+
+  // 群聊混批里同时有正常群友 → 不连坐，放行
+  assert.equal(
+    shouldColdSkipGroupMessage({
+      enabled: true,
+      isGroup: true,
+      atMe: false,
+      speakers: [{ id: 'wxid_bad', nm: '找茬人' }, { id: 'wxid_ok', nm: '好人' }],
+      affinityTable: table,
+      nowMs: now,
+    }).skip,
+    false,
+  )
+
+  // 开关关闭 → 放行
+  assert.equal(
+    shouldColdSkipGroupMessage({
+      enabled: false,
+      isGroup: true,
+      atMe: false,
+      speakers: [{ id: 'wxid_bad', nm: '找茬人' }],
+      affinityTable: table,
+      nowMs: now,
+    }).skip,
+    false,
+  )
+
+  // 过了 28 天自然消气（-25 + 6 = -19 > -20）→ 自动破冰放行
+  assert.equal(
+    shouldColdSkipGroupMessage({
+      enabled: true,
+      isGroup: true,
+      atMe: false,
+      speakers: [{ id: 'wxid_bad', nm: '找茬人' }],
+      affinityTable: table,
+      nowMs: now + 28 * 86_400_000,
+    }).skip,
+    false,
+  )
+})
+
+test('好感度 v2：wx_affinity 纳入群聊工具面与外人轮白名单硬防护', () => {
+  assert.ok(GROUP_SLIM_TOOLS.includes('wx_affinity'))
+  assert.equal(normalizeConfig({}, 默认配置).好感冷处理跳过, true)
+  assert.equal(normalizeConfig({ 好感冷处理跳过: false }, 默认配置).好感冷处理跳过, false)
+
+  const opts = { currentSpeakerId: 'wxid_u1', currentSpeakerName: '小明', currentSpeakerNickname: '明明' }
+  // 合法 adjust / view
+  assert.equal(isAllowedForeignTool('wx_affinity', { delta: 3, reason: '请吃饭' }, opts).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_affinity', { action: 'view' }, opts).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_affinity', { action: 'adjust', target: '明明', delta: -4, reason: '嘴欠' }, opts).allowed, true)
+
+  // 禁止 set / reset / lock / list
+  for (const act of ['set', 'reset', 'lock', 'unlock', 'list']) {
+    assert.equal(isAllowedForeignTool('wx_affinity', { action: act, score: 100 }, opts).allowed, false, act)
+  }
+  // 禁止替别人调分
+  assert.equal(isAllowedForeignTool('wx_affinity', { action: 'adjust', target: 'wxid_other', delta: 5 }, opts).allowed, false)
+  // 禁止传 0 或非法 delta
+  assert.equal(isAllowedForeignTool('wx_affinity', { action: 'adjust', delta: 0 }, opts).allowed, false)
+  // 禁止夹带路径参数
+  assert.equal(isAllowedForeignTool('wx_affinity', { action: 'adjust', delta: 2, path: 'C:\\secret' }, opts).allowed, false)
+})
+
+test('统一屏蔽规则：旧 屏蔽/黑名单 无损迁移、系统号折叠、增删去重与出站拦截', () => {
+  // 1. 内置系统号不含 文件传输助手（由用户规则单独管理）
+  assert.equal(SYSTEM_BLOCK_CHATS.includes('微信运动'), true)
+  assert.equal(SYSTEM_BLOCK_CHATS.includes('文件传输助手'), false)
+
+  // 2. 老配置自动迁移：6 个系统号折叠进 屏蔽系统号，文件传输助手与老黑名单进 屏蔽规则，旧键彻底清理
+  const migrated = normalizeConfig(
+    {
+      屏蔽: ['微信运动', '微信支付', '文件传输助手', '烦人私聊'],
+      黑名单: { 哈基龙群: ['杠精A', '杠精B'] },
+    },
+    默认配置,
+  )
+  assert.equal(migrated.屏蔽系统号, true)
+  assert.equal('屏蔽' in migrated, false)
+  assert.equal('黑名单' in migrated, false)
+  assert.deepEqual(migrated.屏蔽规则, [
+    { type: 'chat', target: '文件传输助手', mode: 'block' },
+    { type: 'chat', target: '烦人私聊', mode: 'block' },
+    { type: 'user', target: '杠精A', chat: '哈基龙群', mode: 'diary_only' },
+    { type: 'user', target: '杠精B', chat: '哈基龙群', mode: 'diary_only' },
+  ])
+
+  // 3. 显式传入 屏蔽规则: [] 时，绝不被残余旧键复活
+  const cleared = normalizeConfig(
+    { 屏蔽规则: [], 屏蔽: ['旧项'], 黑名单: { 旧群: ['旧人'] } },
+    默认配置,
+  )
+  assert.deepEqual(cleared.屏蔽规则, [])
+
+  // 4. upsert 覆盖模式、保留按 wxid 屏蔽的展示 label、remove 支持精准与按目标批量移除
+  let rules = upsertBlockRule([], { type: 'user', target: 'wxid_u1', chat: '*', mode: 'diary_only', label: '某群友' })
+  assert.deepEqual(rules, [{ type: 'user', target: 'wxid_u1', chat: '*', mode: 'diary_only', label: '某群友' }])
+  rules = upsertBlockRule(rules, { type: 'user', target: 'wxid_u1', chat: '*', mode: 'block', label: '某群友' })
+  assert.equal(rules.length, 1)
+  assert.equal(rules[0].mode, 'block')
+  rules = upsertBlockRule(rules, { type: 'chat', target: '潜水归档群', mode: 'diary_only' })
+  assert.equal(rules.length, 2)
+  assert.equal(removeBlockRule(rules, { target: 'wxid_u1' }).length, 1)
+
+  // 5. 出站拦截：系统号 + 整会话（block/diary_only）+ 私聊全局人 均拦；群聊不被单个群友规则误伤
+  const cfg = { 屏蔽系统号: true, 屏蔽规则: rules }
+  assert.equal(isChatOutboundBlocked(cfg, '微信运动'), true)
+  assert.equal(isChatOutboundBlocked({ ...cfg, 屏蔽系统号: false }, '微信运动'), false)
+  assert.equal(isChatOutboundBlocked(cfg, '潜水归档群', { isGroup: true }), true)
+  assert.equal(isChatOutboundBlocked(cfg, '某群友', { chatId: 'wxid_u1', isGroup: false }), true)
+  assert.equal(isChatOutboundBlocked(cfg, '哈基龙群', { chatId: '123@chatroom', isGroup: true }), false)
+
+  // 6. selectGoodbyeTargets 支持 isBlocked 回调
+  const t0 = Date.now()
+  const targets = selectGoodbyeTargets(
+    [
+      { chat: '潜水归档群', lastSpokeAt: t0 - 60_000, isGroup: true },
+      { chat: '正常群', lastSpokeAt: t0 - 60_000, isGroup: true },
+    ],
+    { now: t0, isBlocked: (chat, isGroup) => isChatOutboundBlocked(cfg, chat, { isGroup }) },
+  )
+  assert.deepEqual(targets.map((x) => x.chat), ['正常群'])
+})
+
 

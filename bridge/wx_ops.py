@@ -638,6 +638,153 @@ def should_apply_pacing_delay(retries=0, urgent=False):
         return True
 
 
+# ---------- 统一屏蔽规则引擎（替代旧 屏蔽 + 黑名单） ----------
+
+SYSTEM_BLOCK_CHATS = (
+    "微信运动",
+    "微信团队",
+    "微信支付",
+    "服务通知",
+    "订阅号消息",
+    "折叠的群聊",
+)
+
+_SYSTEM_BLOCK_SET = frozenset(x.lower() for x in SYSTEM_BLOCK_CHATS)
+
+
+def _norm_block_text(v):
+    return str(v or "").strip().lower()
+
+
+def _norm_block_type(v):
+    s = _norm_block_text(v)
+    if s in ("chat", "会话", "群", "group"):
+        return "chat"
+    if s in ("user", "人", "成员", "sender"):
+        return "user"
+    return ""
+
+
+def _norm_block_mode(v):
+    s = _norm_block_text(v)
+    if s in ("diary_only", "mute", "只记不接", "留档"):
+        return "diary_only"
+    return "block"
+
+
+def normalize_block_rules(raw_rules=None, legacy_blocked=None, legacy_blacklist=None):
+    """清洗统一屏蔽规则；仅当 raw_rules 为 None 时兼容老宿主传来的 屏蔽/黑名单。"""
+    source = []
+    if isinstance(raw_rules, list):
+        source = raw_rules
+    elif raw_rules is None:
+        if isinstance(legacy_blocked, list):
+            for name in legacy_blocked:
+                t = str(name or "").strip()
+                if not t or t.lower() in _SYSTEM_BLOCK_SET:
+                    continue
+                source.append({"type": "chat", "target": t, "mode": "block"})
+        if isinstance(legacy_blacklist, dict):
+            for grp, people in legacy_blacklist.items():
+                g = str(grp or "").strip()
+                if not g or not isinstance(people, list):
+                    continue
+                for person in people:
+                    p = str(person or "").strip()
+                    if p:
+                        source.append({
+                            "type": "user",
+                            "target": p,
+                            "chat": g,
+                            "mode": "diary_only",
+                        })
+
+    dedup = {}
+    order = []
+    for item in source:
+        if not isinstance(item, dict):
+            continue
+        rtype = _norm_block_type(item.get("type") or item.get("范围类型"))
+        target = str(item.get("target") or item.get("目标") or "").strip()[:80]
+        if not rtype or not target:
+            continue
+        mode = _norm_block_mode(item.get("mode") or item.get("模式"))
+        rule = {"type": rtype, "target": target, "mode": mode}
+        if rtype == "user":
+            chat_raw = str(item.get("chat") or item.get("群") or "").strip()[:80]
+            chat_low = chat_raw.lower()
+            rule["chat"] = "*" if (not chat_raw or chat_raw == "*" or chat_low in ("all", "全部")) else chat_raw
+        label_raw = str(item.get("label") or item.get("备注") or "").strip()[:40]
+        if label_raw and _norm_block_text(label_raw) != _norm_block_text(target):
+            rule["label"] = label_raw
+        key = (rtype, _norm_block_text(target), _norm_block_text(rule.get("chat", "")) if rtype == "user" else "")
+        if key not in dedup:
+            order.append(key)
+        dedup[key] = rule
+    return [dedup[k] for k in order[:500]]
+
+
+def evaluate_block_rule(
+    rules,
+    *,
+    block_system=True,
+    chat="",
+    chat_id="",
+    sender_name="",
+    sender_id="",
+    is_group=False,
+):
+    """统一入站屏蔽判定：返回 'block'（不读不记）| 'diary_only'（只记日记不接话）| 'allow'。
+
+    优先级：block > diary_only > allow。
+    - type='chat' 仅匹配 chat/chat_id，不再误拿 sender_name 撞会话规则。
+    - type='user' 且 chat='*' 匹配全群与私聊的发送者（私聊同时匹配 chat/chat_id）。
+    - type='user' 且 chat 为具体群名/群 id，仅在该群内匹配对应发送者。
+    """
+    chat_low = _norm_block_text(chat)
+    cid_low = _norm_block_text(chat_id)
+    sender_low = _norm_block_text(sender_name)
+    sid_low = _norm_block_text(sender_id)
+
+    if block_system:
+        if (chat_low and chat_low in _SYSTEM_BLOCK_SET) or (cid_low and cid_low in _SYSTEM_BLOCK_SET):
+            return "block"
+
+    if not rules:
+        return "allow"
+
+    hit = None
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        rtype = rule.get("type")
+        target_low = _norm_block_text(rule.get("target"))
+        if not target_low:
+            continue
+        mode = "diary_only" if rule.get("mode") == "diary_only" else "block"
+        matched = False
+        if rtype == "chat":
+            matched = (chat_low and target_low == chat_low) or (cid_low and target_low == cid_low)
+        elif rtype == "user":
+            scope_chat = _norm_block_text(rule.get("chat") or "*") or "*"
+            if scope_chat == "*":
+                sender_hit = (sender_low and target_low == sender_low) or (sid_low and target_low == sid_low)
+                dm_hit = (not is_group) and (
+                    (chat_low and target_low == chat_low) or (cid_low and target_low == cid_low)
+                )
+                matched = sender_hit or dm_hit
+            elif is_group and (
+                (chat_low and scope_chat == chat_low) or (cid_low and scope_chat == cid_low)
+            ):
+                matched = (sender_low and target_low == sender_low) or (sid_low and target_low == sid_low)
+        if matched:
+            if mode == "block":
+                return "block"
+            hit = "diary_only"
+    return hit or "allow"
+
+
+
 def extract_heartbeat_commands(resp):
     """纯函数：从宿主 /heartbeat 响应里提取待执行的运维指令列表。"""
     if not isinstance(resp, dict):

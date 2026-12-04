@@ -66,6 +66,7 @@ from wx_ops import (
     HealthTracker, calc_typing_delay, calc_reply_pacing_delay, calc_defer_retry,
     cleanup_old_files, notify_windows, send_with_defer_retry,
     should_apply_pacing_delay, extract_heartbeat_commands,
+    SYSTEM_BLOCK_CHATS, normalize_block_rules, evaluate_block_rule,
 )
 from wx_window import (
     detect_fullscreen_app, detect_ime_active, draft_has_content,
@@ -366,48 +367,14 @@ def _读当前会话标题(engine):
     return "", diag
 
 
-def _黑名单表(v):
-    """{群名: [人名]} 洗成 {归一化的群: set(归一化的人)}；形状不对就当空的。"""
-    out = {}
-    if not isinstance(v, dict):
-        return out
-    for k, names in v.items():
-        g = _归一(k)
-        if not g or not isinstance(names, list):
-            continue
-        s = {_归一(x) for x in names if _归一(x)}
-        if s:
-            out[g] = s
-    return out
-
-
-def _空黑名单():
-    return {}
-
-
-def _黑名单_磁盘():
-    """宿主 /state 里没有这个字段时（老宿主会把它洗掉），直接读磁盘配置。
-
-    跟 批量群 一个道理：宿主不认识的新键，保存时会被归一化抹掉，
-    所以桥接自己也留一条读磁盘的路，手改配置文件也能生效。
-    """
-    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
-    path = os.path.join(home, "wechat-bridge-config.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return _黑名单表(data.get("黑名单"))
-    except Exception:
-        return {}
-
 # 从 DSH 设置页拉的配置（每 30 秒刷一次）
 CFG = {
     "群上下文条数": 6,
     "日记": True,
     "日记目录": "",
     "主人": [],
-    "屏蔽": [],
-    "黑名单": {},
+    "屏蔽系统号": True,
+    "屏蔽规则": [],
     # 群里不带 @ 直接喊这些名字也算点名；默认空 = 只认微信 @ 与本机昵称/备注。
     "点名触发词": [],
     # 批量群节奏（2026-11-30 改成可调）；真值由 refresh_config 从配置里拉
@@ -439,11 +406,9 @@ INBOUND_DIR = os.path.join(
     os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh"),
     "wechat-inbound",
 )
-VISION_CACHE = os.path.join(os.path.dirname(INBOUND_DIR), "wechat-vision-cache.json")
 # 宿主把解密/密钥临时文件也放在 $DSH_HOME/wx-tmp；自动清理一并扫。
 WX_TMP_DIR = os.path.join(os.path.dirname(INBOUND_DIR), "wx-tmp")
-# 宿主版本 ≥1.2.0 时它自己会看图；老宿主就由桥接先看好再发文字
-HOST_VERSION = (1, 1, 0)
+HOST_VERSION = (1, 4, 0)
 
 
 def _parse_version_tuple(value, default=(1, 1, 0)):
@@ -485,135 +450,16 @@ def _回读同文(sent_text, stored_text):
     return False
 
 
-def _活跃群列表():
-    """直接从磁盘配置读「活跃群」—— 宿主 /state 里暂时还没这个字段。"""
-    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
-    path = os.path.join(home, "wechat-bridge-config.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return [str(x).strip() for x in (data.get("活跃群") or []) if str(x).strip()]
-    except Exception:
-        return []
-
-
-def _批量群列表():
-    """这批群不逐条转发：先攒一小段，等群安静下来再一次交给它。
-
-    配置里写 "批量群": ["群名"] 可以改；但宿主保存设置时会把这个键抹掉
-    （它不认识这个字段），所以键不在的时候退回 DEFAULT_批量群 —— 否则
-    用户在设置页点一次保存，批量模式就悄悄失效了。
-    """
-    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
-    path = os.path.join(home, "wechat-bridge-config.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        if "批量群" in data:
-            return [str(x).strip() for x in (data.get("批量群") or []) if str(x).strip()]
-    except Exception:
-        pass
-    return list(DEFAULT_批量群)
-
-
-def _批节奏_磁盘():
-    """批量节奏四个键，直接读配置文件。
-
-    老宿主（没打这一版补丁的 1.4.0）不认识这几个键，状态里不会传；
-    那就退回读 json —— 改文件也能 30 秒内生效，不用等宿主升级。
-    """
-    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
-    path = os.path.join(home, "wechat-bridge-config.json")
-    out = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return out
-    for k in ("批最短秒", "批静默秒", "批最长秒", "批过期秒"):
-        try:
-            if k in data:
-                out[k] = max(0.0, float(data[k] or 0))
-        except Exception:
-            pass
-    # 连聊熔断三键也走磁盘兜底：老宿主不传时仍能按 json 生效。
-    if "连聊熔断自适应" in data:
-        out["连聊熔断自适应"] = bool(data.get("连聊熔断自适应"))
-    if "连聊熔断轮数" in data:
-        try:
-            out["连聊熔断轮数"] = max(0, min(50, int(data.get("连聊熔断轮数") or 0)))
-        except Exception:
-            pass
-    if "连聊熔断冷却秒" in data:
-        try:
-            out["连聊熔断冷却秒"] = max(
-                0.0, min(3600.0, float(data.get("连聊熔断冷却秒") or 0)))
-        except Exception:
-            pass
-    return out
-
-
-def _批自适应_磁盘():
-    """「批自适应」总开关：老宿主不认识这个键，直接读 json 兜底。"""
-    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
-    path = os.path.join(home, "wechat-bridge-config.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return bool(data.get("批自适应", True))
-    except Exception:
-        return True
-
-
-def _窗口开关_磁盘():
-    """三个新开关的磁盘兜底：老宿主保存设置时会把不认识的键洗掉。"""
-    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
-    path = os.path.join(home, "wechat-bridge-config.json")
-    out = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return out
-    if not isinstance(data, dict):
-        return out
-    for k in ("优先独立子窗", "副屏常驻", "用户活跃避让"):
-        if k in data:
-            out[k] = bool(data.get(k))
-    return out
-
-
-def _运维配置_磁盘():
-    """长轮询/清理/通知/语音这些新键的磁盘兜底（老宿主保存时会把不认识的键洗掉）。"""
-    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
-    path = os.path.join(home, "wechat-bridge-config.json")
-    out = {}
-    try:
-        with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f)
-    except Exception:
-        return out
-    if not isinstance(data, dict):
-        return out
-    for k in ("长轮询秒", "自动清理天数", "异常桌面通知",
-              "语音转文字", "语音接口", "语音模型"):
-        if k in data:
-            out[k] = data[k]
-    return out
-
-
-def _点名触发词_磁盘():
-    """设置页「点名触发词」的磁盘兜底；老宿主不传这个键时读 json。"""
+def _读磁盘配置():
+    """单次读取本地 wechat-bridge-config.json 作为缺键兜底（宿主 /state 始终优先）。"""
     home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
     path = os.path.join(home, "wechat-bridge-config.json")
     try:
         with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except Exception:
-        return []
-    if not isinstance(data, dict):
-        return []
-    return resolve_mention_aliases(data.get("点名触发词"))
+        return {}
 
 
 def _浮点(value, default=0.0, cap=None):
@@ -633,87 +479,60 @@ def refresh_config():
     if not isinstance(c, dict):
         return False
     try:
+        # 宿主 /state 永远优先；仅在老宿主或手写高级键（如 活跃群）缺省时单次合并磁盘配置兜底。
+        disk = _读磁盘配置()
+        src = dict(disk)
+        src.update(c)
         CFG = {
-            "群上下文条数": max(0, min(50, int(c.get("群上下文条数") or 0))),
-            "日记": bool(c.get("日记", True)),
-            "日记目录": str(c.get("日记目录") or "").strip(),
-            "主人": [str(x).strip() for x in (c.get("主人") or []) if str(x).strip()],
-            "屏蔽": [str(x).strip() for x in (c.get("屏蔽") or []) if str(x).strip()],
+            "群上下文条数": max(0, min(50, int(src.get("群上下文条数") or 0))),
+            "日记": bool(src.get("日记", True)),
+            "日记目录": str(src.get("日记目录") or "").strip(),
+            "主人": [str(x).strip() for x in (src.get("主人") or []) if str(x).strip()],
+            "屏蔽系统号": bool(src.get("屏蔽系统号", True)),
+            "屏蔽规则": normalize_block_rules(
+                src.get("屏蔽规则") if "屏蔽规则" in src else None,
+                legacy_blocked=src.get("屏蔽"),
+                legacy_blacklist=src.get("黑名单"),
+            ),
             # 群里不带 @ 直接喊这些名字也算点名（支持 list 或逗号分隔字符串）。
-            "点名触发词": (resolve_mention_aliases(c.get("点名触发词"))
-                        if "点名触发词" in c else _点名触发词_磁盘()),
+            "点名触发词": resolve_mention_aliases(src.get("点名触发词")),
             # 绑定过的聊天名：这几个永远放行「会话存在」检查，改名/查库抽风都不误丢
-            "绑定名": [str(b.get("聊天") or "").strip() for b in (c.get("绑定") or [])
+            "绑定名": [str(b.get("聊天") or "").strip() for b in (src.get("绑定") or [])
                     if str(b.get("聊天") or "").strip()],
-            # 黑名单：{群名: [人名]}。这个人在这个群说的话不进上下文、不叫醒；日记照写。
-            "黑名单": _黑名单表(c.get("黑名单")) or _黑名单_磁盘(),
-            "群回复间隔秒": max(0.0, float(c.get("群回复间隔秒") or 0)),
-            "群每小时上限": max(0.0, float(c.get("群每小时上限") or 0)),
-            # 出去的一条话超过这么多字就拆成几条发；0 = 不拆，整条发（2026-11-28）
-            "拆条上限": max(0, min(2000, int(c.get("拆条上限") if c.get("拆条上限") is not None else 26))),
+            "活跃群": [str(x).strip() for x in (src.get("活跃群") or []) if str(x).strip()],
+            "批量群": (
+                [str(x).strip() for x in (src.get("批量群") or []) if str(x).strip()]
+                if "批量群" in src else list(DEFAULT_批量群)
+            ),
+            "群回复间隔秒": max(0.0, float(src.get("群回复间隔秒") or 0)),
+            "群每小时上限": max(0.0, float(src.get("群每小时上限") or 0)),
+            # 出去的一条话超过这么多字就拆成几条发；0 = 不拆，整条发（配合单轮多句气泡默认 0）
+            "拆条上限": max(0, min(2000, int(src.get("拆条上限") if src.get("拆条上限") is not None else 0))),
             # 群里消息被读到的时候已经过了多久，就算过期：宁可沉默也别补聊旧话题
-            "群过期秒": max(0.0, float(c.get("群过期秒") or 90)),
-            # 2026-11-30：批量群「攒多久才回一轮」原来写死在代码里，现在跟着配置走
-            "批最短秒": max(0.0, float(c.get("批最短秒") or 30)),
-            "批静默秒": max(0.0, float(c.get("批静默秒") or 7)),
-            "批最长秒": max(0.0, float(c.get("批最长秒") or 90)),
-            "批过期秒": max(0.0, float(c.get("批过期秒") or 120)),
-            # 2026-11-30：批自适应总开关（默认开）。关掉 = 严格用上面四个基准值。
-            "批自适应": bool(c.get("批自适应", True)),
-            # 连聊熔断：自适应 = 按群热度动态三档；关掉 = 用固定轮数/冷却秒。
-            "连聊熔断自适应": bool(c.get("连聊熔断自适应", True)),
+            "群过期秒": max(0.0, float(src.get("群过期秒") or 90)),
+            "批最短秒": max(0.0, float(src.get("批最短秒") or 30)),
+            "批静默秒": max(0.0, float(src.get("批静默秒") or 7)),
+            "批最长秒": max(0.0, float(src.get("批最长秒") or 90)),
+            "批过期秒": max(0.0, float(src.get("批过期秒") or 120)),
+            "批自适应": bool(src.get("批自适应", True)),
+            "连聊熔断自适应": bool(src.get("连聊熔断自适应", True)),
             "连聊熔断轮数": max(0, min(50, int(
-                c.get("连聊熔断轮数") if c.get("连聊熔断轮数") is not None else 5))),
+                src.get("连聊熔断轮数") if src.get("连聊熔断轮数") is not None else 5))),
             "连聊熔断冷却秒": max(0.0, min(3600.0, float(
-                c.get("连聊熔断冷却秒") if c.get("连聊熔断冷却秒") is not None else 300))),
-            # 2026-11-30：独立子窗直发 / 副屏沉底常驻 / 用户活跃避让 / 全屏护航（默认都开）
-            "优先独立子窗": bool(c.get("优先独立子窗", True)),
-            "副屏常驻": bool(c.get("副屏常驻", True)),
-            "用户活跃避让": bool(c.get("用户活跃避让", True)),
-            "全屏护航": bool(c.get("全屏护航", True)),
-            # 2026-11-30 第二波：长轮询、清理、通知与语音
-            "长轮询秒": int(_浮点(c.get("长轮询秒"), 20, 120)),
+                src.get("连聊熔断冷却秒") if src.get("连聊熔断冷却秒") is not None else 300))),
+            "优先独立子窗": bool(src.get("优先独立子窗", True)),
+            "副屏常驻": bool(src.get("副屏常驻", True)),
+            "用户活跃避让": bool(src.get("用户活跃避让", True)),
+            "全屏护航": bool(src.get("全屏护航", True)),
+            "长轮询秒": int(_浮点(src.get("长轮询秒"), 20, 120)),
             "自动清理天数": _浮点(
-                c.get("自动清理天数") if c.get("自动清理天数") is not None else 7, 7),
-            "异常桌面通知": bool(c.get("异常桌面通知", True)),
-            "语音转文字": bool(c.get("语音转文字", False)),
-            "语音接口": str(c.get("语音接口") or "").strip(),
-            "语音模型": str(c.get("语音模型") or "FunAudioLLM/SenseVoiceSmall").strip()
+                src.get("自动清理天数") if src.get("自动清理天数") is not None else 7, 7),
+            "异常桌面通知": bool(src.get("异常桌面通知", True)),
+            "语音转文字": bool(src.get("语音转文字", False)),
+            "语音接口": str(src.get("语音接口") or "").strip(),
+            "语音模型": str(src.get("语音模型") or "FunAudioLLM/SenseVoiceSmall").strip()
             or "FunAudioLLM/SenseVoiceSmall",
         }
-        CFG["活跃群"] = _活跃群列表()
-        CFG["批量群"] = _批量群列表()
-        # 宿主不认识这四个键时不传 → 退回配置文件（改 json 也能立刻生效）
-        for _k, _v in _批节奏_磁盘().items():
-            if _k not in c and _v:
-                CFG[_k] = _v
-        # 上面这轮会漏掉 False / 0（假值），连聊熔断三键单独兜底。
-        _批节奏兜底 = _批节奏_磁盘()
-        for _k in ("连聊熔断自适应", "连聊熔断轮数", "连聊熔断冷却秒"):
-            if _k not in c and _k in _批节奏兜底:
-                CFG[_k] = _批节奏兜底[_k]
-        if "批自适应" not in c:
-            CFG["批自适应"] = _批自适应_磁盘()
-        for _k, _v in _窗口开关_磁盘().items():
-            if _k not in c:
-                CFG[_k] = _v
-        # 新键同样兜底：宿主不传就读磁盘 json，改文件也能生效
-        _运维 = _运维配置_磁盘()
-        for _k in ("长轮询秒", "自动清理天数", "异常桌面通知",
-                   "语音转文字", "语音接口", "语音模型"):
-            if _k in c or _k not in _运维:
-                continue
-            try:
-                if _k == "长轮询秒":
-                    CFG[_k] = int(_浮点(_运维[_k], 20, 120))
-                elif _k == "自动清理天数":
-                    CFG[_k] = _浮点(_运维[_k], 7)
-                elif _k in ("异常桌面通知", "语音转文字"):
-                    CFG[_k] = bool(_运维[_k])
-                else:
-                    CFG[_k] = str(_运维[_k] or "").strip()
-            except Exception:
-                pass
         # 设置页改完「点名触发词」立即合并进全局 ALIASES，无需重启桥接。
         ALIASES = resolve_mention_aliases(CFG.get("点名触发词"), CLI_ALIASES)
         CFG_TS = time.time()
@@ -734,7 +553,6 @@ def parse_args():
     p.add_argument("--no-send", action="store_true", help="只收不发")
     p.add_argument("--skip-older", type=float, default=15.0)
     p.add_argument("--poll", type=float, default=2.0)
-    p.add_argument("--test-image", default="", help="只看一张本地图片然后退出（调视图用）")
     a = p.parse_args()
 
     DSH = str(a.dsh).rstrip("/")
@@ -1775,15 +1593,18 @@ def main():
         chat_hits[chat] = hits
         return True
 
-    # ---------- 屏蔽 / 主人 / 日记 / 群上下文 ----------
+    # ---------- 统一屏蔽规则 / 主人 / 日记 / 群上下文 ----------
 
-    def is_blocked(chat, nickname, cid=""):
-        # 屏蔽名单三种写法都认：显示名（群名/昵称）、群里的 wxid、会话 id。
-        # 只认显示名的话，一改备注就漏，所以底层那个码永远多认一份。
-        for b in CFG["屏蔽"]:
-            if b and (b == chat or b == nickname or (cid and b == cid)):
-                return True
-        return False
+    def check_block_action(chat, cid="", nickname="", sender_id="", is_group=False):
+        return evaluate_block_rule(
+            CFG.get("屏蔽规则") or [],
+            block_system=CFG.get("屏蔽系统号", True),
+            chat=chat,
+            chat_id=cid,
+            sender_name=nickname,
+            sender_id=sender_id,
+            is_group=is_group,
+        )
 
     def _会话存在(chat):
         """目标会话到底存不存在 —— 不存在就别去搜索框里反复搜（会让屏幕刷满搜索结果）。
@@ -1987,23 +1808,6 @@ def main():
                 log("名片兜底线程出错：", traceback.format_exc(limit=2))
 
 
-    def is_blacklisted(chat, nickname, sender_id=""):
-        """黑名单（人 + 群）：这个人在这个群说的话不进上下文、不叫醒。
-
-        与「屏蔽」的区别：屏蔽是整个会话不读不记；黑名单只挡这个人的话，
-        而且日记照写（纯留档，0 token）。调用方只对群调用；私聊要静音用屏蔽。
-        """
-        tbl = CFG.get("黑名单") or {}
-        if not tbl:
-            return False
-        名单 = tbl.get(_归一(chat))
-        if not 名单:
-            return False
-        for x in (_归一(nickname), _归一(sender_id)):
-            if x and x in 名单:
-                return True
-        return False
-
     def diary_path(chat):
         base = CFG["日记目录"] or os.path.join(os.path.expanduser("~"), ".dsh", "wechat-diary")
         day = time.strftime("%Y-%m-%d")
@@ -2050,8 +1854,8 @@ def main():
             t = time.strftime("%H:%M", time.localtime(ts)) if ts else "??:??"
             sid = m.get("sender_username") or ""
             名 = display_name(sid) or "某人"
-            # 2026-11-29：黑名单的人不进上下文 —— 主人触发时也不能把他们的话带进来
-            if is_blacklisted(chat, 名, sid):
+            # 被屏蔽或只记不接的人不进群上下文 —— 主人触发时也不能把他们的话带进来
+            if check_block_action(chat, username, 名, sid, is_group=True) != "allow":
                 continue
             if str(chat).endswith("@chatroom"):
                 名片按需(chat, txt)
@@ -5047,154 +4851,6 @@ def main():
         except Exception:
             log("视频文件解析结果投递失败：", traceback.format_exc(limit=2))
 
-    # ---------- 看图：老宿主自己看，新宿主交给它看 ----------
-
-    def _视觉配置():
-        home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
-        配置 = {}
-        try:
-            with open(os.path.join(home, "wechat-bridge-config.json"), encoding="utf-8-sig") as f:
-                配置 = json.load(f) or {}
-        except Exception:
-            pass
-        if 配置.get("看图") is False:
-            return None
-        主 = str(配置.get("视觉密钥") or "").strip()
-        备 = str(配置.get("视觉备用密钥") or "").strip()
-        if not 主 or not 备:
-            try:
-                # 可选的第三方设置文件（比如 whale-girl 的 settings.json），用环境变量指过来
-                第三方设置 = os.environ.get("DSH_BRIDGE_VISION_SETTINGS") or os.path.join(home, "wechat-vision-settings.json")
-                with open(第三方设置, encoding="utf-8-sig") as f:
-                    鲸 = json.load(f) or {}
-                if not 主:
-                    主 = str(鲸.get("apiKey") or "").strip()
-                if not 备:
-                    备 = str(鲸.get("visionApiKey") or "").strip()
-            except Exception:
-                pass
-        if not 主:
-            主 = str(os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("VISION_API_KEY") or "").strip()
-        if not 备:
-            备 = str(os.environ.get("ZHIPU_API_KEY") or os.environ.get("ZHIPUAI_API_KEY") or "").strip()
-        if not 主 and not 备:
-            return None
-        return {
-            "主": 主,
-            "备": 备,
-            "模型": str(配置.get("视觉模型") or "deepseek-flash").strip() or "deepseek-flash",
-            "地址": str(配置.get("视觉地址") or "https://api.deepseek.com").rstrip("/"),
-            "备用模型": str(配置.get("视觉备用模型") or "glm-4v-flash").strip() or "glm-4v-flash",
-            "备用地址": str(
-                配置.get("视觉备用地址") or "https://open.bigmodel.cn/api/paas/v4"
-            ).rstrip("/"),
-        }
-
-    def _读视觉缓存():
-        try:
-            with open(VISION_CACHE, encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
-
-    def _写视觉缓存(表):
-        try:
-            items = sorted(表.items(), key=lambda kv: float((kv[1] or {}).get("时间") or 0), reverse=True)
-            os.makedirs(os.path.dirname(VISION_CACHE), exist_ok=True)
-            with open(VISION_CACHE, "w", encoding="utf-8") as f:
-                json.dump(dict(items[:500]), f, ensure_ascii=False)
-        except Exception:
-            pass
-
-    def _视觉请求(地址, key, 模型, data_url, 提示):
-        url = 地址.rstrip("/") + "/chat/completions"
-        体 = {
-            "model": 模型,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": 提示},
-                        {"type": "image_url", "image_url": {"url": data_url, "detail": "low"}},
-                    ],
-                }
-            ],
-            "max_tokens": 700,
-        }
-        if "deepseek" in 地址:
-            体["thinking"] = {"type": "disabled"}
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(体, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                payload = json.loads(r.read().decode("utf-8") or "{}")
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "ignore")[:200]
-            raise RuntimeError("视觉接口 HTTP %s：%s" % (e.code, detail))
-        msg = ((payload.get("choices") or [{}])[0].get("message") or {})
-        text = str(msg.get("content") or "").strip()
-        if not text:
-            raise RuntimeError("视觉接口没返回文字")
-        return re.sub(r"\s+", " ", text)[:180]
-
-    def _看图(path, 类型):
-        """返回一句中文描述；没配钥匙 / 看失败就返回空字符串。"""
-        设置 = _视觉配置()
-        if not 设置:
-            return ""
-        try:
-            with open(path, "rb") as f:
-                data = f.read(20 * 1024 * 1024 + 1)
-        except Exception:
-            return ""
-        if not data or len(data) > 20 * 1024 * 1024:
-            return ""
-        suffix = _图片后缀(data)
-        mime = {"gif": "image/gif", "png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}.get(suffix)
-        if not mime:
-            return ""
-        digest = hashlib.sha256(data).hexdigest()
-        缓存 = _读视觉缓存()
-        if isinstance(缓存.get(digest), dict) and 缓存[digest].get("描述"):
-            return str(缓存[digest]["描述"])
-        提示 = (
-            "这是微信聊天里对方发来的%s。"
-            "用一两句中文说清画面内容，以及它表达的情绪、语气或梗；不要寒暄，不超过60字。" % 类型
-        )
-        data_url = "data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii"))
-        描述 = ""
-        for key, 模型, 地址 in (
-            (设置["主"], 设置["模型"], 设置["地址"]),
-            (设置["备"], 设置["备用模型"], 设置["备用地址"]),
-        ):
-            if not key:
-                continue
-            try:
-                描述 = _视觉请求(地址, key, 模型, data_url, 提示)
-                if 描述:
-                    break
-            except Exception as e:
-                log("看图失败（%s）：%r" % (模型, e))
-        if not 描述:
-            return ""
-        缓存[digest] = {"描述": 描述, "时间": time.time(), "类型": 类型}
-        _写视觉缓存(缓存)
-        return 描述
-
-    def _看图并替换(content, path, 类型):
-        描述 = _看图(path, 类型)
-        if not 描述:
-            return content
-        标签 = "一个表情包" if 类型 == "表情包" else "一张图片"
-        前缀 = "[对方发来%s：%s]" % (标签, 描述)
-        new, n = re.subn(r"（发来(?:一)?(?:张|个)?(?:图片|表情包)）", lambda _m: 前缀, content, count=1)
-        return new if n else (前缀 + "\n" + content)
-
     # ---------- 批量群：攒一小段再一次交给它 ----------
     # 不逐条转发。群里说话是连着的，等群安静下来再打包，
     # 一次给模型看这一小段，它只回一句 —— 不会一句一句追，也少花钱。
@@ -5725,8 +5381,10 @@ def main():
                     nickname, _pat_from_name, _pat_from_id or sender)
             is_group = str(username).endswith("@chatroom")
 
-            # 屏蔽名单：微信运动之类，既不读也不回，日记也不记
-            if is_blocked(chat, nickname, username):
+            # 统一屏蔽规则判定：block = 彻底不读不记；diary_only = 只写日记不进上下文不叫醒
+            _block_action = check_block_action(
+                chat, username, nickname, sender, is_group=is_group)
+            if _block_action == "block":
                 return
 
             # 最近消息缓存：撤回事件靠它还原原话（只收纯文本，不缓存图片/卡片壳）
@@ -5757,13 +5415,11 @@ def main():
                 except Exception as exc:
                     log("最近消息缓存写入失败（不影响收取）：", repr(exc))
 
-            # 黑名单（人 + 群）：这个人在这个群说的话不进上下文、不叫醒，但日记照写。
-            # 2026-11-29：放在 diary 之前判、diary 照写；放在「入批 / 频率闸」之前，
-            # 这样连批量队列都不会脏，主人的上下文里也不会出现他们的话。
-            if is_group and is_blacklisted(chat, nickname, sender):
+            # 只记不接（支持整群/全局人/指定群人）：日记照写，但不转写、不入批、不进上下文、不叫醒
+            if _block_action == "diary_only":
                 if CFG["日记"]:
                     diary_append(chat, create_time, nickname or "某人", content)
-                log("黑名单，只记不接：%s ｜ %s ｜ %s" % (chat, nickname or sender, (content or "（图）")[:40]))
+                log("屏蔽规则(只记不接)：%s ｜ %s ｜ %s" % (chat, nickname or sender, (content or "（图）")[:40]))
                 return
 
             # 语音转写：放后台线程，失败用 [语音 X秒] 兜底；转完用 _重投 再走一遍
@@ -5828,16 +5484,13 @@ def main():
                 )
                 content = (prefix or "") + hint + content
 
-            # 图片 / 表情包：老宿主没有看图能力，就由桥接先看；新宿主交给它看
+            # 图片 / 表情包：统一落盘传路径交给宿主（vision.js + DSH 账号通道）看图
             图片路径 = []
             表情引用 = []
             if 图片待下:
                 p = _保存表情包(raw, msg, username) if 图片待下 == "表情包" else _保存图片(msg, username)
                 if p:
-                    if HOST_VERSION >= (1, 2, 0):
-                        图片路径 = [p]
-                    else:
-                        content = _看图并替换(content, p, 图片类型)
+                    图片路径 = [p]
                     if 图片待下 == "表情包":
                         ref = _表情引用条目(p, raw)
                         if ref:
@@ -5847,11 +5500,8 @@ def main():
             if 引用图路径:
                 if not 图片类型:
                     图片类型 = 引用图类型 or "图片"
-                if HOST_VERSION >= (1, 2, 0):
-                    if 引用图路径 not in 图片路径:
-                        图片路径.append(引用图路径)
-                else:
-                    content = _看图并替换(content, 引用图路径, 引用图类型 or "图片")
+                if 引用图路径 not in 图片路径:
+                    图片路径.append(引用图路径)
                 if (引用图类型 or "图片") == "表情包":
                     ref = _表情引用条目(引用图路径)
                     if ref and not any(x.get("handle") == ref["handle"] for x in 表情引用):
@@ -5947,13 +5597,6 @@ def main():
 
             time.sleep(30)
 
-    if ARGS.test_image:
-        描述 = _看图(ARGS.test_image, "表情包")
-        with open(os.path.join(HERE, "vision-test.txt"), "w", encoding="utf-8") as f:
-            f.write(描述 or "(empty)")
-        log("看图测试：", 描述 or "(空)")
-        return 0
-
     listener = Listener(db, interval=0.4)
     listener.add_all(on_message)
     listener.start()
@@ -5986,11 +5629,11 @@ def main():
     refresh_config()
     threading.Thread(target=_uia_保活线程, daemon=True).start()
     threading.Thread(target=_运维线程, daemon=True).start()
-    _黑 = sum(len(s) for s in (CFG.get("黑名单") or {}).values())
-    log("配置：群上下文 %d 条｜日记 %s｜主人 %s｜屏蔽 %d 个｜黑名单 %d 群 %d 人" % (
+    _规则数 = len(CFG.get("屏蔽规则") or [])
+    log("配置：群上下文 %d 条｜日记 %s｜主人 %s｜屏蔽规则 %d 条（系统号 %s）" % (
         CFG["群上下文条数"], "开" if CFG["日记"] else "关",
-        "/".join(CFG["主人"]) or "（没设）", len(CFG["屏蔽"]),
-        len(CFG.get("黑名单") or {}), _黑))
+        "/".join(CFG["主人"]) or "（没设）", _规则数,
+        "开" if CFG.get("屏蔽系统号", True) else "关"))
     log("点名触发词：%s" % (
         "、".join(ALIASES) if ALIASES
         else "（空，仅认微信 @ 和当前微信昵称）"))

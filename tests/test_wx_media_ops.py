@@ -4505,6 +4505,66 @@ def test_wx_ops_extract_heartbeat_commands():
     assert cmds[1] == {"action": "repark_popouts", "payload": {}}
 
 
+def test_wx_ops_normalize_block_rules_and_legacy_migration():
+    # 老宿主无 屏蔽规则 字段时，自动从 屏蔽 / 黑名单 迁移并折叠内置系统号
+    migrated = wx_ops.normalize_block_rules(
+        None,
+        legacy_blocked=["微信运动", "微信支付", "文件传输助手", "测试私聊"],
+        legacy_blacklist={"测试群A": ["杠精1", "杠精2"]},
+    )
+    assert migrated == [
+        {"type": "chat", "target": "文件传输助手", "mode": "block"},
+        {"type": "chat", "target": "测试私聊", "mode": "block"},
+        {"type": "user", "target": "杠精1", "chat": "测试群A", "mode": "diary_only"},
+        {"type": "user", "target": "杠精2", "chat": "测试群A", "mode": "diary_only"},
+    ]
+    # 显式传空列表 [] 时不回读旧键
+    assert wx_ops.normalize_block_rules([], legacy_blocked=["旧项"], legacy_blacklist={"群": ["人"]}) == []
+    # 同键后项覆盖模式，保留展示 label
+    dedup = wx_ops.normalize_block_rules([
+        {"type": "user", "target": "wxid_u1", "chat": "全部", "mode": "diary_only", "label": "小红"},
+        {"type": "user", "target": "wxid_u1", "chat": "*", "mode": "block", "label": "小红"},
+    ])
+    assert dedup == [{"type": "user", "target": "wxid_u1", "chat": "*", "mode": "block", "label": "小红"}]
+
+
+def test_wx_ops_evaluate_block_rule_full_matrix():
+    rules = wx_ops.normalize_block_rules([
+        {"type": "chat", "target": "文件传输助手", "mode": "block"},
+        {"type": "chat", "target": "潜水群", "mode": "diary_only"},
+        {"type": "user", "target": "wxid_bad", "chat": "*", "mode": "block", "label": "拉黑哥"},
+        {"type": "user", "target": "话痨", "chat": "哈基龙群", "mode": "diary_only"},
+        # 同时命中 block 与 diary_only 时 block 优先
+        {"type": "user", "target": "双规则人", "chat": "潜水群", "mode": "block"},
+    ])
+    # 1. 系统号开关
+    assert wx_ops.evaluate_block_rule(rules, block_system=True, chat="微信运动") == "block"
+    assert wx_ops.evaluate_block_rule(rules, block_system=False, chat="微信运动") == "allow"
+    # 2. 会话规则：精确匹配 chat，绝不误伤同名群友
+    assert wx_ops.evaluate_block_rule(rules, chat="文件传输助手", is_group=False) == "block"
+    assert wx_ops.evaluate_block_rule(
+        rules, chat="正常群", sender_name="文件传输助手", is_group=True) == "allow"
+    assert wx_ops.evaluate_block_rule(
+        rules, chat="潜水群", sender_name="普通群友", is_group=True) == "diary_only"
+    # 3. 全局按人（按 wxid）：跨所有群与私聊均拦，对方改名不失效
+    assert wx_ops.evaluate_block_rule(
+        rules, chat="任意群", sender_name="改了新名字", sender_id="wxid_bad", is_group=True) == "block"
+    assert wx_ops.evaluate_block_rule(
+        rules, chat="改了新名字", chat_id="wxid_bad", sender_name="改了新名字", sender_id="wxid_bad",
+        is_group=False) == "block"
+    # 4. 指定群按人：只在该群拦，别的群与私聊放行
+    assert wx_ops.evaluate_block_rule(
+        rules, chat="哈基龙群", sender_name="话痨", is_group=True) == "diary_only"
+    assert wx_ops.evaluate_block_rule(
+        rules, chat="另一个群", sender_name="话痨", is_group=True) == "allow"
+    assert wx_ops.evaluate_block_rule(
+        rules, chat="话痨", sender_name="话痨", is_group=False) == "allow"
+    # 5. 优先级：block > diary_only
+    assert wx_ops.evaluate_block_rule(
+        rules, chat="潜水群", sender_name="双规则人", is_group=True) == "block"
+
+
+
 if __name__ == "__main__":
     import traceback
 
