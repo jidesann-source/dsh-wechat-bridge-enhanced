@@ -60,6 +60,17 @@ bd = ImageDraw.Draw(big)
 for x in range(0, 3000, 40):
     bd.line((x, 0, x, 1000), fill=(20, 80, 160), width=3)
 big.save(os.path.join(out, 'big.png'), 'PNG')
+# 带剧情变化的动图：8 帧不同位置/颜色块，应触发 2x2 关键帧拼图
+story_colors = [(220, 30, 30), (220, 30, 30), (30, 180, 50), (30, 180, 50),
+                (30, 80, 220), (30, 80, 220), (230, 200, 20), (230, 200, 20)]
+story_frames = []
+for idx, color in enumerate(story_colors):
+    sf = Image.new('RGB', (160, 120), (245, 245, 245))
+    x0 = 10 + (idx % 4) * 30
+    ImageDraw.Draw(sf).rectangle((x0, 20, x0 + 50, 100), fill=color)
+    story_frames.append(sf)
+story_frames[0].save(os.path.join(out, 'story.gif'), 'GIF', save_all=True,
+                     append_images=story_frames[1:], duration=100, loop=0)
 # 坏图
 open(os.path.join(out, 'broken.jpg'), 'wb').write(b'\\xff\\xd8\\xff\\xe0' + b'x' * 100)
 `
@@ -190,4 +201,33 @@ test('看图详情：坏图抛错而不是返回空描述', { skip: !有Python }
     () => 看图详情(join(夹具, 'broken.jpg'), '图片', { 看图: true, 视觉密钥: 'k' }),
     /不是能认|解码/,
   )
+})
+
+test('准备图片与看图详情：有明显变化的动图自动拼 2x2 关键帧并在提示词标注时序', { skip: !有Python }, async () => {
+  makeFixtures()
+  const r = await 准备图片(join(夹具, 'story.gif'))
+  assert.equal(r.ok, true, JSON.stringify(r))
+  assert.equal(r.拼图, true)
+  assert.equal(r.拼图帧.length, 4)
+  if (r.临时) rmSync(r.临时, { recursive: true, force: true })
+
+  const 原fetch = globalThis.fetch
+  let prompt = ''
+  globalThis.fetch = async (url, opts) => {
+    const body = JSON.parse(opts.body)
+    prompt = body.messages[0].content[0].text
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: '一个连续变色移动的搞笑动图' } }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  try {
+    const cfg = { 看图: true, 视觉密钥: 'test-key', 视觉地址: 'https://example.test' }
+    const d = await 看图详情(join(夹具, 'story.gif'), '表情包', cfg)
+    assert.equal(d.拼图, true)
+    assert.equal(d.拼图帧.length, 4)
+    assert.match(prompt, /按时间顺序.*关键帧/)
+    assert.match(prompt, /不要描述成多格拼图/)
+  } finally {
+    globalThis.fetch = 原fetch
+  }
 })

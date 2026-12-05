@@ -36,6 +36,8 @@ __all__ = [
     "parse_appmsg_xml",
     "clean_card_url",
     "bili_url_from_card",
+    "tieba_url_from_card",
+    "heybox_url_from_card",
     "resolve_bili_short_url",
     "format_card_content",
     "download_media_thumb",
@@ -54,6 +56,8 @@ __all__ = [
     "is_allowed_sticker_url",
     "fetch_sticker_bytes",
     "transcribe_voice",
+    "ANIMATED_GIF_MAX_BYTES",
+    "is_animated_gif",
     "prepare_image_for_paste",
     "clipboard_text_guard",
 ]
@@ -220,9 +224,10 @@ def _fields_by_et(text: str) -> dict:
         "url": _first_in_scope(scope, ("url",)),
         "sourcedisplayname": _first_in_scope(scope, ("sourcedisplayname",)),
         "appname": _first_in_scope(scope, ("appname",)),
-        # 小程序 / B 站分享卡片的跳转参数：pagepath 里常带 BV 号或 aid。
+        # 小程序 / B 站 / 贴吧 / 小黑盒分享卡片的跳转参数
         "pagepath": _first_in_scope(scope, ("pagepath",)),
         "appid": _first_in_scope(scope, ("appid",)),
+        "thumburl": _first_in_scope(scope, ("thumburl",)),
     }
     return {k: v for k, v in fields.items() if v}
 
@@ -242,6 +247,7 @@ def _fields_by_regex(text: str) -> dict:
         "appname": _find_tag_text(scope, "appname"),
         "pagepath": _find_tag_text(scope, "pagepath"),
         "appid": _find_tag_text(scope, "appid"),
+        "thumburl": _find_tag_text(scope, "thumburl"),
     }
 
 
@@ -292,14 +298,24 @@ def clean_card_url(raw_url) -> str:
         query = urllib.parse.urlencode(kept, safe="=")
         return urllib.parse.urlunsplit(("https", "mp.weixin.qq.com", path, query, ""))
 
-    # B 站链接：含 BV 号直接归一成短净链接；b23.tv / bili2233.cn 短链去掉追踪参数
+    # B 站链接：视频归一成 /video/BV...，图文动态/专栏归一成 /opus/<id> 或 /read/cv<id>；短链去追踪参数
     if host in ("b23.tv", "bili2233.cn"):
         path = parsed.path or ""
         return urllib.parse.urlunsplit(("https", host, path, "", "")) if path and path != "/" else ""
     if host == "bilibili.com" or host.endswith(".bilibili.com"):
-        m = _BV_IN_URL_RE.search(u)
-        if m:
-            return f"https://www.bilibili.com/video/{m.group(1)}"
+        bili_canon = _bili_canonical_from(u)
+        if bili_canon:
+            return bili_canon
+
+    # 百度贴吧链接：归一成 https://tieba.baidu.com/p/<tid>
+    tieba_canon = _tieba_canonical_from(u)
+    if tieba_canon:
+        return tieba_canon
+
+    # 小黑盒链接：精简追踪参数，归一成 https://www.xiaoheihe.cn/app/bbs/link/<id>
+    heybox_canon = _heybox_canonical_from(u)
+    if heybox_canon:
+        return heybox_canon
 
     # 其他 http/https 链接：去 fragment，过长则去掉 query 再截断
     clean = urllib.parse.urlunsplit((scheme, parsed.netloc, parsed.path, parsed.query, ""))
@@ -318,13 +334,13 @@ def format_card_content(card) -> str:
         return ""
     kind = str(card.get("kind") or "").strip()
     if kind in ("link", "miniprogram", "card"):
-        # B 站分享卡片的真实视频地址常只藏在 weappinfo.pagepath 里；
-        # 优先用 bili_url_from_card 归一成标准 /video/BVxxx 链接，
-        # 宿主 buildMediaToolHint 才能命中 bili_humanism_read。
+        # 分享卡片的真实目标地址常藏在 weappinfo.pagepath 或带追踪参数的 url 里；
+        # 优先归一 B 站 / 贴吧 / 小黑盒标准链接，便于宿主 buildMediaToolHint 精准命中。
         links = []
-        bili = bili_url_from_card(card)
-        if bili:
-            links.append(bili)
+        for fn in (bili_url_from_card, tieba_url_from_card, heybox_url_from_card):
+            picked = fn(card)
+            if picked and picked not in links:
+                links.append(picked)
         url = clean_card_url(card.get("url"))
         if url and url not in links:
             links.append(url)
@@ -340,30 +356,194 @@ _BILI_AID_RE = re.compile(
 _BILI_SHORT_RE = re.compile(
     r"(?:https?://)?((?:b23\.tv|bili2233\.cn)/[^\s\"'<>）)]+)", re.I)
 _BILI_LONG_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?(bilibili\.com/video/[^\s\"'<>）)]+)", re.I)
+    r"(?:https?://)?(?:(?:www|m)\.)?(bilibili\.com/video/[^\s\"'<>）)]+)", re.I)
+_BILI_OPUS_URL_RE = re.compile(
+    r"(?:https?://)?(?:(?:www|m)\.)?bilibili\.com/(?:opus|dynamic)/(\d{6,})(?=$|[/?#&\s\"'<>）)])",
+    re.I,
+)
+_BILI_TDYN_URL_RE = re.compile(
+    r"(?:https?://)?t\.bilibili\.com/(\d{6,})(?=$|[/?#&\s\"'<>）)])",
+    re.I,
+)
+_BILI_CV_URL_RE = re.compile(
+    r"(?:https?://)?(?:(?:www|m)\.)?bilibili\.com/read/(?:cv(\d{1,12})|mobile/(\d{1,12}))(?=$|[/?#&\s\"'<>）)])",
+    re.I,
+)
+_BILI_CV_MOBILE_QS_RE = re.compile(
+    r"(?:https?://)?(?:(?:www|m)\.)?bilibili\.com/read/mobile\?[^\s\"'<>）)]*?\bid=(\d{1,12})(?=$|[&#\s\"'<>）)])",
+    re.I,
+)
+_BILI_PAGEPATH_OPUS_RE = re.compile(
+    r"(?:opus|dynamic)[^?#]*?(?:[?&](?:id|opus_id|opusId|dyn_id|dynamic_id)=|/)(\d{6,})(?=$|[^0-9])",
+    re.I,
+)
+_BILI_PAGEPATH_CV_RE = re.compile(
+    r"(?:read|article)[^?#]*?(?:[?&](?:id|cvid)=|/?cv)(\d{1,12})(?=$|[^0-9])",
+    re.I,
+)
 _BILI_HOST_HINTS = ("bilibili.com", "b23.tv", "bili2233.cn")
+_BILI_SOURCE_HINTS = ("哔哩哔哩", "bilibili", "b站")
 _BILI_TRAILING = ".,;，。；、"
 
 
+def _card_looks_like_bili(card: dict) -> bool:
+    for key in ("source", "sourcedisplayname", "appname", "summary", "url", "pagepath"):
+        val = str(card.get(key) or "").lower()
+        if any(h in val for h in _BILI_HOST_HINTS) or any(h in val for h in _BILI_SOURCE_HINTS):
+            return True
+    return False
+
+
+_TIEBA_HOSTS = ("tieba.baidu.com", "wapp.baidu.com", "tiebac.baidu.com", "jump2.bdimg.com")
+_TIEBA_SOURCE_HINTS = ("贴吧", "百度贴吧", "tieba")
+_TIEBA_P_PATH_RE = re.compile(r"^/p/(\d{5,15})(?:/|$)", re.I)
+_TIEBA_URL_IN_TEXT_RE = re.compile(
+    r"(?:https?://)?(?:tieba\.baidu\.com|wapp\.baidu\.com|tiebac\.baidu\.com|jump2\.bdimg\.com)/p/(\d{5,15})(?=$|[/?#&\s\"'<>）)])",
+    re.I,
+)
+_TIEBA_PAGEPATH_TID_RE = re.compile(
+    r"(?:^|[?&/])(?:tid|kz|thread_id|threadId)=(\d{5,15})(?=$|[^0-9])",
+    re.I,
+)
+
+_HEYBOX_HOSTS = ("xiaoheihe.cn", "www.xiaoheihe.cn", "api.xiaoheihe.cn", "bbs.xiaoheihe.cn", "m.xiaoheihe.cn")
+_HEYBOX_SOURCE_HINTS = ("小黑盒", "heybox", "xiaoheihe")
+_HEYBOX_LINK_PATH_RE = re.compile(r"^/(?:app/)?bbs/link/(\d{5,15})(?:/|$)", re.I)
+_HEYBOX_LINK_ID_RE = re.compile(
+    r"(?:^|[?&])(?:link_id|linkId)=(\d{5,15})(?=$|[^0-9])",
+    re.I,
+)
+
+
+def _is_tieba_host(host: str) -> bool:
+    h = str(host or "").lower()
+    return h in _TIEBA_HOSTS or h.endswith(".tieba.baidu.com")
+
+
+def _tieba_canonical_from(url) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+    except Exception:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if not _is_tieba_host(host):
+        return ""
+    m = _TIEBA_P_PATH_RE.match(parsed.path or "")
+    if m:
+        return f"https://tieba.baidu.com/p/{m.group(1)}"
+    qs = urllib.parse.parse_qs(parsed.query or "")
+    for key in ("kz", "tid", "thread_id"):
+        val = (qs.get(key) or [""])[0].strip()
+        if val.isdigit() and 5 <= len(val) <= 15:
+            return f"https://tieba.baidu.com/p/{val}"
+    return ""
+
+
+def _card_looks_like_tieba(card: dict) -> bool:
+    for key in ("source", "sourcedisplayname", "appname", "summary", "url", "pagepath"):
+        val = str(card.get(key) or "").lower()
+        if any(h in val for h in _TIEBA_HOSTS) or any(h in val for h in _TIEBA_SOURCE_HINTS):
+            return True
+    return False
+
+
+def tieba_url_from_card(card) -> str:
+    """从微信分享卡片里提取标准百度贴吧帖子链接 https://tieba.baidu.com/p/<tid>。"""
+    if not isinstance(card, dict):
+        return ""
+    canon = _tieba_canonical_from(card.get("url"))
+    if canon:
+        return canon
+    pagepath = urllib.parse.unquote(str(card.get("pagepath") or ""))
+    if pagepath:
+        m = _TIEBA_URL_IN_TEXT_RE.search(pagepath)
+        if m:
+            return f"https://tieba.baidu.com/p/{m.group(1)}"
+        if _card_looks_like_tieba(card):
+            m = _TIEBA_PAGEPATH_TID_RE.search(pagepath)
+            if m:
+                return f"https://tieba.baidu.com/p/{m.group(1)}"
+    for key in ("title", "des"):
+        txt = urllib.parse.unquote(str(card.get(key) or ""))
+        m = _TIEBA_URL_IN_TEXT_RE.search(txt)
+        if m:
+            return f"https://tieba.baidu.com/p/{m.group(1)}"
+    return ""
+
+
+def _is_heybox_host(host: str) -> bool:
+    h = str(host or "").lower()
+    return h in _HEYBOX_HOSTS or h.endswith(".xiaoheihe.cn")
+
+
+def _heybox_canonical_from(url) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+    except Exception:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if not _is_heybox_host(host):
+        return ""
+    m = _HEYBOX_LINK_PATH_RE.match(parsed.path or "")
+    if m:
+        return f"https://www.xiaoheihe.cn/app/bbs/link/{m.group(1)}"
+    qs = urllib.parse.parse_qs(parsed.query or "")
+    for key in ("link_id", "linkId"):
+        val = (qs.get(key) or [""])[0].strip()
+        if val.isdigit() and 5 <= len(val) <= 15:
+            return f"https://www.xiaoheihe.cn/app/bbs/link/{val}"
+    return ""
+
+
+def _card_looks_like_heybox(card: dict) -> bool:
+    for key in ("source", "sourcedisplayname", "appname", "summary", "url", "pagepath"):
+        val = str(card.get(key) or "").lower()
+        if "xiaoheihe.cn" in val or any(h in val for h in _HEYBOX_SOURCE_HINTS):
+            return True
+    return False
+
+
+def heybox_url_from_card(card) -> str:
+    """从微信分享卡片里提取规范小黑盒帖子链接 https://www.xiaoheihe.cn/app/bbs/link/<id>。"""
+    if not isinstance(card, dict):
+        return ""
+    canon = _heybox_canonical_from(card.get("url"))
+    if canon:
+        return canon
+    pagepath = urllib.parse.unquote(str(card.get("pagepath") or ""))
+    if pagepath and _card_looks_like_heybox(card):
+        m = _HEYBOX_LINK_ID_RE.search(pagepath)
+        if m:
+            return f"https://www.xiaoheihe.cn/app/bbs/link/{m.group(1)}"
+        m = re.search(r"/link/(\d{5,15})(?=$|[^0-9])", pagepath, re.I)
+        if m:
+            return f"https://www.xiaoheihe.cn/app/bbs/link/{m.group(1)}"
+    return ""
+
+
 def bili_url_from_card(card) -> str:
-    """从微信分享卡片里还原标准 B 站视频链接；没有则返回空串。
+    """从微信分享卡片里还原标准 B 站视频或图文链接；没有则返回空串。
 
     依次看 ``url / pagepath / title / des``（pagepath 先 URL 解码）：
       - ``BV[0-9A-Za-z]{10}`` → ``https://www.bilibili.com/video/BV...``
       - ``aid=123`` / ``avid=123`` → ``https://www.bilibili.com/video/av123``
         （仅 pagepath 或明确 B 站域名上下文；普通卡片的 ``paid=5`` 绝不当 aid）
+      - ``opus/<id>`` / ``t.bilibili.com/<id>`` / ``dynamic/<id>`` → ``https://www.bilibili.com/opus/<id>``
+      - ``read/cv<id>`` / ``read/mobile?id=<id>`` → ``https://www.bilibili.com/read/cv<id>``
+      - B 站小程序 ``pagepath`` 里的 ``opus`` / ``dynamic`` / ``article`` ID 同样归一
       - ``b23.tv/...`` / ``bili2233.cn/...`` / ``bilibili.com/video/...`` 原样归一
     """
     if not isinstance(card, dict):
         return ""
     pagepath = urllib.parse.unquote(str(card.get("pagepath") or ""))
+    is_bili_card = _card_looks_like_bili(card)
     fields = (
-        (card.get("url"), False),
-        (pagepath, True),
-        (card.get("title"), False),
-        (card.get("des"), False),
+        (card.get("url"), False, False),
+        (pagepath, True, True),
+        (card.get("title"), False, False),
+        (card.get("des"), False, False),
     )
-    for raw, aid_allowed in fields:
+    for raw, aid_allowed, is_pagepath in fields:
         text = urllib.parse.unquote(str(raw or ""))
         if not text:
             continue
@@ -375,6 +555,26 @@ def bili_url_from_card(card) -> str:
             m = _BILI_AID_RE.search(text)
             if m:
                 return f"https://www.bilibili.com/video/av{m.group(1)}"
+        m = _BILI_OPUS_URL_RE.search(text)
+        if m:
+            return f"https://www.bilibili.com/opus/{m.group(1)}"
+        m = _BILI_TDYN_URL_RE.search(text)
+        if m:
+            return f"https://www.bilibili.com/opus/{m.group(1)}"
+        m = _BILI_CV_URL_RE.search(text)
+        if m:
+            cv_id = m.group(1) or m.group(2)
+            return f"https://www.bilibili.com/read/cv{cv_id}"
+        m = _BILI_CV_MOBILE_QS_RE.search(text)
+        if m:
+            return f"https://www.bilibili.com/read/cv{m.group(1)}"
+        if is_pagepath and is_bili_card:
+            m = _BILI_PAGEPATH_OPUS_RE.search(text)
+            if m:
+                return f"https://www.bilibili.com/opus/{m.group(1)}"
+            m = _BILI_PAGEPATH_CV_RE.search(text)
+            if m:
+                return f"https://www.bilibili.com/read/cv{m.group(1)}"
         m = _BILI_SHORT_RE.search(text)
         if m:
             link = re.split(r"[?#]", m.group(1).rstrip(_BILI_TRAILING), 1)[0]
@@ -389,6 +589,9 @@ def bili_url_from_card(card) -> str:
 _BILI_SHORT_HOSTS = ("b23.tv", "bili2233.cn")
 _BILI_REDIRECT_SUFFIX = ".bilibili.com"
 _RE_BILI_AV_IN_URL = re.compile(r"/video/av(\d+)", re.I)
+_RE_BILI_OPUS_PATH = re.compile(r"^/(?:opus|dynamic)/(\d{6,})(?:/|$)", re.I)
+_RE_BILI_TDYN_PATH = re.compile(r"^/(\d{6,})(?:/|$)")
+_RE_BILI_CV_PATH = re.compile(r"^/read/(?:cv(\d{1,12})|mobile/(\d{1,12}))(?:/|$)", re.I)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -465,12 +668,19 @@ def _header_location(resp) -> str:
 
 
 def _bili_canonical_from(url) -> str:
-    """把已校验的 B 站地址归一成 ``https://www.bilibili.com/video/BV...`` / ``av...``。"""
+    """把已校验的 B 站地址归一成规范视频或图文地址。
+
+    支持：
+      - ``/video/BV...`` / ``/video/av...`` → ``https://www.bilibili.com/video/...``
+      - ``/opus/<id>`` / ``t.bilibili.com/<id>`` / ``/dynamic/<id>`` → ``https://www.bilibili.com/opus/<id>``
+      - ``/read/cv<id>`` / ``/read/mobile/<id>`` / ``/read/mobile?id=<id>`` → ``https://www.bilibili.com/read/cv<id>``
+    """
     try:
         parsed = urllib.parse.urlsplit(str(url or ""))
     except Exception:
         return ""
-    if not _is_bili_redirect_host(parsed.hostname):
+    host = (parsed.hostname or "").lower()
+    if not _is_bili_redirect_host(host):
         return ""
     text = urllib.parse.unquote(str(url or ""))
     m = _BV_IN_URL_RE.search(text)
@@ -479,6 +689,23 @@ def _bili_canonical_from(url) -> str:
     m = _RE_BILI_AV_IN_URL.search(text)
     if m:
         return "https://www.bilibili.com/video/av" + m.group(1)
+    path = parsed.path or ""
+    m = _RE_BILI_OPUS_PATH.match(path)
+    if m:
+        return "https://www.bilibili.com/opus/" + m.group(1)
+    if host == "t.bilibili.com":
+        m = _RE_BILI_TDYN_PATH.match(path)
+        if m:
+            return "https://www.bilibili.com/opus/" + m.group(1)
+    m = _RE_BILI_CV_PATH.match(path)
+    if m:
+        cv_id = m.group(1) or m.group(2)
+        return "https://www.bilibili.com/read/cv" + cv_id
+    if path.rstrip("/").lower() == "/read/mobile":
+        qs = urllib.parse.parse_qs(parsed.query or "")
+        raw_id = (qs.get("id") or [""])[0]
+        if raw_id and raw_id.isdigit():
+            return "https://www.bilibili.com/read/cv" + raw_id
     return ""
 
 
@@ -628,6 +855,85 @@ def _parse_finder_feed(text: str, outer_title: str = "", outer_source: str = "")
     }
 
 
+def _parse_record_items(raw_xml: str, max_items: int = 15, max_chars: int = 1800):
+    """解析微信合并转发聊天记录（type=19）里的 <recorditem>，还原逐条发言正文。
+
+    兼容 CDATA 及多层 HTML 实体转义；无 <recorditem> 或解析为空时返回 ([], 0)。
+    """
+    m = re.search(r"<recorditem\b[^>]*>(.*?)</recorditem\s*>", raw_xml or "", re.I | re.S)
+    if not m:
+        return [], 0
+    inner = m.group(1)
+    for _ in range(3):
+        unwrapped = _CDATA_RE.sub(r"\1", inner)
+        unescaped = html.unescape(unwrapped)
+        if unescaped == inner:
+            break
+        inner = unescaped
+    if "<dataitem" not in inner.lower():
+        return [], 0
+
+    item_blocks = re.findall(r"<dataitem\b([^>]*)>(.*?)</dataitem\s*>", inner, re.I | re.S)
+    if not item_blocks:
+        return [], 0
+
+    lines = []
+    total_chars = 0
+    total_valid = 0
+    for attrs, body in item_blocks:
+        dm = re.search(r'\bdatatype\s*=\s*["\']?(\d+)', attrs or "", re.I)
+        dtype = int(dm.group(1)) if dm else 1
+        sender = _find_tag_text(body, "sourcename") or _find_tag_text(body, "fromnewmsgid") or ""
+        if sender and sender.isdigit():
+            sender = ""
+        stime = _find_tag_text(body, "sourcetime") or ""
+        desc = _find_tag_text(body, "datadesc") or ""
+        dtitle = _find_tag_text(body, "datatitle") or ""
+        link = clean_card_url(_find_tag_text(body, "link") or _find_tag_text(body, "url"))
+
+        if dtype == 2:
+            content = f"[图片]{(' ' + desc) if desc else ''}"
+        elif dtype == 3:
+            content = "[语音]"
+        elif dtype == 4:
+            content = f"[视频]{(' ' + dtitle) if dtitle else ''}"
+        elif dtype == 5:
+            label = dtitle or desc or "链接"
+            content = f"[链接：{label}]{(' ' + link) if link else ''}"
+        elif dtype == 8:
+            content = f"[文件：{dtitle or desc or '附件'}]"
+        elif dtype == 17:
+            content = f"[聊天记录：{dtitle or desc or '嵌套记录'}]"
+        elif dtype == 19:
+            content = f"[小程序：{dtitle or desc or '卡片'}]"
+        else:
+            content = desc or dtitle
+            if link and link not in content:
+                content = f"{content} {link}".strip()
+
+        content = _WS_RE.sub(" ", str(content or "")).strip()
+        if not content:
+            continue
+        total_valid += 1
+        if len(lines) >= max_items or total_chars >= max_chars:
+            continue
+        if len(content) > 220:
+            content = content[:220].rstrip() + "…"
+        head = sender or "成员"
+        if stime:
+            # 精简时间到 HH:MM 或 MM-DD HH:MM，省 token
+            tm = re.search(r"(\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}|\d{1,2}:\d{2})", stime)
+            if tm:
+                head = f"{head}({tm.group(1)})"
+        line = f"{head}：{content}"
+        if total_chars + len(line) > max_chars and lines:
+            continue
+        lines.append(line)
+        total_chars += len(line) + 1
+
+    return lines, total_valid
+
+
 def parse_appmsg_xml(raw):
     """解析微信 AppMsg XML，返回卡片摘要 dict；无效返回 None。
 
@@ -646,7 +952,7 @@ def parse_appmsg_xml(raw):
     else:
         rg = _fields_by_regex(text)
         for key in ("type", "title", "des", "url", "sourcedisplayname", "appname",
-                    "pagepath", "appid"):
+                    "pagepath", "appid", "thumburl"):
             if not fields.get(key) and rg.get(key):
                 fields[key] = rg[key]
 
@@ -656,6 +962,7 @@ def parse_appmsg_xml(raw):
     pagepath = _clean_fragment(fields.get("pagepath"))
     appid = _clean_fragment(fields.get("appid"))
     source = _clean_fragment(_source_of(fields))
+    thumburl = html.unescape(_clean_fragment(fields.get("thumburl"))).strip()
     app_type = _as_int(fields.get("type"), 0)
 
     # 视频号卡片：外层 <title> 可能为空或只是「某某的视频」，优先走 finderFeed 专用解析
@@ -668,23 +975,36 @@ def parse_appmsg_xml(raw):
         # 空 title 的 AppMsg 视为无效，避免产出 "[卡片] " 这种空气泡
         return None
 
+    is_heybox = _card_looks_like_heybox({
+        "source": source, "url": url, "pagepath": pagepath,
+    })
+
     if app_type == 5:
         summary = "[链接卡片] " + title
         if des:
-            summary += "｜" + des[:60]
+            # 小黑盒正文受动态签名限制不直抓，卡片自带 des 尽量多保留方便小鲸鱼理解
+            summary += "｜" + des[:(180 if is_heybox else 60)]
         if source:
             summary += "（" + source + "）"
-        # 与设计约定保持一致：只返回这四个键
-        return {"kind": "link", "summary": summary, "url": url, "title": title}
+        # 普通链接卡片保持原 4 键；小黑盒带合法封面时附带 cover_url 供桥接落盘识图
+        out = {"kind": "link", "summary": summary, "url": url, "title": title}
+        if is_heybox and thumburl and _is_allowed_thumb_url(thumburl):
+            out["cover_url"] = thumburl
+        return out
 
     if app_type in (33, 36):
         summary = "[小程序] " + title
+        if is_heybox and des:
+            summary += "｜" + des[:180]
         if source:
             summary += "（" + source + "）"
-        return {
+        out = {
             "kind": "miniprogram", "summary": summary, "title": title,
             "url": url, "pagepath": pagepath, "appid": appid,
         }
+        if is_heybox and thumburl and _is_allowed_thumb_url(thumburl):
+            out["cover_url"] = thumburl
+        return out
 
     if app_type == 4:
         # 视频分享卡片：以前默认分支会丢掉 <url>，B 站视频就只剩一句标题。
@@ -699,6 +1019,17 @@ def parse_appmsg_xml(raw):
         }
 
     if app_type == 19:
+        rec_lines, rec_total = _parse_record_items(text)
+        if rec_lines:
+            tail = f"\n…（共 {rec_total} 条，已显示前 {len(rec_lines)} 条）" if rec_total > len(rec_lines) else ""
+            summary = f"[聊天记录] {title}（共 {rec_total} 条）：\n" + "\n".join(rec_lines) + tail
+            return {
+                "kind": "chatrecord",
+                "summary": summary,
+                "title": title,
+                "des": des,
+                "items_count": rec_total,
+            }
         summary = "[聊天记录] " + title
         if des:
             summary += "｜" + des[:80]
@@ -1793,12 +2124,46 @@ def _validate_image_path(path):
     return True, p, "ok"
 
 
+ANIMATED_GIF_MAX_BYTES = 10 * 1024 * 1024
+
+
+def is_animated_gif(path, max_bytes=None):
+    """纯判断：path 是否为可走 CF_HDROP 原生直发的动画 GIF（多帧且未超体积上限）。"""
+    ok, p, _why = _validate_image_path(path)
+    if not ok:
+        return False
+    try:
+        limit = int(ANIMATED_GIF_MAX_BYTES if max_bytes is None else max_bytes)
+        if limit <= 0 or os.path.getsize(p) > limit:
+            return False
+    except (OSError, TypeError, ValueError):
+        return False
+    try:
+        from PIL import Image
+    except Exception:
+        return False
+    try:
+        with Image.open(p) as im:
+            fmt = str(getattr(im, "format", "") or "").upper()
+            if fmt != "GIF":
+                return False
+            if bool(getattr(im, "is_animated", False)):
+                return True
+            return int(getattr(im, "n_frames", 1) or 1) > 1
+    except Exception:
+        return False
+
+
 def prepare_image_for_paste(path):
-    """发图前预处理：易白板格式转白底 RGB PNG，正常 RGB PNG/JPEG 原样用。
+    """发图前预处理：保留可直发动画 GIF，易白板静态图转 RGB PNG，正常 RGB PNG/JPEG 原样用。
 
     返回 `(要发送的路径, 需要清理的临时文件或 None)`。
-    webp / RGBA / LA / P / 动画图在微信粘贴位图时容易变白底，统一铺白后
-    生成临时 PNG；普通 RGB PNG / JPEG 不重编码，避免拖慢发送。
+    - 多帧动画 GIF（未超过 ``ANIMATED_GIF_MAX_BYTES``）：保留全部动画帧，
+      供剪贴板 ``CF_HDROP`` 路线作为微信原生「动画表情」直发；若文件本身
+      缺少 ``.gif`` 后缀，则复制为临时 ``.gif``（微信依赖扩展名识别动图）。
+    - webp / RGBA / LA / P / 超限或非 GIF 动图：取第 1 帧并按前景亮度智能
+      铺白/深灰底转为临时 RGB PNG，防止粘贴位图变白板。
+    - 普通 RGB PNG / JPEG 不重编码，避免拖慢发送。
     """
     ok, p, _why = _validate_image_path(path)
     if not ok:
@@ -1819,6 +2184,21 @@ def prepare_image_for_paste(path):
                 animated = animated or int(getattr(im, "n_frames", 1) or 1) > 1
             except Exception:
                 pass
+
+            if fmt == "GIF" and animated:
+                try:
+                    file_size = os.path.getsize(p)
+                except OSError:
+                    file_size = 0
+                if 0 < file_size <= int(ANIMATED_GIF_MAX_BYTES):
+                    if os.path.splitext(p)[1].lower() == ".gif":
+                        return p, None
+                    fd, tmp = tempfile.mkstemp(suffix=".gif", prefix="wxbridge_anim_")
+                    os.close(fd)
+                    shutil.copyfile(p, tmp)
+                    if os.path.getsize(tmp) <= 0:
+                        raise OSError("临时 GIF 是空文件")
+                    return tmp, tmp
 
             if fmt in ("PNG", "JPEG") and mode == "RGB" and not animated:
                 return p, None
@@ -1961,8 +2341,11 @@ _THUMB_ALLOWED_SUFFIXES = (
     ".qq.com",
     ".weixin.qq.com",
     ".wechat.com",
+    ".max-c.com",
+    ".xiaoheihe.cn",
+    ".heybox.cn",
 )
-_THUMB_ALLOWED_EXACT = {"qpic.cn"}
+_THUMB_ALLOWED_EXACT = {"qpic.cn", "max-c.com", "xiaoheihe.cn", "heybox.cn"}
 _VIDEO_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", re.I)
 
 def _resolve_default_asr_paths():

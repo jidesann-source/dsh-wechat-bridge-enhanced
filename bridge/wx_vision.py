@@ -25,9 +25,11 @@ import tempfile
 
 # Pillow 延迟导入：桥接启动阶段不装/没装 Pillow 时也不影响其它功能。
 try:  # pragma: no cover - 由调用方兜底
-    from PIL import Image, ImageOps, ImageStat
+    from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageStat
 except Exception:  # noqa: BLE001
     Image = None
+    ImageChops = None
+    ImageDraw = None
     ImageOps = None
     ImageStat = None
 
@@ -213,8 +215,118 @@ def _frame_info(rgba):
     }
 
 
+ANIM_SAMPLE_LIMIT = 12
+ANIM_STORYBOARD_MAX_FRAMES = 4
+ANIM_DIFF_THRESHOLD = 10.0
+
+
+def _sample_frame_indices(n: int, limit: int = ANIM_SAMPLE_LIMIT):
+    """在整条动图时间轴 [0, n-1] 上均匀采样帧索引（含首尾），避免长动图漏掉后半段。"""
+    n = max(1, int(n or 1))
+    limit = max(2, int(limit or ANIM_SAMPLE_LIMIT))
+    if n <= limit:
+        return list(range(n))
+    out = []
+    for k in range(limit):
+        idx = int(round(k * (n - 1) / float(limit - 1)))
+        if not out or idx != out[-1]:
+            out.append(idx)
+    return out
+
+
+def _frame_diff(rgb_a, rgb_b) -> float:
+    """两帧 RGB 图像在 48x48 灰度缩略图上的平均像素绝对差（0..255）。"""
+    try:
+        a = rgb_a.convert("L").resize((48, 48))
+        b = rgb_b.convert("L").resize((48, 48))
+        if ImageChops is not None:
+            diff = ImageChops.difference(a, b)
+            stat = ImageStat.Stat(diff)
+            return float(stat.mean[0] or 0.0)
+        ba = a.tobytes()
+        bb = b.tobytes()
+        if not ba:
+            return 0.0
+        return sum(abs(x - y) for x, y in zip(ba, bb)) / float(len(ba))
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _pick_storyboard_frames(valid_frames, max_cells: int = ANIM_STORYBOARD_MAX_FRAMES):
+    """从按时间排序的可见候选帧里选出最具代表性的 2~4 帧拼图；变化不足返回空列表。
+
+    valid_frames 每项为 ``(frame_idx, rgb, info)``。
+    """
+    if len(valid_frames) < 2:
+        return []
+    # 计算相对首帧及相邻帧的最大画面差异；画面几乎静止的循环动图保持单帧，不浪费分辨率。
+    max_diff = 0.0
+    first_rgb = valid_frames[0][1]
+    prev_rgb = first_rgb
+    for _, rgb, _ in valid_frames[1:]:
+        d1 = _frame_diff(first_rgb, rgb)
+        d2 = _frame_diff(prev_rgb, rgb)
+        if d1 > max_diff:
+            max_diff = d1
+        if d2 > max_diff:
+            max_diff = d2
+        prev_rgb = rgb
+    if max_diff < ANIM_DIFF_THRESHOLD:
+        return []
+
+    if len(valid_frames) <= max_cells:
+        picked = list(valid_frames)
+    else:
+        picked = []
+        last = len(valid_frames) - 1
+        for k in range(max_cells):
+            pos = int(round(k * last / float(max_cells - 1)))
+            cand = valid_frames[pos]
+            if not picked or cand[0] != picked[-1][0]:
+                picked.append(cand)
+    return picked if len(picked) >= 2 else []
+
+
+def _build_storyboard_image(rgb_list, max_edge: int = 1024):
+    """把 2~4 帧 RGB 画面按时间顺序拼成网格图（2/3 帧横排，4 帧 2x2），左上角标 1..N。"""
+    count = len(rgb_list)
+    cols = 2 if count == 4 else count
+    rows = 2 if count == 4 else 1
+    gap = 4
+    limit = max(256, min(int(max_edge or 1024), 1024))
+
+    base_w = max(1, max(im.width for im in rgb_list))
+    base_h = max(1, max(im.height for im in rgb_list))
+    max_cell_w = max(64, (limit - gap * (cols - 1)) // cols)
+    max_cell_h = max(64, (limit - gap * (rows - 1)) // rows)
+    scale = min(1.0, max_cell_w / float(base_w), max_cell_h / float(base_h))
+    cell_w = max(32, int(round(base_w * scale)))
+    cell_h = max(32, int(round(base_h * scale)))
+
+    canvas_w = cols * cell_w + gap * (cols - 1)
+    canvas_h = rows * cell_h + gap * (rows - 1)
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (128, 128, 128))
+    draw = ImageDraw.Draw(canvas) if ImageDraw is not None else None
+
+    for idx, src_im in enumerate(rgb_list):
+        r = idx // cols
+        c = idx % cols
+        x0 = c * (cell_w + gap)
+        y0 = r * (cell_h + gap)
+        if src_im.size != (cell_w, cell_h):
+            tile = src_im.resize((cell_w, cell_h), Image.LANCZOS)
+        else:
+            tile = src_im
+        canvas.paste(tile, (x0, y0))
+        if draw is not None:
+            badge_w, badge_h = 18, 16
+            draw.rectangle((x0 + 2, y0 + 2, x0 + 2 + badge_w, y0 + 2 + badge_h), fill=(24, 24, 24))
+            draw.text((x0 + 7, y0 + 4), str(idx + 1), fill=(255, 255, 255))
+    return canvas
+
+
 def _choose_frame(im):
-    """动图取「第一张有可见内容」的帧；全透明/纯色则退回第一帧并标记 blank。"""
+    """动图全时间轴采样：返回最佳单帧 + 非空白候选列表（供智能关键帧拼图判定）。"""
     try:
         n = int(getattr(im, "n_frames", 1) or 1)
     except Exception:  # noqa: BLE001
@@ -225,16 +337,19 @@ def _choose_frame(im):
         except Exception:  # noqa: BLE001
             pass
         rgba = im.convert("RGBA")
-        return 0, 1, rgba, _frame_info(rgba)
+        return 0, 1, rgba, _frame_info(rgba), []
 
     best = None
-    for i in range(min(n, 24)):
+    valid_frames = []
+    for i in _sample_frame_indices(n):
         try:
             im.seek(i)
             rgba = im.convert("RGBA")
         except Exception:  # noqa: BLE001
             continue
         info = _frame_info(rgba)
+        if not info["blank"]:
+            valid_frames.append((i, _composite(rgba), info))
         # 有内容优先；同样有内容时取不透明面积更大的那帧（淡入动画会越来越实）。
         score = (0 if info["blank"] else 1000) + info["opaque"] * 100 + info["span"] / 255.0
         if best is None or score > best[0]:
@@ -242,8 +357,8 @@ def _choose_frame(im):
     if best is None:
         im.seek(0)
         rgba = im.convert("RGBA")
-        return 0, n, rgba, _frame_info(rgba)
-    return best[1], n, best[2], best[3]
+        return 0, n, rgba, _frame_info(rgba), []
+    return best[1], n, best[2], best[3], valid_frames
 
 
 def _save_jpeg(rgb, out_path, max_edge=2048, max_bytes=4 * 1024 * 1024):
@@ -304,7 +419,8 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
         "ok": False, "path": "", "mime": "", "source_format": "",
         "converted": False, "blank": False, "extension_mismatch": False,
         "declared": "", "width": 0, "height": 0, "bytes": 0,
-        "frames": 1, "chosen_frame": 0, "reason": "",
+        "frames": 1, "chosen_frame": 0, "storyboard": False,
+        "storyboard_frames": [], "reason": "",
     }
     if not os.path.isfile(p):
         result["reason"] = "图片文件不在了"
@@ -350,7 +466,7 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
         except Exception:  # noqa: BLE001
             pass
 
-        chosen, nframes, rgba, info = _choose_frame(im)
+        chosen, nframes, rgba, info, valid_frames = _choose_frame(im)
         result.update({
             "width": rgba.width, "height": rgba.height,
             "frames": nframes, "chosen_frame": chosen, "blank": bool(info["blank"]),
@@ -373,7 +489,16 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
             })
             return result
 
-        rgb = _composite(rgba)
+        picked_story = _pick_storyboard_frames(valid_frames) if animated else []
+        if picked_story:
+            rgb = _build_storyboard_image([item[1] for item in picked_story], max_edge=max_edge)
+            story_indices = [int(item[0]) for item in picked_story]
+            result["storyboard"] = True
+            result["storyboard_frames"] = story_indices
+            result["chosen_frame"] = story_indices[0]
+            result["blank"] = False
+        else:
+            rgb = _composite(rgba)
         with open(p, "rb") as src_f:
             src_hash = hashlib.sha1(src_f.read()).hexdigest()[:12]
         out_path = os.path.join(
@@ -384,7 +509,11 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
         reasons = []
         if result["extension_mismatch"]:
             reasons.append("扩展名 .%s 与实际 %s 不一致" % (ext.lstrip("."), fmt.upper()))
-        if animated:
+        if result["storyboard"]:
+            frame_tags = "/".join("#%d" % i for i in result["storyboard_frames"])
+            reasons.append("动图拼图（%d帧：%s，共 %d 帧）" % (
+                len(result["storyboard_frames"]), frame_tags, nframes))
+        elif animated:
             reasons.append("动图取第 %d 帧（共 %d 帧）" % (chosen, nframes))
         if alpha:
             reasons.append("透明通道已铺底")

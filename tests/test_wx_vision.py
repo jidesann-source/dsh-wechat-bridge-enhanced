@@ -236,6 +236,97 @@ def test_image_info_blank_and_content():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_sample_frame_indices_covers_full_timeline():
+    assert wx_vision._sample_frame_indices(1) == [0]
+    assert wx_vision._sample_frame_indices(6) == [0, 1, 2, 3, 4, 5]
+    idx = wx_vision._sample_frame_indices(100, limit=12)
+    assert len(idx) == 12
+    assert idx[0] == 0 and idx[-1] == 99
+    assert idx == sorted(set(idx))
+
+
+def test_animated_gif_with_motion_builds_2x2_storyboard():
+    d = _tmpdir()
+    try:
+        colors = [
+            (220, 30, 30), (220, 30, 30),
+            (30, 180, 50), (30, 180, 50),
+            (30, 80, 220), (30, 80, 220),
+            (230, 200, 20), (230, 200, 20),
+        ]
+        frames = []
+        for idx, color in enumerate(colors):
+            im = Image.new("RGB", (160, 120), (245, 245, 245))
+            dr = ImageDraw.Draw(im)
+            # 不同帧在不同位置画不同颜色块，模拟剧情/动作变化
+            x0 = 10 + (idx % 4) * 30
+            dr.rectangle((x0, 20, x0 + 50, 100), fill=color)
+            frames.append(im)
+        p = os.path.join(d, "story.gif")
+        frames[0].save(p, format="GIF", save_all=True, append_images=frames[1:],
+                       duration=100, loop=0)
+        r = wx_vision.prepare(p, os.path.join(d, "out"))
+        assert r["ok"] is True, r
+        assert r["storyboard"] is True, r
+        assert len(r["storyboard_frames"]) == 4, r
+        assert r["storyboard_frames"][0] == 0 and r["storyboard_frames"][-1] == 7, r
+        assert "动图拼图" in r["reason"], r
+        # 2x2 拼图宽高应接近 2 倍单格（含 4px 间距）
+        assert r["width"] >= 320 and r["height"] >= 240, r
+        assert max(r["width"], r["height"]) <= 1024, r
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_animated_gif_static_loop_keeps_single_frame():
+    d = _tmpdir()
+    try:
+        # 多帧画面几乎完全相同：不拼图，保持清晰单帧
+        frames = []
+        for _ in range(8):
+            im = Image.new("RGB", (160, 120), (240, 240, 240))
+            ImageDraw.Draw(im).rectangle((30, 30, 130, 90), fill=(50, 120, 200))
+            frames.append(im)
+        p = os.path.join(d, "still_loop.gif")
+        frames[0].save(p, format="GIF", save_all=True, append_images=frames[1:],
+                       duration=100, loop=0)
+        r = wx_vision.prepare(p, os.path.join(d, "out"))
+        assert r["ok"] is True, r
+        assert r["storyboard"] is False, r
+        assert r["storyboard_frames"] == [], r
+        assert r["width"] == 160 and r["height"] == 120, r
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_animated_gif_long_timeline_captures_ending_twist():
+    d = _tmpdir()
+    try:
+        # 40 帧动图：前 34 帧蓝块逐帧微移（防止 GIF 编码合并相同帧），最后 6 帧反转成大红块
+        # （旧版只扫前 24 帧会完全错过末尾反转！）
+        frames = []
+        for i in range(40):
+            im = Image.new("RGB", (120, 120), (250, 250, 250))
+            if i < 34:
+                dx = i % 10
+                ImageDraw.Draw(im).rectangle((10 + dx, 15, 60 + dx, 105), fill=(30, 80, 210))
+            else:
+                dx = i - 34
+                ImageDraw.Draw(im).rectangle((50 + dx, 15, 105 + dx, 105), fill=(230, 20, 20))
+            frames.append(im)
+        p = os.path.join(d, "twist40.gif")
+        frames[0].save(p, format="GIF", save_all=True, append_images=frames[1:],
+                       duration=80, loop=0)
+        r = wx_vision.prepare(p, os.path.join(d, "out"))
+        assert r["ok"] is True, r
+        assert r["frames"] == 40, r
+        assert r["storyboard"] is True, r
+        assert len(r["storyboard_frames"]) == 4, r
+        assert r["storyboard_frames"][-1] == 39, r
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     import traceback
 

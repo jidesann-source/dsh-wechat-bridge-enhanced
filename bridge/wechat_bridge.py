@@ -67,13 +67,15 @@ from wx_ops import (
     cleanup_old_files, notify_windows, send_with_defer_retry,
     should_apply_pacing_delay, extract_heartbeat_commands,
     SYSTEM_BLOCK_CHATS, normalize_block_rules, evaluate_block_rule,
+    is_master_rotate_command,
 )
 from wx_window import (
+    compose_mentions_fallback_text,
     detect_fullscreen_app, detect_ime_active, draft_has_content,
     ensure_gui_main_window, enum_popout_windows, find_main_window,
     find_popout_input, fix_window, get_idle_ms,
     install_cursor_guard_click, park_popout_windows, popout_display_names, read_control_value,
-    put_image_dib, restore_window, restrict_to_wechat_processes,
+    put_image_dib, put_image_for_paste, restore_window, restrict_to_wechat_processes,
     sanitize_normal_position, send_via_popout_window, set_clipboard_text,
     should_defer_fastpath, snapshot_window, strong_foreground, wait_for_user_idle,
     wait_for_user_idle_strict, watch_minimized, wechat_is_foreground,
@@ -580,7 +582,7 @@ _BILI_SHORT_IN_TEXT_RE = re.compile(
 
 
 def 展开B站短链(text, limit=2):
-    """把正文中的 b23.tv / bili2233.cn 短链展开成规范视频地址；失败原样保留。"""
+    """把正文中的 b23.tv / bili2233.cn 短链展开成规范 B 站视频/图文地址；失败原样保留。"""
     if not text or not isinstance(text, str):
         return text
     used = [0]
@@ -599,7 +601,13 @@ def 展开B站短链(text, limit=2):
             resolved = resolve_bili_short_url(target)
         except Exception:
             return match.group(0)
-        if resolved and resolved != target and "bilibili.com/video/" in resolved:
+        if resolved and resolved != target and any(
+            seg in resolved for seg in (
+                "bilibili.com/video/",
+                "bilibili.com/opus/",
+                "bilibili.com/read/cv",
+            )
+        ):
             return resolved + suffix
         return match.group(0)
 
@@ -1354,8 +1362,19 @@ def 引用正文(raw):
         if "<emoji" in code_low:
             return "引用了一个表情包", _补引用svrid(图指纹列表(code), block, code)
         title = _引用卡片标题(code)
+        ref_link = ""
+        try:
+            ref_card = parse_appmsg_xml(code)
+            if ref_card and ref_card.get("kind") != "quote":
+                formatted = format_card_content(ref_card)
+                if " 链接：" in formatted:
+                    ref_link = 展开B站短链(formatted.split(" 链接：", 1)[1].strip())
+        except Exception:
+            ref_link = ""
         if title:
-            return "[卡片] " + title, []
+            return (f"[卡片] {title} 链接：{ref_link}" if ref_link else "[卡片] " + title), []
+        if ref_link:
+            return f"[卡片] 链接：{ref_link}", []
         return "引用了一条消息", []
 
     # 微信 4.2 图片引用：type=3，content 可能为空/只有一串指纹，但 svrid 仍在。
@@ -2597,14 +2616,16 @@ def main():
             return None
 
     def _put_image_dib(path):
-        return put_image_dib(path, log)
+        return put_image_for_paste(path, log)
 
     def _send_image_dib(gui, path, chat):
-        """发图：把图转成 CF_DIB 位图放剪贴板 → Ctrl+V → 回车。
+        """发图：动图 GIF 走 CF_HDROP 发原生动画表情，其它图转 CF_DIB 位图 → Ctrl+V → 回车。
 
-        微信 4.x 不吃 wechatauto 的 CF_HDROP 路线（粘贴后草稿是空的，
-        回车等于发了个寂寞，数据库里也不会有图片消息），但认 CF_DIB。
-        GIF 只发第一帧（微信粘贴位图本来也不会动）。
+        微信 4.2 实测：
+        - 含完整 ``DROPFILES`` + ``Preferred DropEffect`` 的 ``.gif`` 文件粘贴后会直接
+          以原生 ``动画表情`` 发出，保留全部动画帧与透明背景；
+        - 静态图片与超限 GIF 仍走 ``CF_DIB`` 位图防白板通道，并在 ``CF_HDROP`` 异常时
+          自动降级回退。
         """
         if not _put_image_dib(path):
             return False
@@ -2649,35 +2670,37 @@ def main():
         time.sleep(0.7)
         return True
 
+    _SENT_IMAGE_TYPES = ("图片", "动画表情")
+
     def _last_image_ts(chat):
-        """聊天里最新一张图片消息的时间戳；没有就是 0。用来判断“刚才那张到底发出去没有”。"""
+        """聊天里最新一张图片/动画表情消息的时间戳；没有就是 0。用来判断“刚才那张到底发出去没有”。"""
         try:
             u = _chat_username(chat)
             for m in db.get_messages(u, limit=8) or []:
-                if m.get("type") == "图片":
+                if m.get("type") in _SENT_IMAGE_TYPES:
                     return float(m.get("create_time") or 0)
         except Exception:
             pass
         return 0.0
 
     def _image_sent_recently(chat, since):
-        """发完去库里确认一下：真出现图片消息才算发成了。"""
+        """发完去库里确认一下：真出现图片或动画表情消息才算发成了。"""
         try:
             u = _chat_username(chat)
             for m in db.get_messages(u, limit=4) or []:
-                if m.get("type") == "图片" and float(m.get("create_time") or 0) >= since - 2:
+                if m.get("type") in _SENT_IMAGE_TYPES and float(m.get("create_time") or 0) >= since - 2:
                     return True
         except Exception:
             pass
         return False
 
     def _近期新图数(chat, since):
-        """基线之后库里新增了几张图（独立子窗失败回退时防重发）。"""
+        """基线之后库里新增了几张图/动画表情（独立子窗失败回退时防重发）。"""
         try:
             u = _chat_username(chat)
             n = 0
             for m in db.get_messages(u, limit=12) or []:
-                if (m.get("type") == "图片"
+                if (m.get("type") in _SENT_IMAGE_TYPES
                         and float(m.get("create_time") or 0) > float(since) + 0.5):
                     n += 1
             return n
@@ -2734,7 +2757,7 @@ def main():
             return True
 
     def _独立子窗发送(win_info, text, images, chat, chat_id, allow_focus_fallback=True,
-                  since_self_send_ms=None):
+                  since_self_send_ms=None, mentions=None):
         """给 wx_window.send_via_popout_window 注入本程序的查库/剪贴板回调。"""
         def _已发(seg, within=60):
             return _already_sent(seg, chat, within=within)
@@ -2773,51 +2796,54 @@ def main():
             put_image_dib_fn=_put_image_dib,
             allow_focus_fallback=allow_focus_fallback,
             since_self_send_ms=since_self_send_ms,
+            mentions=mentions,
         )
 
     def _uia_保活线程():
-        """每 60 秒轻量探一次 UIA 是否假死；平时静默，不碰鼠标、不抢前台。"""
+        """每 30 秒轻量归位滞留物理屏的非前台独立子窗，每 60 秒探一次主窗 UIA 是否假死。"""
         time.sleep(15)
+        tick = 0
         while True:
             try:
-                if CFG.get("副屏常驻", True) and not _uia熔断中():
-                    h = _微信窗口()
-                    可见 = False
-                    if h:
+                tick += 1
+                if CFG.get("副屏常驻", True) and not _uia熔断中() and _取idle_ms() >= 1500:
+                    if send_lock.acquire(blocking=False):
                         try:
-                            import win32gui
-
-                            可见 = bool(win32gui.IsWindowVisible(h))
-                        except Exception:
-                            可见 = False
-                    if 可见 and _取idle_ms() >= 1500:
-                        if send_lock.acquire(blocking=False):
+                            # 独立子窗泊车不依赖微信主窗是否可见（主窗缩到托盘时同样归位非前台子窗）
                             try:
-                                # 每 60 秒轻量归位一次滞留在物理屏的独立子窗；
-                                # 失败静默，绝不影响保活主流程。
-                                try:
-                                    park_popout_windows(CFG, log)
-                                except Exception:
-                                    pass
-                                gui = gui_box.get("gui")
-                                if gui is not None:
-                                    # 只读缓存引擎，不在保活线程里新建/激活窗口
-                                    u = getattr(gui, "_uia", None)
-                                    if u is None:
-                                        _recover_uia("保活")
-                                    else:
-                                        win = None
-                                        try:
-                                            win = u._find_main()
-                                        except Exception:
-                                            win = None
-                                        if win is None:
+                                park_popout_windows(CFG, log)
+                            except Exception:
+                                pass
+                            if tick % 2 == 1:
+                                h = _微信窗口()
+                                可见 = False
+                                if h:
+                                    try:
+                                        import win32gui
+
+                                        可见 = bool(win32gui.IsWindowVisible(h))
+                                    except Exception:
+                                        可见 = False
+                                if 可见:
+                                    gui = gui_box.get("gui")
+                                    if gui is not None:
+                                        # 只读缓存引擎，不在保活线程里新建/激活窗口
+                                        u = getattr(gui, "_uia", None)
+                                        if u is None:
                                             _recover_uia("保活")
-                            finally:
-                                send_lock.release()
+                                        else:
+                                            win = None
+                                            try:
+                                                win = u._find_main()
+                                            except Exception:
+                                                win = None
+                                            if win is None:
+                                                _recover_uia("保活")
+                        finally:
+                            send_lock.release()
             except Exception as e:
                 log("UIA 保活异常：", repr(e))
-            time.sleep(60)
+            time.sleep(30)
 
     def _框里的字():
         """用 UIA 读输入框里的文字。读不到返回 None（表示"不知道"，不是"空"）。
@@ -2994,6 +3020,26 @@ def main():
         chat = str(item.get("chat") or "").strip()
         chat_id = str(item.get("chatId") or "").strip()
         images = [str(p) for p in (item.get("images") or []) if p]
+        raw_mentions = item.get("mentions") or []
+        if isinstance(raw_mentions, str):
+            raw_mentions = [raw_mentions]
+        raw_mentions = [str(m or "").strip() for m in raw_mentions if str(m or "").strip()][:3]
+        # 把每个 @ 目标扩展为 [群名片, 备注/昵称] 候选别名组，提高微信 @ 选人框命中率
+        mention_specs = []
+        if raw_mentions and (item.get("isGroup") or str(chat_id).endswith("@chatroom")):
+            card_map = 群名片映射(chat) or {}
+            rev_cards = {}
+            for card_name, nick in card_map.items():
+                if nick and card_name:
+                    rev_cards.setdefault(str(nick).strip(), []).append(str(card_name).strip())
+            for m_name in raw_mentions:
+                cands = []
+                for cn in rev_cards.get(m_name, []):
+                    if cn not in cands:
+                        cands.append(cn)
+                if m_name not in cands:
+                    cands.append(m_name)
+                mention_specs.append(cands)
 
         # 宿主已统一处理 [表情: 描述] 并下发 images 时，桥接不再二次匹配，
         # 只清掉可能漏剥的标记，避免重复配图或把字面量发进微信。
@@ -3151,6 +3197,7 @@ def main():
                     _快结果 = _独立子窗发送(
                         _快窗, text, [], chat, chat_id, allow_focus_fallback=False,
                         since_self_send_ms=_自发距今,
+                        mentions=mention_specs,
                     )
                     if not (_快结果 or {}).get("defer"):
                         _尝试["活跃"] = True
@@ -3204,7 +3251,7 @@ def main():
                 if 窗 is not None:
                     log("⚡ 独立子窗直发（跳过主窗切会话）：%s (%s)" % (chat, 子窗原因))
                     独立前图时 = _last_image_ts(chat)
-                    独立结果 = _独立子窗发送(窗, text, images, chat, chat_id)
+                    独立结果 = _独立子窗发送(窗, text, images, chat, chat_id, mentions=mention_specs)
                     if not (独立结果 or {}).get("defer"):
                         _尝试["活跃"] = True
                     if (独立结果 or {}).get("defer"):
@@ -3247,6 +3294,9 @@ def main():
                             pass
                         return {"ok": True}
             _主fg前 = _前台窗口()
+            # 回退主窗时无法走纯后台真 @：优雅补齐喊名前缀
+            if mention_specs and text:
+                text = compose_mentions_fallback_text(mention_specs, text)
             _发送遥测("主窗遥测 前", 0)
             _尝试["活跃"] = True
             _固定窗口()          # 每次发之前校验一下：窗口被挪走/改大小就摆回来（差 2px 以内不动）
@@ -4531,7 +4581,7 @@ def main():
             cutoff = float(since or 0)
             candidates = []
             for m in msgs:
-                if m.get("type") != "图片":
+                if m.get("type") not in _SENT_IMAGE_TYPES:
                     continue
                 ct = float(m.get("create_time") or 0)
                 if cutoff and ct < cutoff - 1.0:
@@ -4548,7 +4598,7 @@ def main():
                 image_rows = db.get_image_rows(username, limit=40) or []
                 by_local = {str(r.get("local_id")): r for r in image_rows}
                 for m in msgs:
-                    if m.get("type") == "图片":
+                    if m.get("type") in _SENT_IMAGE_TYPES:
                         ct = float(m.get("create_time") or 0)
                         if not cutoff or ct >= cutoff - 1.0:
                             candidates.append(m)
@@ -5288,16 +5338,17 @@ def main():
                         content = 展开B站短链(content)
                         if not _重投 and is_video_file_card(卡片):
                             视频文件待解析 = 卡片
-                        if 卡片.get("kind") == "finder" and 卡片.get("cover_url"):
+                        if 卡片.get("cover_url") and 卡片.get("kind") in ("finder", "link", "miniprogram"):
                             try:
-                                _fdir = os.path.join(INBOUND_DIR, "finder")
+                                _is_finder = 卡片.get("kind") == "finder"
+                                _fdir = os.path.join(INBOUND_DIR, "finder" if _is_finder else "card_cover")
                                 _fimg = download_media_thumb(卡片.get("cover_url"), _fdir)
                                 if _fimg:
                                     引用图路径 = _fimg
-                                    图片类型 = "视频号封面"
-                                    log("视频号封面落盘：%s" % os.path.basename(_fimg))
+                                    图片类型 = "视频号封面" if _is_finder else "卡片封面"
+                                    log("%s落盘：%s" % (图片类型, os.path.basename(_fimg)))
                             except Exception as _fe:
-                                log("视频号封面下载跳过：", repr(_fe))
+                                log("卡片封面下载跳过：", repr(_fe))
                         if 引用 is not None:
                             if 引用 in ("引用了一张图片", "引用了一个表情包"):
                                 引用图路径 = 找引用图(引用指纹, chat=username)
@@ -5448,13 +5499,21 @@ def main():
                 ).start()
                 return
 
+            # 主人发的纯换房指令（/新会话 /换房）：在群聊里跳过群日记、批量攒窗、频率闸与上下文拼接，直接秒送宿主
+            是主人换房令 = (
+                is_group
+                and (not 图片待下)
+                and is_master(sender, nickname)
+                and is_master_rotate_command(content)
+            )
+
             # 群聊记日记 —— 不管点没点名都记，这是「群里的记忆」
-            if is_group and CFG["日记"]:
+            if is_group and CFG["日记"] and not 是主人换房令:
                 diary_append(chat, create_time, nickname or "某人", content)
 
             # 群里：点名 / 主人说话 / 活跃群 才进 DSH（不然每个群都在刷屏）
             at_me = at_me_事件
-            if is_group:
+            if is_group and not 是主人换房令:
                 # 拍一拍以解析结果为准；自己拍别人时正文可能出现自称，不能再按别名二次命中
                 if not (系统事件 and 系统事件.get("kind") == "pat"):
                     at_me = at_me or any(a in raw for a in ALIASES)

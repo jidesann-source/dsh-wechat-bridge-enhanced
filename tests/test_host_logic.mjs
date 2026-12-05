@@ -24,6 +24,7 @@ const {
   extractMemeTags,
   extractFallbackMemeFromReply,
   fuzzyMatchMemeCaption,
+  filterEnabledMemes,
   extractStickerRefs,
   normalizeStickerHandle,
   buildStickerRefHint,
@@ -55,12 +56,33 @@ const {
   checkSessionBloat,
   pruneVisionCache,
   parseMpWeixinUrl,
+  normalizeMpImageUrl,
   extractMpArticle,
+  parseBiliOpusUrl,
+  normalizeBiliImageUrl,
+  extractBiliOpusFromHtml,
+  extractBiliDynamicFromApi,
+  parseTiebaPostUrl,
+  normalizeTiebaImageUrl,
+  extractTiebaThreadFromApi,
+  parseGithubUrl,
+  formatGithubPayload,
+  parseDoubanUrl,
+  normalizeDoubanImageUrl,
+  extractDoubanFromHtml,
+  parseReadableArticleUrl,
+  parseReminderTime,
+  formatReminderTime,
+  normalizeReminderList,
+  validateReminderCreate,
+  pickDueReminders,
   isAllowedForeignTool,
   buildMediaToolHint,
   shouldAutoRotateSession,
   buildRotateTitle,
   buildRotateHandoff,
+  parseMasterRotateCommand,
+  formatMasterRotateReply,
   classifyTurnError,
   resolveSessionModelFallback,
   GROUP_SLIM_TOOLS,
@@ -770,6 +792,60 @@ test('fuzzyMatchMemeCaption：完全不相关返回 null，不乱配错图', () 
   assert.equal(fuzzyMatchMemeCaption(null, 库), null)
   assert.equal(fuzzyMatchMemeCaption('开心', []), null)
   assert.equal(fuzzyMatchMemeCaption('开心', null), null)
+})
+
+test('fuzzyMatchMemeCaption：禁止 2 字单字碰瓷与反义词子串倒挂', () => {
+  const 库 = [
+    { caption: '抱小枕头睡觉，嘴角口水 zzz', keywords: '睡觉 困 晚安 熬夜', url: '/dsh-memes/p1/memes/sleep.jpg' },
+    { caption: '抱歉，双手合十认错道歉', keywords: '抱歉 对不起 道歉', url: '/dsh-memes/p1/memes/sorry.png' },
+    { caption: '笑死，笑到打滚停不下来', keywords: '笑死 哈哈 爆笑', url: '/dsh-memes/p1/memes/lol.png' },
+    { caption: '加班崩溃，电脑加咖啡，黑眼圈', keywords: '加班 工作 累 咖啡 卡了', url: '/dsh-memes/p1/memes/work.jpg' },
+    { caption: '摇头摆手，不可以', keywords: '不可以 不行 拒绝 禁止', url: '/dsh-memes/p2/memes/no.webp' },
+    { caption: '开心大笑', keywords: '开心 大笑', url: '/dsh-memes/p2/memes/happy.png' },
+  ]
+  // 2 字自由词禁止单字模糊碰瓷
+  for (const q of ['早安', '抱抱', '社死', '哭了', '饿了', '累了']) {
+    assert.equal(fuzzyMatchMemeCaption(q, 库), null, `不应单字碰瓷: ${q}`)
+  }
+  // 反义词子串禁止倒挂（「可以」不能命中「不可以」，「不开心」不能反向命中「开心」）
+  assert.equal(fuzzyMatchMemeCaption('可以', 库), null)
+  assert.equal(fuzzyMatchMemeCaption('行', 库), null)
+  assert.equal(fuzzyMatchMemeCaption('不开心', 库), null)
+  // 自身带否定前缀或正常全等/子串依然稳定命中
+  assert.equal(fuzzyMatchMemeCaption('不可以', 库), 库[4])
+  assert.equal(fuzzyMatchMemeCaption('不行', 库), 库[4])
+  assert.equal(fuzzyMatchMemeCaption('晚安', 库), 库[0])
+  assert.equal(fuzzyMatchMemeCaption('开心', 库), 库[5])
+})
+
+test('fuzzyMatchMemeCaption：支持精确 path / url 标识直发', () => {
+  const 库 = [
+    { caption: '摇头摆手，不可以', path: 'whale-girl-emoji/memes/angry/no.webp', url: 'http://127.0.0.1:1878/dsh-memes/whale-girl-emoji/memes/angry/no.webp' },
+    { caption: '心花怒放', path: 'maid-emoji/memes/happy/xinhuanufang.png', url: 'http://127.0.0.1:1878/dsh-memes/maid-emoji/memes/happy/xinhuanufang.png' },
+  ]
+  assert.equal(fuzzyMatchMemeCaption('whale-girl-emoji/memes/angry/no.webp', 库), 库[0])
+  assert.equal(fuzzyMatchMemeCaption('/maid-emoji/memes/happy/xinhuanufang.png', 库), 库[1])
+  assert.equal(fuzzyMatchMemeCaption('http://127.0.0.1:1878/dsh-memes/whale-girl-emoji/memes/angry/no.webp', 库), 库[0])
+})
+
+test('filterEnabledMemes：按 enabledPacks 过滤且异常时安全回退全量', () => {
+  const 库 = [
+    { caption: 'A', path: 'pack-a/memes/1.png', url: '/dsh-memes/pack-a/memes/1.png' },
+    { caption: 'B', path: 'pack-b/memes/2.png', url: '/dsh-memes/pack-b/memes/2.png' },
+    { caption: 'C', url: '/dsh-memes/pack-c/memes/3.png' },
+  ]
+  const r1 = filterEnabledMemes(库, ['pack-a', 'pack-c'])
+  assert.equal(r1.filtered, true)
+  assert.equal(r1.totalCount, 3)
+  assert.equal(r1.keptCount, 2)
+  assert.deepEqual(r1.entries.map((x) => x.caption), ['A', 'C'])
+
+  // 缺失、空数组或全部不匹配时回退全量，绝不滤成 0 张
+  for (const bad of [null, undefined, [], ['non-existent-pack']]) {
+    const r = filterEnabledMemes(库, bad)
+    assert.equal(r.filtered, false)
+    assert.equal(r.entries.length, 3)
+  }
 })
 
 // ======================================================================
@@ -3186,6 +3262,7 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
 
   let tree = render2(Comp2)
   assert.match(collectText(tree), /健康仪表盘/)
+  assert.match(collectText(tree), /换新会话/)
   assert.match(collectText(tree), /用量与费用看板/)
   assert.match(collectText(tree), /新手上手 & 能力体检/)
   assert.match(collectText(tree), /已保存/)
@@ -3193,9 +3270,14 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
   // 切去 路由与权限
   tree = clickTab(tree, '路由与权限')
   assert.match(collectText(tree), /会话路由/)
+  assert.match(collectText(tree), /全部一键换新/)
+  assert.match(collectText(tree), /纯清空重开/)
+  assert.match(collectText(tree), /微信里也可直接发 \/新会话/)
   assert.match(collectText(tree), /主人显示名/)
   assert.match(collectText(tree), /点名触发词/)
   assert.match(collectText(tree), /屏蔽规则/)
+  assert.match(collectText(tree), /允许群友设轻提醒/)
+  assert.match(collectText(tree), /定时轻提醒队列/)
   assert.match(collectText(tree), /自动屏蔽微信系统号/)
   assert.match(collectText(tree), /文件传输助手/)
 
@@ -3771,5 +3853,447 @@ test('统一屏蔽规则：旧 屏蔽/黑名单 无损迁移、系统号折叠�
   )
   assert.deepEqual(targets.map((x) => x.chat), ['正常群'])
 })
+
+test('微信主人快捷换新指令：parseMasterRotateCommand 精准解析单聊/批量/非批量格式并严防误触', () => {
+  // 1. 纯指令与大小写 / 全角斜杠
+  assert.deepEqual(parseMasterRotateCommand('/新会话'), { matched: true, scope: 'current', clean: false, command: '新会话' })
+  assert.deepEqual(parseMasterRotateCommand('／换房'), { matched: true, scope: 'current', clean: false, command: '换房' })
+  assert.deepEqual(parseMasterRotateCommand('/NEW'), { matched: true, scope: 'current', clean: false, command: 'NEW' })
+  assert.deepEqual(parseMasterRotateCommand('/rotate'), { matched: true, scope: 'current', clean: false, command: 'rotate' })
+
+  // 2. 带 @点名（普通空格与微信 U+2005 空格）与可选参数
+  assert.deepEqual(parseMasterRotateCommand('@小鲸鱼\u2005/新会话'), { matched: true, scope: 'current', clean: false, command: '新会话' })
+  assert.deepEqual(parseMasterRotateCommand('@大肥鱼 /换房 清空'), { matched: true, scope: 'current', clean: true, command: '换房' })
+  assert.deepEqual(parseMasterRotateCommand('/新会话 全部'), { matched: true, scope: 'all', clean: false, command: '新会话' })
+  assert.deepEqual(parseMasterRotateCommand('/换房 全部 清空'), { matched: true, scope: 'all', clean: true, command: '换房' })
+  assert.deepEqual(parseMasterRotateCommand('/new clean all'), { matched: true, scope: 'all', clean: true, command: 'new' })
+
+  // 3. 兼容 Python 桥批量群包装与非批量群前缀
+  const batchPacked = '（「示例群」刚才在聊：\n[19:20] 主人：@小鲸鱼 /新会话 清空\n）\n（有人叫你了）'
+  assert.deepEqual(parseMasterRotateCommand(batchPacked), { matched: true, scope: 'current', clean: true, command: '新会话' })
+  const nonBatchPacked = '（最近群里在聊：xxx）（这条点名了你，必须回。）/换房'
+  assert.deepEqual(parseMasterRotateCommand(nonBatchPacked), { matched: true, scope: 'current', clean: false, command: '换房' })
+
+  // 4. 严防误伤普通聊天与讨论命令
+  assert.equal(parseMasterRotateCommand(''), null)
+  assert.equal(parseMasterRotateCommand('新会话'), null)
+  assert.equal(parseMasterRotateCommand('要不要换房呀'), null)
+  assert.equal(parseMasterRotateCommand('今天试试 /新会话'), null)
+  assert.equal(parseMasterRotateCommand('/新会话 怎么用'), null)
+  assert.equal(parseMasterRotateCommand('/新会话 清空 全部 多余'), null)
+})
+
+test('微信主人快捷换新回复：formatMasterRotateReply 覆盖保留记忆 / 清空 / 全部 / 部分失败', () => {
+  assert.equal(formatMasterRotateReply({ ok: true, carried: 6, hasGroupMemory: true, clean: false }), '已换新会话（保留最近 6 轮 + 群记忆）')
+  assert.equal(formatMasterRotateReply({ ok: true, carried: 4, hasGroupMemory: false, clean: false }), '已换新会话（保留最近 4 轮记忆）')
+  assert.equal(formatMasterRotateReply({ ok: true, carried: 0, hasGroupMemory: true, clean: false }), '已换新会话（已衔接群记忆）')
+  assert.equal(formatMasterRotateReply({ ok: true, carried: 0, hasGroupMemory: false, clean: false }), '已换新会话')
+  assert.equal(formatMasterRotateReply({ ok: true, carried: 0, hasGroupMemory: false, clean: true }), '已换新会话（全新上下文）')
+  assert.equal(formatMasterRotateReply({ ok: false, 说: '无可用模型' }), '换新会话失败：无可用模型')
+  assert.equal(
+    formatMasterRotateReply({ ok: true, scope: 'all', clean: false, total: 3, succeeded: 3, failed: 0, results: [] }),
+    '已全部换新会话（共 3 间，已保留交接记忆）',
+  )
+  assert.equal(
+    formatMasterRotateReply({
+      ok: false,
+      partial: true,
+      scope: 'all',
+      clean: true,
+      total: 3,
+      succeeded: 2,
+      failed: 1,
+      results: [
+        { ok: true, chat: '群A' },
+        { ok: true, chat: '群B' },
+        { ok: false, chat: '默认会话', 说: '正在轮换中' },
+      ],
+    }),
+    '已换新 2/3 间会话，1 间失败（默认会话:正在轮换中）',
+  )
+})
+
+// ---------- B 站图文动态 / 专栏（wx_read_bili_opus）纯逻辑与安全边界 ----------
+
+test('parseBiliOpusUrl：归一 opus / t.bilibili.com / dynamic / read/cv / 短链并拦截视频与非法域', () => {
+  assert.deepEqual(
+    parseBiliOpusUrl('https://www.bilibili.com/opus/987654321012345678?spm_id_from=333.999'),
+    { ok: true, kind: 'opus', id: '987654321012345678', url: 'https://www.bilibili.com/opus/987654321012345678', reason: '' },
+  )
+  assert.deepEqual(
+    parseBiliOpusUrl('https://m.bilibili.com/opus/987654321012345678/'),
+    { ok: true, kind: 'opus', id: '987654321012345678', url: 'https://www.bilibili.com/opus/987654321012345678', reason: '' },
+  )
+  assert.deepEqual(
+    parseBiliOpusUrl('https://t.bilibili.com/987654321012345678?tab=2'),
+    { ok: true, kind: 'opus', id: '987654321012345678', url: 'https://www.bilibili.com/opus/987654321012345678', reason: '' },
+  )
+  assert.deepEqual(
+    parseBiliOpusUrl('https://m.bilibili.com/dynamic/987654321012345678'),
+    { ok: true, kind: 'opus', id: '987654321012345678', url: 'https://www.bilibili.com/opus/987654321012345678', reason: '' },
+  )
+  assert.deepEqual(
+    parseBiliOpusUrl('https://www.bilibili.com/read/cv10000/?from=search'),
+    { ok: true, kind: 'cv', id: '10000', url: 'https://www.bilibili.com/read/cv10000', reason: '' },
+  )
+  assert.deepEqual(
+    parseBiliOpusUrl('https://www.bilibili.com/read/mobile?id=20480&foo=1'),
+    { ok: true, kind: 'cv', id: '20480', url: 'https://www.bilibili.com/read/cv20480', reason: '' },
+  )
+  assert.deepEqual(
+    parseBiliOpusUrl('cv12345'),
+    { ok: true, kind: 'cv', id: '12345', url: 'https://www.bilibili.com/read/cv12345', reason: '' },
+  )
+  assert.deepEqual(
+    parseBiliOpusUrl('https://b23.tv/AbC123?share_source=copy_web'),
+    { ok: true, kind: 'short', id: '', url: 'https://b23.tv/AbC123', reason: '' },
+  )
+
+  // 视频链接给出明确指引，不让图文工具硬读
+  const videoCheck = parseBiliOpusUrl('https://www.bilibili.com/video/BV1xx411c7mD')
+  assert.equal(videoCheck.ok, false)
+  assert.match(videoCheck.reason, /视频/)
+
+  // 防 SSRF：拒绝外域、凭据、非标准端口
+  assert.equal(parseBiliOpusUrl('https://evil.com/opus/987654321012').ok, false)
+  assert.equal(parseBiliOpusUrl('https://user:pass@www.bilibili.com/opus/987654321012').ok, false)
+  assert.equal(parseBiliOpusUrl('https://www.bilibili.com:8443/opus/987654321012').ok, false)
+  assert.equal(parseBiliOpusUrl('file:///etc/passwd').ok, false)
+})
+
+test('normalizeBiliImageUrl：白名单校验 + 协议升级 + 过滤头像表情', () => {
+  assert.equal(
+    normalizeBiliImageUrl('http://i0.hdslb.com/bfs/article/abc123.jpg'),
+    'https://i0.hdslb.com/bfs/article/abc123.jpg',
+  )
+  assert.equal(
+    normalizeBiliImageUrl('//i1.hdslb.com/bfs/new_dyn/xyz.png'),
+    'https://i1.hdslb.com/bfs/new_dyn/xyz.png',
+  )
+  assert.equal(normalizeBiliImageUrl('https://i0.hdslb.com/bfs/emote/smile.png'), '')
+  assert.equal(normalizeBiliImageUrl('https://i0.hdslb.com/bfs/face/avatar.jpg'), '')
+  assert.equal(normalizeBiliImageUrl('https://i0.hdslb.com/bfs/garb/pendant.png'), '')
+  assert.equal(normalizeBiliImageUrl('https://127.0.0.1/bfs/article/a.jpg'), '')
+  assert.equal(normalizeBiliImageUrl('https://evil.com/i0.hdslb.com/a.jpg'), '')
+})
+
+test('extractBiliOpusFromHtml：解析新版 Opus（顶部九宫格 + 正文段落 + 内嵌图 + 含 ;(function 文本）与老专栏/风控页', () => {
+  const initialState = {
+    detail: {
+      id_str: '987654321012345678',
+      modules: [
+        { module_type: 'MODULE_TYPE_TITLE', module_title: { text: '一周开源精选' } },
+        { module_type: 'MODULE_TYPE_AUTHOR', module_author: { name: '测试UP', pub_time: '2026年12月05日 18:00' } },
+        {
+          module_type: 'MODULE_TYPE_TOP',
+          module_top: {
+            display: {
+              album: {
+                pics: [
+                  { url: 'http://i0.hdslb.com/bfs/new_dyn/top1.jpg' },
+                  { url: 'https://evil.example.com/bad.jpg' },
+                ],
+              },
+            },
+          },
+        },
+        {
+          module_type: 'MODULE_TYPE_CONTENT',
+          module_content: {
+            paragraphs: [
+              { text: { nodes: [{ word: { words: '第一段正文，带特殊串 ;(function(){}) 不断裂' } }, { emoji: { text: '[doge]' } }] } },
+              { pic: { pics: [{ url: '//i1.hdslb.com/bfs/article/in1.png' }, { url: 'http://i0.hdslb.com/bfs/emote/e1.png' }] } },
+              { list: { items: [{ nodes: [{ word: { words: '要点一' } }] }] } },
+              { link_card: { card: { ugc: { title: '关联视频标题' } } } },
+            ],
+          },
+        },
+      ],
+    },
+  }
+  const html = `<!doctype html><html><body><script>window.__INITIAL_STATE__=${JSON.stringify(initialState)};(function(){})();</script></body></html>`
+  const r = extractBiliOpusFromHtml(html, 3500)
+  assert.equal(r.ok, true)
+  assert.equal(r.id, '987654321012345678')
+  assert.equal(r.title, '一周开源精选')
+  assert.equal(r.author, '测试UP')
+  assert.match(r.content, /第一段正文，带特殊串 ;\(function\(\)\{\}\) 不断裂\[doge\]/)
+  assert.match(r.content, /\[配图 #2\]/)
+  assert.match(r.content, /- 要点一/)
+  assert.match(r.content, /\[附带卡片：关联视频标题\]/)
+  assert.deepEqual(r.images, [
+    'https://i0.hdslb.com/bfs/new_dyn/top1.jpg',
+    'https://i1.hdslb.com/bfs/article/in1.png',
+  ])
+
+  // 老专栏 readInfo 兼容
+  const legacyHtml = `<script>window.__INITIAL_STATE__=${JSON.stringify({
+    readInfo: {
+      id: 10086,
+      title: '老专栏标题',
+      author: { name: '老作者' },
+      content: '<p>正文段落</p><img data-src="//i0.hdslb.com/bfs/article/legacy.jpg">',
+    },
+  })};</script>`
+  const rLegacy = extractBiliOpusFromHtml(legacyHtml)
+  assert.equal(rLegacy.ok, true)
+  assert.equal(rLegacy.title, '老专栏标题')
+  assert.equal(rLegacy.author, '老作者')
+  assert.match(rLegacy.content, /正文段落/)
+  assert.deepEqual(rLegacy.images, ['https://i0.hdslb.com/bfs/article/legacy.jpg'])
+
+  // 风控 / 删除页面识别
+  const rBlocked = extractBiliOpusFromHtml('<html><body>由于触发风控，请完成安全验证</body></html>')
+  assert.equal(rBlocked.ok, false)
+  assert.match(rBlocked.blockedReason, /风控/)
+  const rDel = extractBiliOpusFromHtml('<html><body>动态已被删除</body></html>')
+  assert.equal(rDel.ok, false)
+  assert.match(rDel.blockedReason, /删除|不存在/)
+})
+
+test('extractBiliDynamicFromApi：解析图文动态 + 转发原帖 + 错误码处理', () => {
+  const payload = {
+    code: 0,
+    data: {
+      item: {
+        id_str: '999000111222',
+        modules: {
+          module_author: { name: '转发UP', pub_time: '刚刚' },
+          module_dynamic: {
+            desc: { text: '哈哈哈太真实了' },
+          },
+        },
+        orig: {
+          id_str: '888000111222',
+          modules: {
+            module_author: { name: '原UP' },
+            module_dynamic: {
+              major: {
+                opus: {
+                  title: '原帖标题',
+                  summary: { text: '原帖正文内容' },
+                  pics: [{ url: 'http://i2.hdslb.com/bfs/new_dyn/orig1.jpg' }],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  }
+  const r = extractBiliDynamicFromApi(payload)
+  assert.equal(r.ok, true)
+  assert.equal(r.author, '转发UP')
+  assert.equal(r.content, '哈哈哈太真实了')
+  assert.match(r.origSummary, /@原UP · 原帖标题/)
+  assert.match(r.origSummary, /原帖正文内容/)
+  assert.deepEqual(r.images, ['https://i2.hdslb.com/bfs/new_dyn/orig1.jpg'])
+
+  const rErr = extractBiliDynamicFromApi({ code: -352, message: '风控校验失败' })
+  assert.equal(rErr.ok, false)
+  assert.match(rErr.blockedReason, /风控校验失败/)
+})
+
+test('多站点统一路由与安全边界：wx_read_article 整合公众号 / B 站图文 / 贴吧 + 小黑盒轻提示', () => {
+  // 1) buildMediaToolHint 全部收敛到 wx_read_article，不膨胀工具面
+  assert.match(buildMediaToolHint('看看这篇 https://www.bilibili.com/opus/987654321012'), /wx_read_article/)
+  assert.match(buildMediaToolHint('https://t.bilibili.com/987654321012'), /wx_read_article/)
+  assert.match(buildMediaToolHint('https://www.bilibili.com/read/cv10000'), /wx_read_article/)
+  assert.match(buildMediaToolHint('专栏短链 https://b23.tv/90pE4fz'), /wx_read_article/)
+  assert.match(buildMediaToolHint('吃个瓜 https://tieba.baidu.com/p/8000000000'), /wx_read_article/)
+  assert.match(buildMediaToolHint('https://tieba.baidu.com/mo/q/m?kz=8000000000'), /wx_read_article/)
+  assert.ok(GROUP_SLIM_TOOLS.includes('wx_read_article'))
+  assert.ok(!GROUP_SLIM_TOOLS.includes('wx_read_bili_opus'))
+  assert.equal(isAllowedForeignTool('wx_read_article', { url: 'https://tieba.baidu.com/p/8000000000' }, { allowMediaRead: true }).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_read_article', { url: 'https://tieba.baidu.com/p/8000000000' }, { allowMediaRead: false }).allowed, false)
+
+  // 2) parseReadableArticleUrl 多站分发
+  assert.equal(parseReadableArticleUrl('https://mp.weixin.qq.com/s/AbCdEf123').site, 'mp')
+  assert.equal(parseReadableArticleUrl('https://www.bilibili.com/opus/987654321012').site, 'bili')
+  assert.equal(parseReadableArticleUrl('cv10000').site, 'bili')
+  assert.deepEqual(
+    parseReadableArticleUrl('https://tieba.baidu.com/mo/q/m?kz=8000000000&pn=1'),
+    { ok: true, site: 'tieba', kind: 'tieba', id: '8000000000', url: 'https://tieba.baidu.com/p/8000000000', reason: '' },
+  )
+  const hb = parseReadableArticleUrl('https://www.xiaoheihe.cn/app/bbs/link/123456789')
+  assert.equal(hb.ok, false)
+  assert.equal(hb.site, 'heybox')
+  assert.match(hb.reason, /动态签名|卡片/)
+  const vid = parseReadableArticleUrl('https://www.bilibili.com/video/BV1xx411c7mD')
+  assert.equal(vid.ok, false)
+  assert.match(vid.reason, /视频/)
+  assert.equal(parseReadableArticleUrl('https://evil.example.com/p/8000000000').ok, false)
+})
+
+test('parseTiebaPostUrl / normalizeTiebaImageUrl / extractTiebaThreadFromApi：贴吧帖子与配图解析', () => {
+  assert.deepEqual(
+    parseTiebaPostUrl('https://wapp.baidu.com/p/8000000000?see_lz=1'),
+    { ok: true, id: '8000000000', url: 'https://tieba.baidu.com/p/8000000000', reason: '' },
+  )
+  assert.equal(parseTiebaPostUrl('https://user:pass@tieba.baidu.com/p/8000000000').ok, false)
+  assert.equal(parseTiebaPostUrl('https://tieba.baidu.com:8443/p/8000000000').ok, false)
+
+  assert.equal(
+    normalizeTiebaImageUrl('http://tiebapic.baidu.com/forum/pic/item/abc.jpg'),
+    'https://tiebapic.baidu.com/forum/pic/item/abc.jpg',
+  )
+  assert.equal(normalizeTiebaImageUrl('https://tb2.bdstatic.com/tb/editor/images/face/i_f25.png'), '')
+  assert.equal(normalizeTiebaImageUrl('https://evil.example.com/forum/pic/item/abc.jpg'), '')
+
+  const parsed = extractTiebaThreadFromApi({
+    errno: 0,
+    data: {
+      forum: { name: '黑神话悟空' },
+      thread: { id: 8000000000, reply_num: 128, t_share_img: 'http://tiebapic.baidu.com/forum/pic/item/share.jpg' },
+      post_list: [
+        {
+          floor: 1,
+          title: '这 Boss 终于过了',
+          author: { name_show: '楼主老哥' },
+          content: [
+            { type: 0, text: '打了三个小时终于过啦' },
+            { type: 2, c: '滑稽' },
+            { type: 3, origin_src: 'http://tiebapic.baidu.com/forum/pic/item/win1.jpg' },
+          ],
+        },
+        {
+          floor: 2,
+          author: { name_show: '前排吧友' },
+          agree: { agree_num: 42 },
+          content: [{ type: 0, text: '牛啊老哥，顺便沾沾喜气' }],
+        },
+      ],
+    },
+  })
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.forum, '黑神话悟空')
+  assert.equal(parsed.title, '这 Boss 终于过了')
+  assert.equal(parsed.author, '楼主老哥')
+  assert.match(parsed.content, /打了三个小时终于过啦\[滑稽\]\[配图 #1\]/)
+  assert.match(parsed.repliesText, /2楼 前排吧友（42赞）：牛啊老哥/)
+  assert.deepEqual(parsed.images, ['https://tiebapic.baidu.com/forum/pic/item/win1.jpg'])
+
+  const notFound = extractTiebaThreadFromApi({ errno: 320002, errmsg: '主题不存在' })
+  assert.equal(notFound.ok, false)
+  assert.match(notFound.blockedReason, /主题不存在/)
+})
+
+test('公众号配图抽取 + GitHub/豆瓣公开页解析 + 五大站点统一路由', () => {
+  // 1) 公众号配图抽取与白名单过滤
+  assert.equal(
+    normalizeMpImageUrl('http://mmbiz.qpic.cn/mmbiz_jpg/abc123/640'),
+    'https://mmbiz.qpic.cn/mmbiz_jpg/abc123/640',
+  )
+  assert.equal(normalizeMpImageUrl('https://evil.example.com/mmbiz_jpg/a.jpg'), '')
+  assert.equal(normalizeMpImageUrl('https://res.wx.qq.com/mpres/htmledition/images/icon/a.svg'), '')
+  const mpHtml = '<html><body><h1 id="activity-name">图文测试</h1><div id="js_content"><p>正文字</p><img data-src="http://mmbiz.qpic.cn/mmbiz_png/p1/640"><img src="https://evil.com/x.png"></div></body></html>'
+  const mpRes = extractMpArticle(mpHtml)
+  assert.equal(mpRes.ok, true)
+  assert.deepEqual(mpRes.images, ['https://mmbiz.qpic.cn/mmbiz_png/p1/640'])
+
+  // 2) GitHub 链接解析与格式化
+  assert.deepEqual(parseGithubUrl('https://github.com/nodejs/node'), {
+    ok: true, kind: 'repo', owner: 'nodejs', repo: 'node', number: '', tag: '', url: 'https://github.com/nodejs/node', reason: '',
+  })
+  assert.equal(parseGithubUrl('https://github.com/nodejs/node/issues/123').kind, 'issue')
+  assert.equal(parseGithubUrl('https://github.com/nodejs/node/pull/456').kind, 'pull')
+  assert.equal(parseGithubUrl('https://github.com/nodejs/node/releases/tag/v1.0.0').tag, 'v1.0.0')
+  assert.equal(parseGithubUrl('https://evil.com/nodejs/node').ok, false)
+  const ghOut = formatGithubPayload({
+    kind: 'repo',
+    repoData: { full_name: 'nodejs/node', owner: { login: 'nodejs' }, stargazers_count: 100000, forks_count: 20000, language: 'C++', description: 'JS runtime' },
+    readmeText: '# Node.js\nHello world',
+  })
+  assert.equal(ghOut.ok, true)
+  assert.match(ghOut.text, /nodejs\/node/)
+  assert.match(ghOut.text, /README 节选/)
+
+  // 3) 豆瓣链接与 HTML 解析
+  assert.equal(parseDoubanUrl('https://www.douban.com/group/topic/300000000/').kind, 'group_topic')
+  assert.equal(parseDoubanUrl('https://movie.douban.com/subject/1292052/').kind, 'subject')
+  assert.equal(normalizeDoubanImageUrl('https://img1.doubanio.com/view/group_topic/l/public/p1.jpg'), 'https://img1.doubanio.com/view/group_topic/l/public/p1.jpg')
+  assert.equal(normalizeDoubanImageUrl('https://img1.doubanio.com/icon/u12345.jpg'), '')
+  const dbRes = extractDoubanFromHtml('<html><head><title>好片分享 - 豆瓣</title></head><body><h1>好片分享</h1><strong class="rating_num">9.7</strong><div class="topic-richtext"><p>强烈推荐这部电影，节奏太好了！</p><img src="https://img2.doubanio.com/view/group_topic/l/public/p2.jpg"></div></body></html>')
+  assert.equal(dbRes.ok, true)
+  assert.equal(dbRes.title, '好片分享')
+  assert.equal(dbRes.rating, '9.7')
+  assert.deepEqual(dbRes.images, ['https://img2.doubanio.com/view/group_topic/l/public/p2.jpg'])
+
+  // 4) 统一路由与提示词覆盖五大站点
+  assert.equal(parseReadableArticleUrl('https://github.com/nodejs/node').site, 'github')
+  assert.equal(parseReadableArticleUrl('https://www.douban.com/group/topic/300000000/').site, 'douban')
+  assert.match(buildMediaToolHint('看下这个仓 https://github.com/nodejs/node'), /wx_read_article/)
+  assert.match(buildMediaToolHint('https://movie.douban.com/subject/1292052/'), /wx_read_article/)
+})
+
+test('wx_remind 微信轻提醒：时间解析、默认全开放与外人安全限额/本聊锁、到期触发', () => {
+  const base = new Date(2026, 11, 5, 20, 0, 0).getTime() // 2026-12-05 20:00:00
+  assert.equal(parseReminderTime({ delay_minutes: 30 }, base).dueAt, base + 30 * 60_000)
+  assert.equal(parseReminderTime({ at: '半小时后' }, base).dueAt, base + 30 * 60_000)
+  assert.equal(parseReminderTime({ at: '1小时30分后' }, base).dueAt, base + 90 * 60_000)
+  assert.equal(parseReminderTime({ at: '21:30' }, base).dueAt, new Date(2026, 11, 5, 21, 30, 0).getTime())
+  // 已过今天时刻自动顺延明天
+  assert.equal(parseReminderTime({ at: '09:00' }, base).dueAt, new Date(2026, 11, 6, 9, 0, 0).getTime())
+  assert.equal(parseReminderTime({ at: '明天 08:15' }, base).dueAt, new Date(2026, 11, 6, 8, 15, 0).getTime())
+  assert.equal(parseReminderTime({ delay_minutes: 0.1 }, base).ok, false)
+  assert.equal(parseReminderTime({ delay_minutes: 99999 }, base).ok, false)
+
+  // 配置默认全开放
+  assert.equal(normalizeConfig({}, { 外人可用提醒: true }).外人可用提醒, true)
+  assert.equal(normalizeConfig({ 外人可用提醒: false }, { 外人可用提醒: true }).外人可用提醒, false)
+  assert.ok(GROUP_SLIM_TOOLS.includes('wx_remind'))
+
+  // 外人工具闸：允许本聊 add/list/cancel，禁止跨聊、禁路径、关开关则拦
+  assert.equal(
+    isAllowedForeignTool('wx_remind', { action: 'add', text: '打团本', delay_minutes: 30 }, { currentChat: '测试群', allowOutsiderRemind: true }).allowed,
+    true,
+  )
+  assert.equal(
+    isAllowedForeignTool('wx_remind', { action: 'add', chat: '主人私聊', text: '骚扰', delay_minutes: 10 }, { currentChat: '测试群', allowOutsiderRemind: true }).allowed,
+    false,
+  )
+  assert.equal(
+    isAllowedForeignTool('wx_remind', { action: 'add', text: '读文件', path: 'C:/secret' }, { currentChat: '测试群', allowOutsiderRemind: true }).allowed,
+    false,
+  )
+  assert.equal(
+    isAllowedForeignTool('wx_remind', { action: 'add', text: '打团本', delay_minutes: 30 }, { currentChat: '测试群', allowOutsiderRemind: false }).allowed,
+    false,
+  )
+
+  // 外人最多同时 3 条 pending
+  let list = []
+  for (let i = 1; i <= 3; i++) {
+    const r = validateReminderCreate({
+      list, chat: '测试群', isGroup: true, text: `第${i}条提醒`, dueAt: base + i * 600_000,
+      isMaster: false, creatorKey: 'wxid_u1', creatorName: '群友甲', allowOutsiders: true, nowMs: base, id: `r${i}`,
+    })
+    assert.equal(r.ok, true)
+    list.push(r.entry)
+  }
+  const fourth = validateReminderCreate({
+    list, chat: '测试群', isGroup: true, text: '第4条', dueAt: base + 3600_000,
+    isMaster: false, creatorKey: 'wxid_u1', creatorName: '群友甲', allowOutsiders: true, nowMs: base,
+  })
+  assert.equal(fourth.ok, false)
+  assert.match(fourth.reason, /最多同时挂 3 条/)
+
+  // 到期扫描：r1 到期且群聊自动带 @群友甲；超过 24h 的旧提醒自动过期
+  const stale = {
+    id: 'rold', chat: '测试群', chatId: '', isGroup: true, text: '陈年旧事',
+    dueAt: base - 25 * 3600_000, createdAt: base - 26 * 3600_000, status: 'pending',
+    isMaster: false, creatorKey: 'wxid_u1', creatorName: '群友甲', sentAt: 0,
+  }
+  const picked = pickDueReminders([stale, ...list], base + 700_000)
+  assert.equal(picked.expired.length, 1)
+  assert.equal(picked.expired[0].id, 'rold')
+  assert.equal(picked.due.length, 1)
+  assert.equal(picked.due[0].id, 'r1')
+  assert.equal(picked.due[0].message, '到点提醒啦：第1条提醒')
+  assert.deepEqual(picked.due[0].mentions, ['群友甲'])
+  assert.equal(normalizeReminderList([stale, ...list], base).length, 4)
+  assert.match(formatReminderTime(base + 30 * 60_000, base), /今天 20:30/)
+})
+
 
 

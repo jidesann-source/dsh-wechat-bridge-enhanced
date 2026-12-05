@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -801,4 +802,20 @@ def extract_heartbeat_commands(resp):
         elif isinstance(item, str) and item.strip():
             out.append({"action": item.strip(), "payload": {}})
     return out
+
+
+_RE_MASTER_ROTATE_CMD = re.compile(
+    r"^(?:@[^\s/／]{1,32}[\s\u2005]+)?[/／](?:新会话|换房|new|rotate)"
+    r"(?:\s+(?:清空|干净|不带记忆|纯新|无记忆|clean|fresh|全部|全换|所有|all)){0,2}$",
+    re.IGNORECASE,
+)
+
+
+def is_master_rotate_command(text):
+    """纯函数：判断一条微信原文是否为纯「换新会话」快捷指令（供桥接秒直通宿主）。"""
+    s = str(text or "").replace("\u2005", " ").strip()
+    if not s:
+        return False
+    return bool(_RE_MASTER_ROTATE_CMD.match(s))
+
 

@@ -848,7 +848,7 @@ def test_prepare_palette_and_la_images():
                 os.unlink(temp2)
 
 
-def test_prepare_animated_gif_takes_first_frame():
+def test_prepare_animated_gif_preserves_animation():
     from PIL import Image
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "anim.gif")
@@ -856,12 +856,74 @@ def test_prepare_animated_gif_takes_first_frame():
                   Image.new("RGB", (4, 4), (0, 255, 0))]
         frames[0].save(p, save_all=True, append_images=frames[1:], duration=100, loop=0)
         send, temp = wx_media.prepare_image_for_paste(p)
+        assert send == p and temp is None
+        assert wx_media.is_animated_gif(send) is True
+        with Image.open(send) as out:
+            assert int(getattr(out, "n_frames", 1)) == 2
+
+
+def test_is_animated_gif_detection():
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as d:
+        anim = os.path.join(d, "anim.gif")
+        frames = [Image.new("RGB", (4, 4), (255, 0, 0)),
+                  Image.new("RGB", (4, 4), (0, 255, 0))]
+        frames[0].save(anim, save_all=True, append_images=frames[1:], duration=100, loop=0)
+
+        single = os.path.join(d, "single.gif")
+        Image.new("RGB", (4, 4), (10, 20, 30)).save(single, format="GIF")
+
+        png = os.path.join(d, "static.png")
+        Image.new("RGB", (4, 4), (10, 20, 30)).save(png, format="PNG")
+
+        empty = _write(os.path.join(d, "empty.gif"), b"")
+
+        assert wx_media.is_animated_gif(anim) is True
+        assert wx_media.is_animated_gif(anim, max_bytes=4) is False
+        assert wx_media.is_animated_gif(single) is False
+        assert wx_media.is_animated_gif(png) is False
+        assert wx_media.is_animated_gif(empty) is False
+        assert wx_media.is_animated_gif(os.path.join(d, "missing.gif")) is False
+
+
+def test_prepare_animated_gif_without_gif_ext_copies_to_gif():
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as d:
+        raw = os.path.join(d, "anim_file.bin")
+        frames = [Image.new("RGB", (4, 4), (255, 0, 0)),
+                  Image.new("RGB", (4, 4), (0, 255, 0))]
+        frames[0].save(raw, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+        send, temp = wx_media.prepare_image_for_paste(raw)
         try:
             assert temp and send == temp
-            with Image.open(temp) as out:
+            assert send.lower().endswith(".gif")
+            assert wx_media.is_animated_gif(send) is True
+            with Image.open(send) as out:
+                assert int(getattr(out, "n_frames", 1)) == 2
+        finally:
+            if temp and os.path.exists(temp):
+                os.unlink(temp)
+
+
+def test_prepare_oversized_animated_gif_falls_back_to_static_png():
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "big.gif")
+        frames = [Image.new("RGB", (4, 4), (255, 0, 0)),
+                  Image.new("RGB", (4, 4), (0, 255, 0))]
+        frames[0].save(p, save_all=True, append_images=frames[1:], duration=100, loop=0)
+        old_limit = wx_media.ANIMATED_GIF_MAX_BYTES
+        wx_media.ANIMATED_GIF_MAX_BYTES = 10
+        temp = None
+        try:
+            send, temp = wx_media.prepare_image_for_paste(p)
+            assert temp and send == temp
+            assert send.lower().endswith(".png")
+            with Image.open(send) as out:
                 assert out.mode == "RGB"
         finally:
-            if temp:
+            wx_media.ANIMATED_GIF_MAX_BYTES = old_limit
+            if temp and os.path.exists(temp):
                 os.unlink(temp)
 
 
@@ -4068,7 +4130,7 @@ def test_quote_escaped_card_xml_extracts_title():
         "<content>%s</content></refermsg></appmsg></msg>"
     ) % _html.escape(inner)
     text, fps = wb.引用正文(raw)
-    assert text == "[卡片] B 站视频：猫猫 & 狗狗"
+    assert text == "[卡片] B 站视频：猫猫 & 狗狗 链接：https://www.bilibili.com/video/BV1xx411c7mD"
     assert fps == []
 
 
@@ -4562,6 +4624,463 @@ def test_wx_ops_evaluate_block_rule_full_matrix():
     # 5. 优先级：block > diary_only
     assert wx_ops.evaluate_block_rule(
         rules, chat="潜水群", sender_name="双规则人", is_group=True) == "block"
+
+
+def test_put_image_for_paste_routes_animated_gif_and_falls_back():
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as d:
+        anim = os.path.join(d, "dance.gif")
+        frames = [Image.new("RGB", (4, 4), (255, 0, 0)),
+                  Image.new("RGB", (4, 4), (0, 255, 0))]
+        frames[0].save(anim, save_all=True, append_images=frames[1:], duration=100, loop=0)
+
+        single = os.path.join(d, "still.gif")
+        Image.new("RGB", (4, 4), (0, 0, 255)).save(single, format="GIF")
+
+        png = os.path.join(d, "pic.png")
+        Image.new("RGB", (4, 4), (1, 2, 3)).save(png, format="PNG")
+
+        calls = []
+        orig_hdrop = wx_window.put_file_hdrop
+        orig_dib = wx_window.put_image_dib
+        try:
+            wx_window.put_file_hdrop = lambda path, log=None: calls.append(("hdrop", path)) or True
+            wx_window.put_image_dib = lambda path, log=None: calls.append(("dib", path)) or True
+
+            assert wx_window.put_image_for_paste(anim) is True
+            assert calls == [("hdrop", anim)]
+
+            calls.clear()
+            assert wx_window.put_image_for_paste(single) is True
+            assert calls == [("dib", single)]
+
+            calls.clear()
+            assert wx_window.put_image_for_paste(png) is True
+            assert calls == [("dib", png)]
+
+            # CF_HDROP 失败时必须自动降级到 CF_DIB 发首帧，绝不丢图
+            calls.clear()
+            wx_window.put_file_hdrop = lambda path, log=None: calls.append(("hdrop", path)) or False
+            assert wx_window.put_image_for_paste(anim) is True
+            assert calls == [("hdrop", anim), ("dib", anim)]
+        finally:
+            wx_window.put_file_hdrop = orig_hdrop
+            wx_window.put_image_dib = orig_dib
+
+
+def test_put_file_hdrop_payload_structure():
+    import ctypes
+    import struct
+    import types
+
+    with tempfile.TemporaryDirectory() as d:
+        gif_path = os.path.join(d, "测试动图.gif")
+        _write(gif_path, b"GIF89a")
+
+        allocs = {}
+        freed = []
+        clipboard_data = {}
+        state = {"opened": False, "closed": False, "emptied": False, "fail_hdrop": False}
+
+        class _FakeFn:
+            def __init__(self, fn):
+                self._fn = fn
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._fn(*args)
+
+        def _galloc(_flags, size):
+            buf = ctypes.create_string_buffer(size)
+            addr = ctypes.addressof(buf)
+            allocs[addr] = buf
+            return addr
+
+        def _glock(h):
+            return h if h in allocs else 0
+
+        def _gunlock(_h):
+            return True
+
+        def _gfree(h):
+            freed.append(h)
+            return 0
+
+        def _open(_hwnd):
+            state["opened"] = True
+            return True
+
+        def _empty():
+            state["emptied"] = True
+            clipboard_data.clear()
+            return True
+
+        def _set(fmt, h):
+            if fmt == 15 and state["fail_hdrop"]:
+                return 0
+            clipboard_data[fmt] = allocs[h].raw
+            return h
+
+        def _close():
+            state["closed"] = True
+            return True
+
+        def _reg(name):
+            return 49404 if name == "Preferred DropEffect" else 0
+
+        fake_u32 = types.SimpleNamespace(
+            OpenClipboard=_FakeFn(_open),
+            EmptyClipboard=_FakeFn(_empty),
+            SetClipboardData=_FakeFn(_set),
+            CloseClipboard=_FakeFn(_close),
+            RegisterClipboardFormatW=_FakeFn(_reg),
+        )
+        fake_k32 = types.SimpleNamespace(
+            GlobalAlloc=_FakeFn(_galloc),
+            GlobalLock=_FakeFn(_glock),
+            GlobalUnlock=_FakeFn(_gunlock),
+            GlobalFree=_FakeFn(_gfree),
+        )
+
+        orig_u32 = wx_window._priv_user32
+        orig_k32 = wx_window._priv_kernel32
+        try:
+            wx_window._priv_user32 = lambda: fake_u32
+            wx_window._priv_kernel32 = lambda: fake_k32
+
+            assert wx_window.put_file_hdrop(gif_path) is True
+            assert state["opened"] and state["emptied"] and state["closed"]
+            assert 15 in clipboard_data
+            raw = clipboard_data[15]
+            pfiles, x, y, fnc, fwide = struct.unpack("<IiiII", raw[:20])
+            assert (pfiles, x, y, fnc, fwide) == (20, 0, 0, 0, 1)
+            expected_path = os.path.abspath(gif_path).encode("utf-16le") + b"\x00\x00\x00\x00"
+            assert raw[20:] == expected_path
+            assert clipboard_data.get(49404) == struct.pack("<I", 1)
+
+            # SetClipboardData 失败时释放句柄并关闭剪贴板
+            state["fail_hdrop"] = True
+            state["closed"] = False
+            freed.clear()
+            assert wx_window.put_file_hdrop(gif_path) is False
+            assert state["closed"] is True
+            assert len(freed) == 1
+        finally:
+            wx_window._priv_user32 = orig_u32
+            wx_window._priv_kernel32 = orig_k32
+
+
+def test_bridge_sent_image_types_include_animated_emoji():
+    bridge_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bridge", "wechat_bridge.py")
+    src = open(bridge_path, "r", encoding="utf-8").read()
+    assert '_SENT_IMAGE_TYPES = ("图片", "动画表情")' in src
+    assert "return put_image_for_paste(path, log)" in src
+    # 确认四处落库确认与引用登记均已切至 _SENT_IMAGE_TYPES
+    assert src.count("in _SENT_IMAGE_TYPES") >= 4
+    assert src.count("not in _SENT_IMAGE_TYPES") >= 1
+
+
+def test_wx_ops_is_master_rotate_command():
+    assert wx_ops.is_master_rotate_command("/新会话") is True
+    assert wx_ops.is_master_rotate_command("／换房") is True
+    assert wx_ops.is_master_rotate_command("/NEW") is True
+    assert wx_ops.is_master_rotate_command("@小鲸鱼\u2005/新会话 清空") is True
+    assert wx_ops.is_master_rotate_command("@大肥鱼 /换房 全部 清空") is True
+    assert wx_ops.is_master_rotate_command("/rotate all") is True
+    assert wx_ops.is_master_rotate_command("新会话") is False
+    assert wx_ops.is_master_rotate_command("今天要不要/新会话") is False
+    assert wx_ops.is_master_rotate_command("/新会话 怎么用") is False
+    assert wx_ops.is_master_rotate_command("") is False
+
+
+def test_bili_opus_and_cv_url_normalization_and_short_resolve():
+    # 1) clean_card_url 归一各类 B 站图文动态 / 专栏地址
+    assert wx_media.clean_card_url("https://www.bilibili.com/opus/987654321012?spm_id_from=333") == "https://www.bilibili.com/opus/987654321012"
+    assert wx_media.clean_card_url("https://m.bilibili.com/opus/987654321012/?foo=1") == "https://www.bilibili.com/opus/987654321012"
+    assert wx_media.clean_card_url("https://t.bilibili.com/987654321012?tab=2") == "https://www.bilibili.com/opus/987654321012"
+    assert wx_media.clean_card_url("https://m.bilibili.com/dynamic/987654321012?share=1") == "https://www.bilibili.com/opus/987654321012"
+    assert wx_media.clean_card_url("https://www.bilibili.com/read/cv10000?from=web") == "https://www.bilibili.com/read/cv10000"
+    assert wx_media.clean_card_url("https://www.bilibili.com/read/mobile?id=20480&spm=1") == "https://www.bilibili.com/read/cv20480"
+
+    # 2) bili_url_from_card 支持小程序 pagepath 与 URL，不误伤非 B 站卡片
+    assert wx_media.bili_url_from_card({
+        "kind": "miniprogram",
+        "sourcedisplayname": "哔哩哔哩",
+        "pagepath": "pages/opus/opus?id=987654321012&share=1",
+    }) == "https://www.bilibili.com/opus/987654321012"
+    assert wx_media.bili_url_from_card({
+        "kind": "miniprogram",
+        "sourcedisplayname": "哔哩哔哩",
+        "pagepath": "pages/article/article?id=10086",
+    }) == "https://www.bilibili.com/read/cv10086"
+    assert wx_media.bili_url_from_card({
+        "kind": "miniprogram",
+        "sourcedisplayname": "某外卖小程序",
+        "pagepath": "pages/article/article?id=10086",
+    }) == ""
+
+    # 3) resolve_bili_short_url 展开图文与专栏短链，拦截外域跳转
+    class _FakeResp:
+        def __init__(self, loc):
+            self.headers = {"Location": loc}
+
+        def close(self):
+            pass
+
+    def _opener_opus(req, timeout=3.5):
+        return _FakeResp("https://m.bilibili.com/opus/987654321012?share_source=copy_web")
+
+    def _opener_cv(req, timeout=3.5):
+        return _FakeResp("https://www.bilibili.com/read/cv10000?spm_id_from=333")
+
+    def _opener_evil(req, timeout=3.5):
+        return _FakeResp("https://evil.example.com/opus/987654321012")
+
+    assert wx_media.resolve_bili_short_url("https://b23.tv/opTest1", opener=_opener_opus) == "https://www.bilibili.com/opus/987654321012"
+    assert wx_media.resolve_bili_short_url("https://b23.tv/cvTest1", opener=_opener_cv) == "https://www.bilibili.com/read/cv10000"
+    assert wx_media.resolve_bili_short_url("https://b23.tv/evilTest", opener=_opener_evil) == "https://b23.tv/evilTest"
+
+    # 4) 确认 wechat_bridge.py 展开B站短链放行 opus 与 read/cv，且引用卡片保留链接并展开短链
+    bridge_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bridge", "wechat_bridge.py")
+    src = open(bridge_path, "r", encoding="utf-8").read()
+    assert '"bilibili.com/opus/"' in src
+    assert '"bilibili.com/read/cv"' in src
+    assert "ref_card = parse_appmsg_xml(code)" in src
+    assert 'ref_link = 展开B站短链(formatted.split(" 链接：", 1)[1].strip())' in src
+
+
+def test_tieba_and_heybox_card_parsing_and_cover_support():
+    # 1) 贴吧链接与小程序 pagepath 归一
+    assert wx_media.clean_card_url("https://tieba.baidu.com/p/8000000000?share=1&fr=wechat") == "https://tieba.baidu.com/p/8000000000"
+    assert wx_media.clean_card_url("https://wapp.baidu.com/mo/q/m?kz=8000000000&pn=1") == "https://tieba.baidu.com/p/8000000000"
+    assert wx_media.tieba_url_from_card({
+        "kind": "miniprogram",
+        "summary": "[小程序] 贴吧热帖（百度贴吧）",
+        "pagepath": "pages/pb/pb?tid=8000000000&fr=wx",
+    }) == "https://tieba.baidu.com/p/8000000000"
+    assert wx_media.tieba_url_from_card({
+        "kind": "miniprogram",
+        "summary": "[小程序] 普通商品（某商城）",
+        "pagepath": "pages/pb/pb?tid=8000000000",
+    }) == ""
+
+    # 2) 小黑盒链接与小程序 pagepath 归一
+    assert wx_media.clean_card_url("https://www.xiaoheihe.cn/bbs/post_share?link_id=123456789&share_from=wx") == "https://www.xiaoheihe.cn/app/bbs/link/123456789"
+    assert wx_media.heybox_url_from_card({
+        "kind": "miniprogram",
+        "summary": "[小程序] Steam 史低汇总（小黑盒）",
+        "pagepath": "pages/bbs/post?link_id=123456789&foo=bar",
+    }) == "https://www.xiaoheihe.cn/app/bbs/link/123456789"
+
+    # 3) 小黑盒 type=5 卡片保留长摘要（>60 字）与合法 max-c.com 封面，拒绝外域封面
+    long_des = "这是一段超过六十个字的小黑盒帖子详细摘要内容" * 4
+    hb_xml = f"""<msg><appmsg><type>5</type><title>今日 Steam 史低推荐</title><des>{long_des}</des>
+    <url>https://www.xiaoheihe.cn/bbs/post_share?link_id=123456789&amp;utm=1</url>
+    <thumburl>https://imgheybox.max-c.com/bbs/cover_demo.jpg</thumburl>
+    <appinfo><appname>小黑盒</appname></appinfo></appmsg></msg>"""
+    card = wx_media.parse_appmsg_xml(hb_xml)
+    assert card["kind"] == "link"
+    assert len(card["summary"]) > 100
+    assert card["cover_url"] == "https://imgheybox.max-c.com/bbs/cover_demo.jpg"
+    formatted = wx_media.format_card_content(card)
+    assert "https://www.xiaoheihe.cn/app/bbs/link/123456789" in formatted
+
+    # 非白名单封面不放行
+    hb_bad_thumb = hb_xml.replace("https://imgheybox.max-c.com/bbs/cover_demo.jpg", "https://evil.example.com/x.jpg")
+    card_bad = wx_media.parse_appmsg_xml(hb_bad_thumb)
+    assert "cover_url" not in card_bad
+
+    # 4) download_media_thumb 放行小黑盒官方图片 CDN
+    assert wx_media._is_allowed_thumb_url("https://imgheybox.max-c.com/bbs/a.jpg") is True
+    assert wx_media._is_allowed_thumb_url("https://cdn.xiaoheihe.cn/bbs/a.png") is True
+    assert wx_media._is_allowed_thumb_url("https://evil.example.com/a.jpg") is False
+
+
+def test_chatrecord_type19_restores_recorditem_messages():
+    import html as _html
+
+    inner = """<recordinfo><title>群聊的聊天记录</title><datalist count="4">
+      <dataitem datatype="1"><sourcename>张三</sourcename><sourcetime>2026-12-05 18:01</sourcetime><datadesc>今晚八点打本</datadesc></dataitem>
+      <dataitem datatype="2"><sourcename>李四</sourcename><sourcetime>2026-12-05 18:02</sourcetime><datadesc></datadesc></dataitem>
+      <dataitem datatype="5"><sourcename>王五</sourcename><sourcetime>2026-12-05 18:03</sourcetime><datatitle>攻略贴</datatitle><link>https://tieba.baidu.com/p/8000000000?share=1</link></dataitem>
+      <dataitem datatype="3"><sourcename>赵六</sourcename><sourcetime>18:04</sourcetime></dataitem>
+    </datalist></recordinfo>"""
+    xml = f"<msg><appmsg><type>19</type><title>群聊的聊天记录</title><des>张三: 今晚八点打本</des><recorditem>{_html.escape(inner)}</recorditem></appmsg></msg>"
+    card = wx_media.parse_appmsg_xml(xml)
+    assert card["kind"] == "chatrecord"
+    assert card["items_count"] == 4
+    assert "张三(12-05 18:01)：今晚八点打本" in card["summary"]
+    assert "李四(12-05 18:02)：[图片]" in card["summary"]
+    assert "王五(12-05 18:03)：[链接：攻略贴] https://tieba.baidu.com/p/8000000000" in card["summary"]
+    assert "赵六(18:04)：[语音]" in card["summary"]
+
+    # 无 <recorditem> 时保持旧行为零破坏
+    legacy_xml = "<msg><appmsg><type>19</type><title>聊天记录</title><des>张三: 你好</des></appmsg></msg>"
+    legacy_card = wx_media.parse_appmsg_xml(legacy_xml)
+    assert legacy_card["summary"] == "[聊天记录] 聊天记录｜张三: 你好"
+
+
+def test_keepalive_parks_popouts_even_when_main_window_hidden():
+    bridge_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bridge", "wechat_bridge.py")
+    src = open(bridge_path, "r", encoding="utf-8").read()
+    start = src.index("def _uia_保活线程():")
+    end = src.index("def _框里的字():", start)
+    fn_src = src[start:end]
+    # park_popout_windows 必须在检测主窗 `可见` 之前执行
+    assert fn_src.index("park_popout_windows(CFG, log)") < fn_src.index("if 可见:")
+    assert "time.sleep(30)" in fn_src
+
+
+def test_wx_window_pure_bg_mention_matching_and_fallback():
+    import types
+    from unittest import mock
+
+    # 1) pick_mention_candidate_index：精确 > 忽略大小写 > 唯一包含；多候选重名拒绝
+    assert wx_window.pick_mention_candidate_index(["张三", "李四", "王五"], "李四") == 1
+    assert wx_window.pick_mention_candidate_index(["Alice", "Bob"], ["alice"]) == 0
+    assert wx_window.pick_mention_candidate_index(["群友小明", "小红"], "小明") == 0
+    # 多个候选都包含"小" → 拒绝返回 -1，绝不误选
+    assert wx_window.pick_mention_candidate_index(["小明", "小红"], "小") == -1
+    assert wx_window.pick_mention_candidate_index(["小明", "小红"], "不存在") == -1
+
+    # 2) compose_mentions_fallback_text：降级自然喊名且不重复
+    assert wx_window.compose_mentions_fallback_text([["群名片甲", "备注甲"]], "到点提醒啦") == "群名片甲，到点提醒啦"
+    assert wx_window.compose_mentions_fallback_text(["张三"], "张三，开会啦") == "张三，开会啦"
+    assert wx_window.compose_mentions_fallback_text(["张三", "李四"], "打本了") == "张三、李四，打本了"
+
+    # 3) send_via_popout_window 接入纯后台真 @：成功不走 SetValue，失败自动降级自然喊名
+    class FakeVP:
+        def __init__(self):
+            self.Value = ""
+            self.set_values = []
+
+        def SetValue(self, v):
+            self.Value = v
+            self.set_values.append(v)
+
+    class FakeEdit:
+        def __init__(self):
+            self.pattern = FakeVP()
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, edit):
+            self._edit = edit
+
+        def EditControl(self, AutomationId=None):
+            return self._edit if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+        def IsWindow(self, _h):
+            return True
+
+    fake_ctypes = types.SimpleNamespace(windll=types.SimpleNamespace(user32=FakeUser32()))
+    fake_win32con = types.SimpleNamespace(SW_SHOWNOACTIVATE=4)
+    fake_win32gui = types.SimpleNamespace(
+        IsWindow=lambda _h: True,
+        IsIconic=lambda _h: False,
+        IsWindowVisible=lambda _h: True,
+        GetWindowText=lambda _h: "示例测试群",
+        ShowWindow=lambda *_a: None,
+    )
+
+    # 场景 A：真 @ 写入成功，拆两条气泡时仅首条触发真 @
+    edit_a = FakeEdit()
+    at_calls = []
+    posts = []
+
+    def _ok_write_mentions(hwnd, ed, m_specs, seg, log=None, sleep=None):
+        at_calls.append((hwnd, m_specs, seg))
+        ed.pattern.Value = "\ufffc" + seg
+        return True
+
+    def _post_enter(h, ed):
+        posts.append((h, ed.pattern.Value))
+        ed.pattern.Value = ""
+        return True
+
+    fake_auto = types.SimpleNamespace(ControlFromHandle=lambda _h: FakeRoot(edit_a))
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }):
+        res_a = wx_window.send_via_popout_window(
+            {"hwnd": 888, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+            "第一句\n第二句", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            split_text=lambda t: t.split("\n"),
+            wait_text_landed=lambda _seg, _t: True,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 5000,
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            post_enter_fn=_post_enter,
+            mentions=[["李四"]],
+            write_mentions_fn=_ok_write_mentions,
+        )
+    assert res_a["ok"] is True
+    assert len(at_calls) == 1 and at_calls[0][2] == "第一句"
+    assert posts[0][1] == "\ufffc第一句"
+    assert posts[1][1] == "第二句"
+    assert edit_a.pattern.set_values == ["第二句"]
+
+    # 场景 B：真 @ 未命中返回 False → 自动降级为「李四，到点啦」走 SetValue 发出
+    edit_b = FakeEdit()
+    posts_b = []
+
+    def _post_enter_b(h, ed):
+        posts_b.append(ed.pattern.Value)
+        ed.pattern.Value = ""
+        return True
+
+    fake_auto_b = types.SimpleNamespace(ControlFromHandle=lambda _h: FakeRoot(edit_b))
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto_b,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }):
+        res_b = wx_window.send_via_popout_window(
+            {"hwnd": 888, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+            "到点啦", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            split_text=lambda t: [t],
+            wait_text_landed=lambda _seg, _t: True,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 5000,
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            post_enter_fn=_post_enter_b,
+            mentions=[["李四"]],
+            write_mentions_fn=lambda *_a, **_k: False,
+        )
+    assert res_b["ok"] is True
+    assert posts_b == ["李四，到点啦"]
+
 
 
 

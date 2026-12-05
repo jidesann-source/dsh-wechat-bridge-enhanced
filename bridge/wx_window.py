@@ -84,11 +84,16 @@ __all__ = [
     "popout_has_draft",
     "window_belongs_to_wechat",
     "post_enter_background",
+    "pick_mention_candidate_index",
+    "compose_mentions_fallback_text",
+    "write_mentions_and_text_bg",
     "is_fullscreen_rect",
     "detect_fullscreen_app",
     "restrict_to_wechat_processes",
     "set_clipboard_text",
     "put_image_dib",
+    "put_file_hdrop",
+    "put_image_for_paste",
     "send_via_popout_window",
 ]
 
@@ -2692,6 +2697,103 @@ def put_image_dib(path, log=None):
     return True
 
 
+def put_file_hdrop(path, log=None):
+    """把本地文件路径以 CF_HDROP + Preferred DropEffect 放入剪贴板。
+
+    微信 4.2 粘贴含 ``.gif`` 文件的 ``CF_HDROP`` 时，会直接作为原生
+    「动画表情」（保留全部帧与透明通道）发送，避免 ``CF_DIB`` 拍成静态图。
+    """
+    log = log or _noop
+    import ctypes
+    import struct
+
+    if not path or not os.path.isfile(str(path)):
+        log("⚠ CF_HDROP 文件不存在：%r" % (path,))
+        return False
+    abs_path = os.path.abspath(str(path))
+    # DROPFILES (20 bytes: pFiles=20, pt=(0,0), fNC=0, fWide=1) + UTF-16LE 双 NUL 终止
+    hdrop_bytes = struct.pack("<IiiII", 20, 0, 0, 0, 1) + abs_path.encode("utf-16le") + b"\x00\x00\x00\x00"
+    effect_bytes = struct.pack("<I", 1)  # DROPEFFECT_COPY
+
+    user32 = _priv_user32()
+    kernel32 = _priv_kernel32()
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+    user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+
+    def _alloc_global(data):
+        handle = kernel32.GlobalAlloc(0x0002 | 0x0040, len(data))
+        if not handle:
+            return None
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            kernel32.GlobalFree(handle)
+            return None
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        return handle
+
+    cf_drop_effect = 0
+    try:
+        cf_drop_effect = int(user32.RegisterClipboardFormatW("Preferred DropEffect") or 0)
+    except Exception:
+        cf_drop_effect = 0
+
+    try:
+        if not user32.OpenClipboard(None):
+            log("⚠ CF_HDROP 剪贴板打不开")
+            return False
+        try:
+            user32.EmptyClipboard()
+            h_drop = _alloc_global(hdrop_bytes)
+            if not h_drop:
+                log("⚠ CF_HDROP 分配剪贴板内存失败")
+                return False
+            if not user32.SetClipboardData(15, h_drop):  # CF_HDROP = 15
+                kernel32.GlobalFree(h_drop)
+                log("⚠ 写 CF_HDROP 剪贴板失败")
+                return False
+            if cf_drop_effect:
+                h_eff = _alloc_global(effect_bytes)
+                if h_eff and not user32.SetClipboardData(cf_drop_effect, h_eff):
+                    kernel32.GlobalFree(h_eff)
+        finally:
+            user32.CloseClipboard()
+    except Exception as exc:
+        log("⚠ CF_HDROP 剪贴板异常：", repr(exc))
+        return False
+    return True
+
+
+def put_image_for_paste(path, log=None):
+    """按图片类型自动选择最佳剪贴板通道：动画 GIF 走 CF_HDROP，其余走 CF_DIB。"""
+    log = log or _noop
+    if path and os.path.splitext(str(path))[1].lower() == ".gif":
+        is_anim = False
+        try:
+            from wx_media import is_animated_gif
+
+            is_anim = bool(is_animated_gif(path))
+        except Exception:
+            is_anim = False
+        if is_anim:
+            if put_file_hdrop(path, log=log):
+                return True
+            log("⚠ 动画 GIF 写 CF_HDROP 失败，自动回退 CF_DIB 发第 1 帧：%s" % os.path.basename(str(path)))
+    return put_image_dib(path, log=log)
+
+
 # ---------------------------------------------------------------------------
 # 独立子窗直发
 # ---------------------------------------------------------------------------
@@ -2718,6 +2820,304 @@ def _default_clipboard_guard():
         return nullcontext()
 
 
+def _norm_mention_candidates(mentions):
+    """把 mentions 规整为 [(主名, [候选别名...]), ...]，最多保留 3 人。"""
+    if not mentions:
+        return []
+    if isinstance(mentions, str):
+        mentions = [mentions]
+    out = []
+    seen = set()
+    for raw in mentions:
+        cands = []
+        if isinstance(raw, (list, tuple)):
+            for x in raw:
+                s = re.sub(r"[\r\n\t\x00-\x1f]+", "", str(x or "")).strip()
+                if s and s not in cands:
+                    cands.append(s[:24])
+        else:
+            s = re.sub(r"[\r\n\t\x00-\x1f]+", "", str(raw or "")).strip()
+            if s:
+                cands.append(s[:24])
+        if not cands:
+            continue
+        key = cands[0].lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((cands[0], cands))
+        if len(out) >= 3:
+            break
+    return out
+
+
+def pick_mention_candidate_index(items, candidates):
+    """纯函数：在微信 @ 选人浮层的 ListItemControl 名称列表中精准挑选匹配项。
+
+    优先级：
+      1. 严格精确匹配（item == cand）
+      2. 忽略大小写与前后空白的精确匹配
+      3. 包含匹配（仅当列表中恰好只有 1 项命中时才放行，防重名误选）
+    未命中返回 -1。
+    """
+    if not items or not candidates:
+        return -1
+    clean_items = [str(x or "").strip() for x in items]
+    cand_list = [str(candidates).strip()] if isinstance(candidates, str) else [
+        str(c or "").strip() for c in candidates if str(c or "").strip()
+    ]
+    if not cand_list:
+        return -1
+
+    for cand in cand_list:
+        for idx, item in enumerate(clean_items):
+            if item == cand:
+                return idx
+    for cand in cand_list:
+        cl = cand.lower()
+        for idx, item in enumerate(clean_items):
+            if item.lower() == cl:
+                return idx
+    for cand in cand_list:
+        cl = cand.lower()
+        hits = [idx for idx, item in enumerate(clean_items) if cl and cl in item.lower()]
+        if len(hits) == 1:
+            return hits[0]
+    return -1
+
+
+def compose_mentions_fallback_text(mentions, text):
+    """真 @ 降级或走主窗回退时的自然喊名文案（正文开头已含该名字则不重复拼）。"""
+    norm = _norm_mention_candidates(mentions)
+    body = str(text or "")
+    if not norm:
+        return body
+    names = [primary for primary, _ in norm]
+    stripped = body.lstrip()
+    if stripped and any(stripped.startswith(n) or stripped.startswith("@" + n) for n in names):
+        return body
+    prefix = "、".join(names) + "，"
+    return prefix + body if body else prefix.rstrip("，")
+
+
+def _find_at_popup_hwnds():
+    """枚举当前可见的微信 4.2 @ 选人浮层窗口句柄（Qt51514QWindowToolSaveBits）。"""
+    out = []
+    try:
+        import win32gui
+
+        def _cb(h, _):
+            try:
+                if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "Qt51514QWindowToolSaveBits":
+                    out.append(int(h))
+            except Exception:
+                pass
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+    except Exception:
+        pass
+    return out
+
+
+def _read_at_popup_items(popup_hwnd):
+    """读取微信 4.2 @ 选人浮层中的 ListItemControl 候选人名称列表。"""
+    names = []
+    try:
+        import uiautomation as auto
+
+        ctrl = auto.ControlFromHandle(int(popup_hwnd))
+        if ctrl is None:
+            return names
+        for node, _ in auto.WalkControl(ctrl, maxDepth=6):
+            if getattr(node, "ControlTypeName", "") == "ListItemControl":
+                n = str(getattr(node, "Name", "") or "").strip()
+                if n:
+                    names.append(n)
+                if len(names) >= 12:
+                    break
+    except Exception:
+        pass
+    return names
+
+
+def _bg_clear_edit_box(hwnd, edit_ctrl, sleep=time.sleep):
+    """纯后台安全清空输入框（先关选人浮层，再用 SetValue 或 WM_KEYDOWN(VK_BACK) 兜底）。"""
+    try:
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        u32.PostMessageW(int(hwnd), 0x0100, 0x1B, 0x00010001)
+        u32.PostMessageW(int(hwnd), 0x0101, 0x1B, 0xC0010001)
+        sleep(0.08)
+    except Exception:
+        pass
+    val = read_control_value(edit_ctrl)
+    if not val:
+        return True
+    try:
+        vp = edit_ctrl.GetValuePattern()
+        if vp is not None:
+            vp.SetValue("")
+            sleep(0.06)
+            if not (read_control_value(edit_ctrl) or ""):
+                return True
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        for _ in range(min(40, len(val) + 6)):
+            if not (read_control_value(edit_ctrl) or ""):
+                return True
+            u32.PostMessageW(int(hwnd), 0x0100, 0x08, 0x000E0001)
+            u32.PostMessageW(int(hwnd), 0x0101, 0x08, 0xC00E0001)
+            sleep(0.015)
+    except Exception:
+        pass
+    return not (read_control_value(edit_ctrl) or "")
+
+
+def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
+                               log=None, sleep=time.sleep):
+    """微信 4.2 独立子窗纯后台写入「真 @（U+FFFC 实体）+ 正文」，零抢前台焦点。
+
+    流程：
+      1. 纯后台向输入框中心投 WM_LBUTTONDOWN/UP 唤醒 Qt 内部逻辑焦点（绝不调 SetForegroundWindow）；
+      2. 对每个目标成员：WM_CHAR('@') → 等待选人浮层 → 逐字 WM_CHAR 筛选 → UIA 精确核对
+         ListItemControl（多条时投 VK_DOWN）→ 1 次 VK_RETURN 选中 → 确认浮层关闭且 U+FFFC +1；
+      3. 将正文换行转空格后逐字纯后台 WM_CHAR 追加（绝不调用 SetValue 覆盖 U+FFFC）；
+      4. 任何步骤未命中均立刻 Esc + 清空输入框并返回 False，供上层降级纯文本直发。
+    """
+    log = log or _noop
+    norm = _norm_mention_candidates(mentions)
+    if not norm or not hwnd or edit_ctrl is None:
+        return False
+
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        u32 = ctypes.windll.user32
+        target_hwnd = int(hwnd)
+        rect = edit_ctrl.BoundingRectangle
+        pt = wt.POINT(0, 0)
+        u32.ClientToScreen(target_hwnd, ctypes.byref(pt))
+        cx = int((rect.left + rect.right) // 2 - pt.x)
+        cy = int((rect.top + rect.bottom) // 2 - pt.y)
+        if cx < 0 or cy < 0:
+            return False
+        lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+
+        # 1) 纯后台点击输入框中心，把 Qt 内部焦点放回 chat_input_field（不抢前台）
+        u32.PostMessageW(target_hwnd, 0x0201, 0x0001, lparam)
+        sleep(0.03)
+        u32.PostMessageW(target_hwnd, 0x0202, 0x0000, lparam)
+        sleep(0.15)
+
+        inserted = 0
+        for primary, cand_names in norm:
+            picked = False
+            for query in cand_names:
+                before_popups = set(_find_at_popup_hwnds())
+                before_val = read_control_value(edit_ctrl) or ""
+                before_objs = before_val.count("\ufffc")
+
+                u32.PostMessageW(target_hwnd, 0x0102, ord("@"), 1)
+                popup_hwnd = 0
+                for _ in range(10):
+                    sleep(0.05)
+                    new_ps = [h for h in _find_at_popup_hwnds() if h not in before_popups]
+                    if new_ps:
+                        popup_hwnd = new_ps[0]
+                        break
+                if not popup_hwnd:
+                    _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep)
+                    return False
+
+                for ch in query:
+                    u32.PostMessageW(target_hwnd, 0x0102, ord(ch), 1)
+                    sleep(0.025)
+
+                items = []
+                idx = -1
+                for _ in range(8):
+                    sleep(0.06)
+                    alive = [h for h in _find_at_popup_hwnds() if h not in before_popups]
+                    if not alive:
+                        break
+                    popup_hwnd = alive[0]
+                    items = _read_at_popup_items(popup_hwnd)
+                    idx = pick_mention_candidate_index(items, cand_names)
+                    if idx >= 0:
+                        break
+
+                if idx < 0:
+                    # 本别名未命中：关浮层，退删刚输入的 '@'+query，再试下一个别名
+                    u32.PostMessageW(target_hwnd, 0x0100, 0x1B, 0x00010001)
+                    u32.PostMessageW(target_hwnd, 0x0101, 0x1B, 0xC0010001)
+                    sleep(0.06)
+                    for _ in range(len(query) + 1):
+                        u32.PostMessageW(target_hwnd, 0x0100, 0x08, 0x000E0001)
+                        u32.PostMessageW(target_hwnd, 0x0101, 0x08, 0xC00E0001)
+                        sleep(0.012)
+                    continue
+
+                for _ in range(idx):
+                    u32.PostMessageW(target_hwnd, 0x0100, 0x28, 0x01500001)
+                    u32.PostMessageW(target_hwnd, 0x0101, 0x28, 0xC1500001)
+                    sleep(0.03)
+                u32.PostMessageW(target_hwnd, 0x0100, 0x0D, 0x001C0001)
+                u32.PostMessageW(target_hwnd, 0x0101, 0x0D, 0xC01C0001)
+
+                ok_obj = False
+                for _ in range(10):
+                    sleep(0.05)
+                    alive = [h for h in _find_at_popup_hwnds() if h not in before_popups]
+                    cur_v = read_control_value(edit_ctrl) or ""
+                    if not alive and cur_v.count("\ufffc") > before_objs:
+                        ok_obj = True
+                        break
+                if ok_obj:
+                    picked = True
+                    inserted += 1
+                    break
+                # 异常未闭合则立刻安全退出并清框，防止发残
+                _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep)
+                return False
+
+            if not picked:
+                log("ℹ 纯后台真 @ 未匹配到群成员「%s」，降级为自然喊名直发" % primary)
+                _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep)
+                return False
+
+        if inserted <= 0:
+            _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep)
+            return False
+
+        # 3) 逐字纯后台投递正文（将换行转空格，严防 WM_CHAR 提前触发发送）
+        clean_body = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
+        for ch in clean_body:
+            if ord(ch) < 0x20:
+                continue
+            u32.PostMessageW(target_hwnd, 0x0102, ord(ch), 1)
+            sleep(0.008)
+        sleep(0.12)
+        final_val = read_control_value(edit_ctrl) or ""
+        if final_val.count("\ufffc") < inserted:
+            _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep)
+            return False
+        if clean_body and clean_body[-4:] not in final_val:
+            _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep)
+            return False
+        return True
+    except Exception as exc:
+        log("ℹ 纯后台真 @ 写入异常（将降级自然喊名）：%r" % (exc,))
+        _bg_clear_edit_box(hwnd, edit_ctrl, sleep=sleep)
+        return False
+
+
 def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                            log=None, cfg=None, aliases=None,
                            split_text=None, wait_text_landed=None,
@@ -2731,7 +3131,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                            ime_active_fn=None, idle_ms_fn=None,
                            typing_threshold_ms=None, foreground_fn=None,
                            draft_fn=None, since_self_send_ms=None,
-                           self_send_grace_ms=2500):
+                           self_send_grace_ms=2500, mentions=None,
+                           write_mentions_fn=None):
     """直接给独立聊天子窗发文字/图，不切主窗会话。
 
     返回 ``{"ok", "说", "文字已发", "图已发"}``。文字走
@@ -2763,6 +3164,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     idle_check = idle_ms_fn or get_idle_ms
     fg_check = foreground_fn or foreground_is_popout
     draft_check = draft_fn or popout_has_draft
+    write_mentions_fn = write_mentions_fn or write_mentions_and_text_bg
+    mention_specs = _norm_mention_candidates(mentions)
     try:
         _since_self = (float(since_self_send_ms)
                        if since_self_send_ms is not None else None)
@@ -2805,7 +3208,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     if set_clipboard is None:
         set_clipboard = set_clipboard_text
     if put_image_dib_fn is None:
-        put_image_dib_fn = lambda path: put_image_dib(path, log)
+        put_image_dib_fn = lambda path: put_image_for_paste(path, log)
     if post_enter_fn is None:
         post_enter_fn = post_enter_background
 
@@ -3200,7 +3603,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             result["说"] = "身份核对失败：" + why
             return result
 
-        def _send_segment(seg):
+        def _send_segment(seg, seg_mentions=None):
             def _confirm_after_enter(timeout, text_was_in_box=True):
                 """回车后确认：查库命中，或输入框已被微信吃掉（清空）都算发成功。
 
@@ -3237,6 +3640,36 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             if guarded:
                 _set_defer(*guarded)
                 return False
+
+            # 0.5) 若本条带群聊真 @ 目标：先走纯后台 U+FFFC 真 @ + WM_CHAR 正文写入 + 纯后台回车；
+            #      未命中/失败时自动清框并降级为自然喊名直发，绝不抢焦点、绝不发残句。
+            if seg_mentions:
+                at_ok = False
+                try:
+                    at_ok = bool(write_mentions_fn(hwnd, edit, seg_mentions, seg, log=log, sleep=sleep))
+                except Exception as exc:
+                    log("独立子窗纯后台真 @ 失败（降级普通发送）：%r" % (exc,))
+                    at_ok = False
+                if at_ok:
+                    bg_at_sent = False
+                    try:
+                        if post_enter_fn(hwnd, edit):
+                            sleep(0.25)
+                            _restore_foreground_now()
+                            if _confirm_after_enter(1.8, text_was_in_box=True):
+                                log("✨ 独立子窗纯后台真 @ 已发（零抢焦点）")
+                                bg_at_sent = True
+                    except Exception:
+                        bg_at_sent = False
+                    finally:
+                        if not allow_focus_fallback:
+                            _restore_foreground_now()
+                    if bg_at_sent:
+                        return True
+                    _bg_clear_edit_box(hwnd, edit, sleep=sleep)
+                # 降级：保留提醒人名字，转下方常规 ValuePattern 发送
+                seg = compose_mentions_fallback_text(seg_mentions, seg)
+
             # 1) UIA ValuePattern：不碰剪贴板、不动鼠标
             value_ok = False
             unreadable_written = False
@@ -3396,6 +3829,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             return False
 
         if text:
+            pending_mentions = mention_specs
             for segment in split_text(text):
                 if not segment:
                     continue
@@ -3403,11 +3837,13 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     log("独立子窗：这句刚发过，跳过：%s" % segment[:30])
                     mark_sent(segment)
                     result["文字已发"] += 1
+                    pending_mentions = []
                     continue
-                if not _send_segment(segment):
+                if not _send_segment(segment, seg_mentions=pending_mentions):
                     if not result.get("defer"):
                         result["说"] = "文字没发出去"
                     return result
+                pending_mentions = []
                 mark_sent(segment)
                 on_text_sent(segment)
                 result["文字已发"] += 1
