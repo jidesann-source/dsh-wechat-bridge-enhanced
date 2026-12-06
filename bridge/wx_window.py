@@ -95,6 +95,13 @@ __all__ = [
     "put_file_hdrop",
     "put_image_for_paste",
     "send_via_popout_window",
+    "plan_missing_popouts",
+    "is_session_item_match",
+    "is_rect_visible_in_container",
+    "pick_popout_menu_item",
+    "compute_session_row_click_point",
+    "popout_chat_window",
+    "ensure_popout_windows",
 ]
 
 WECHAT_PROCESS_NAMES = ("weixin.exe", "wechat.exe")
@@ -2776,21 +2783,24 @@ def put_file_hdrop(path, log=None):
     return True
 
 
-def put_image_for_paste(path, log=None):
-    """按图片类型自动选择最佳剪贴板通道：动画 GIF 走 CF_HDROP，其余走 CF_DIB。"""
+def put_image_for_paste(path, log=None, allow_static_gif=False):
+    """按图片类型自动选择最佳剪贴板通道：动画 GIF / 表情包 GIF 走 CF_HDROP，其余走 CF_DIB。"""
     log = log or _noop
     if path and os.path.splitext(str(path))[1].lower() == ".gif":
-        is_anim = False
+        use_hdrop = False
         try:
-            from wx_media import is_animated_gif
+            from wx_media import ANIMATED_GIF_MAX_BYTES, is_animated_gif
 
-            is_anim = bool(is_animated_gif(path))
+            if is_animated_gif(path):
+                use_hdrop = True
+            elif allow_static_gif and os.path.isfile(path) and 0 < os.path.getsize(path) <= ANIMATED_GIF_MAX_BYTES:
+                use_hdrop = True
         except Exception:
-            is_anim = False
-        if is_anim:
+            use_hdrop = False
+        if use_hdrop:
             if put_file_hdrop(path, log=log):
                 return True
-            log("⚠ 动画 GIF 写 CF_HDROP 失败，自动回退 CF_DIB 发第 1 帧：%s" % os.path.basename(str(path)))
+            log("⚠ GIF 写 CF_HDROP 失败，自动回退 CF_DIB 发第 1 帧：%s" % os.path.basename(str(path)))
     return put_image_dib(path, log=log)
 
 
@@ -2941,17 +2951,27 @@ def _read_at_popup_items(popup_hwnd):
     return names
 
 
-def _bg_clear_edit_box(hwnd, edit_ctrl, sleep=time.sleep):
-    """纯后台安全清空输入框（先关选人浮层，再用 SetValue 或 WM_KEYDOWN(VK_BACK) 兜底）。"""
+def _close_at_popups_safely(popup_hwnds, sleep=time.sleep):
+    """只对确实存活的 @ 选人浮层句柄投递 Esc，绝不对 ChatSingleWindow 裸发 Esc（会关闭独立子窗！）。"""
+    alive = [int(h) for h in (popup_hwnds or []) if h]
+    if not alive:
+        return
     try:
         import ctypes
 
         u32 = ctypes.windll.user32
-        u32.PostMessageW(int(hwnd), 0x0100, 0x1B, 0x00010001)
-        u32.PostMessageW(int(hwnd), 0x0101, 0x1B, 0xC0010001)
-        sleep(0.08)
+        for ph in alive:
+            if u32.IsWindow(ph) and u32.IsWindowVisible(ph):
+                u32.PostMessageW(ph, 0x0100, 0x1B, 0x00010001)
+                u32.PostMessageW(ph, 0x0101, 0x1B, 0xC0010001)
+        sleep(0.06)
     except Exception:
         pass
+
+
+def _bg_clear_edit_box(hwnd, edit_ctrl, sleep=time.sleep, popup_hwnds=None):
+    """纯后台安全清空输入框：只关存活的选人浮层，绝不向独立子窗发 Esc（防关闭子窗）。"""
+    _close_at_popups_safely(popup_hwnds, sleep=sleep)
     val = read_control_value(edit_ctrl)
     if not val:
         return True
@@ -3019,6 +3039,7 @@ def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
         inserted = 0
         for primary, cand_names in norm:
             picked = False
+            last_seen_items = []
             for query in cand_names:
                 before_popups = set(_find_at_popup_hwnds())
                 before_val = read_control_value(edit_ctrl) or ""
@@ -3049,15 +3070,17 @@ def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
                         break
                     popup_hwnd = alive[0]
                     items = _read_at_popup_items(popup_hwnd)
+                    if items:
+                        last_seen_items = list(items)
                     idx = pick_mention_candidate_index(items, cand_names)
                     if idx >= 0:
                         break
 
                 if idx < 0:
-                    # 本别名未命中：关浮层，退删刚输入的 '@'+query，再试下一个别名
-                    u32.PostMessageW(target_hwnd, 0x0100, 0x1B, 0x00010001)
-                    u32.PostMessageW(target_hwnd, 0x0101, 0x1B, 0xC0010001)
-                    sleep(0.06)
+                    # 本别名未命中：仅向仍存活的选人浮层发 Esc（绝不向子窗发 Esc 防误关窗），
+                    # 再退删刚输入的 '@'+query，尝试下一个别名。
+                    still_alive = [h for h in _find_at_popup_hwnds() if h not in before_popups]
+                    _close_at_popups_safely(still_alive, sleep=sleep)
                     for _ in range(len(query) + 1):
                         u32.PostMessageW(target_hwnd, 0x0100, 0x08, 0x000E0001)
                         u32.PostMessageW(target_hwnd, 0x0101, 0x08, 0xC00E0001)
@@ -3083,12 +3106,16 @@ def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
                     picked = True
                     inserted += 1
                     break
-                # 异常未闭合则立刻安全退出并清框，防止发残
-                _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep)
+                # 异常未闭合则安全关浮层并清框，防止发残且绝不误关独立子窗
+                still_alive = [h for h in _find_at_popup_hwnds() if h not in before_popups]
+                _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep, popup_hwnds=still_alive)
                 return False
 
             if not picked:
-                log("ℹ 纯后台真 @ 未匹配到群成员「%s」，降级为自然喊名直发" % primary)
+                log(
+                    "ℹ 纯后台真 @ 未匹配到群成员「%s」（尝试别名=%r，选人框实见=%r），降级为自然喊名直发"
+                    % (primary, cand_names, last_seen_items[:6])
+                )
                 _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep)
                 return False
 
@@ -4104,3 +4131,722 @@ def ensure_gui_main_window(
         except Exception:
             pass
     return gui
+
+
+# ---------------------------------------------------------------------------
+# 启动 / 微信重启自动弹出独立聊天子窗（右键会话行「独立窗口显示」+ 虚拟屏泊车）
+# ---------------------------------------------------------------------------
+
+_POPOUT_MENU_LABELS = (
+    "独立窗口显示",
+    "在独立窗口中打开",
+    "独立窗口打开",
+    "pop out",
+    "open in new window",
+)
+
+_SESSION_TIME_TAIL_RE = re.compile(
+    r"(?:\s+(?:\d{1,2}:\d{2}|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|"
+    r"\d{2,4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}月\d{1,2}日)(?:\s+.*)?)$"
+)
+
+
+def plan_missing_popouts(targets, existing_windows, *, blocked_fn=None):
+    """纯函数：根据目标聊天列表与现有独立子窗，算出缺失/已有/屏蔽三组。
+
+    ``targets`` 元素可为聊天名字符串，或 ``{"chat": ..., "chat_id": ..., "aliases": [...]}``。
+    复用 ``match_popout_window`` 做 chatId/标题/别名精确去重，已打开的子窗直接跳过。
+    """
+    existing = list(existing_windows or [])
+    missing = []
+    already = []
+    blocked = []
+    seen = set()
+
+    for raw in targets or []:
+        if isinstance(raw, dict):
+            chat = str(raw.get("chat") or raw.get("name") or raw.get("聊天") or "").strip()
+            chat_id = str(raw.get("chat_id") or raw.get("chatId") or "").strip()
+            raw_aliases = raw.get("aliases") or []
+        else:
+            chat = str(raw or "").strip()
+            chat_id = ""
+            raw_aliases = []
+        if not chat and not chat_id:
+            continue
+        aliases = []
+        for a in raw_aliases:
+            s = str(a or "").strip()
+            if s and s != chat and s not in aliases:
+                aliases.append(s)
+        dedup_key = _norm(chat_id) if chat_id else _norm(chat)
+        if not dedup_key or dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        item = {"chat": chat or chat_id, "chat_id": chat_id, "aliases": aliases}
+        if blocked_fn is not None:
+            try:
+                if blocked_fn(item["chat"], item["chat_id"]):
+                    blocked.append(item)
+                    continue
+            except Exception:
+                pass
+        matched, _reason = match_popout_window(
+            existing, item["chat"], target_chat_id=item["chat_id"], aliases=item["aliases"]
+        )
+        if matched is not None:
+            already.append({
+                **item,
+                "hwnd": int(matched.get("hwnd") or 0),
+                "title": str(matched.get("title") or ""),
+            })
+        else:
+            missing.append(item)
+
+    return {"missing": missing, "already": already, "blocked": blocked}
+
+
+def is_session_item_match(item_aid, item_name, target_chat, aliases=None):
+    """纯函数：判断主窗 session_list 里的一行是否精确对应目标聊天。"""
+    cands = []
+    for raw in [target_chat] + list(aliases or []):
+        s = str(raw or "").strip()
+        n = _norm(s)
+        if n and n not in cands:
+            cands.append(n)
+    if not cands:
+        return False
+    cand_set = set(cands)
+
+    aid = str(item_aid or "").strip()
+    if aid:
+        last_seg = aid.rsplit(".", 1)[-1]
+        if last_seg.lower().startswith("session_item_"):
+            suffix = last_seg[len("session_item_"):].strip()
+            if _norm(suffix) in cand_set:
+                return True
+
+    raw_name = str(item_name or "").strip()
+    if not raw_name:
+        return False
+    first_line = raw_name.splitlines()[0].strip()
+    if _norm(first_line) in cand_set:
+        return True
+    stripped_tail = _SESSION_TIME_TAIL_RE.sub("", first_line).strip()
+    if stripped_tail and _norm(stripped_tail) in cand_set:
+        return True
+    return False
+
+
+def is_rect_visible_in_container(item_rect, container_rect, min_ratio=0.5):
+    """纯函数：校验会话行矩形是否足够落在 session_list 可视区内。"""
+    item = _rect_ints(item_rect)
+    cont = _rect_ints(container_rect)
+    if not item or not cont:
+        return False
+    area = _rect_width(item) * _rect_height(item)
+    if area <= 0:
+        return False
+    left = max(item[0], cont[0])
+    top = max(item[1], cont[1])
+    right = min(item[2], cont[2])
+    bottom = min(item[3], cont[3])
+    if right <= left or (bottom - top) < 12:
+        return False
+    overlap = (right - left) * (bottom - top)
+    try:
+        ratio = max(0.0, min(1.0, float(min_ratio)))
+    except Exception:
+        ratio = 0.5
+    return overlap >= area * ratio
+
+
+def compute_session_row_click_point(row_rect, container_rect=None):
+    """纯函数：计算会话列表行右键落点（消息预览区 x≈60%，避开左侧头像）。"""
+    row = _rect_ints(row_rect)
+    if not row:
+        return None
+    left, top, right, bottom = row
+    if container_rect is not None:
+        cont = _rect_ints(container_rect)
+        if not cont:
+            return None
+        left = max(left, cont[0])
+        top = max(top, cont[1])
+        right = min(right, cont[2])
+        bottom = min(bottom, cont[3])
+        if right - left < 20 or bottom - top < 12:
+            return None
+    cx = int(left + (right - left) * 0.6)
+    cy = int((top + bottom) // 2)
+    cx = max(left + 2, min(right - 2, cx))
+    cy = max(top + 2, min(bottom - 2, cy))
+    return (cx, cy)
+
+
+def pick_popout_menu_item(items):
+    """纯函数：从右键菜单项列表里挑出「独立窗口显示」索引；未命中返回 -1。"""
+    if not items:
+        return -1
+    labels = [_norm(x) for x in _POPOUT_MENU_LABELS]
+    texts = []
+    for item in items:
+        if isinstance(item, dict):
+            raw = item.get("name") or item.get("text") or ""
+        elif isinstance(item, str):
+            raw = item
+        else:
+            raw = getattr(item, "Name", "") or ""
+        texts.append(_norm(raw))
+
+    for idx, text in enumerate(texts):
+        if text and text in labels:
+            return idx
+    for idx, text in enumerate(texts):
+        if text and "独立窗口" in text and "关闭" not in text and "取消" not in text:
+            return idx
+    return -1
+
+
+def _rect_from_ctrl(ctrl):
+    try:
+        r = ctrl.BoundingRectangle
+        return _rect_ints((r.left, r.top, r.right, r.bottom))
+    except Exception:
+        return None
+
+
+def _find_session_list_control(root):
+    """在主窗 UIA 树里找左侧会话列表（session_list）。"""
+    if root is None:
+        return None
+    queue = [(root, 0)]
+    seen = 0
+    while queue and seen < 900:
+        cur, depth = queue.pop(0)
+        seen += 1
+        try:
+            aid = str(getattr(cur, "AutomationId", "") or "").strip().lower()
+        except Exception:
+            aid = ""
+        if aid == "session_list" or aid.endswith(".session_list"):
+            return cur
+        if depth >= 20:
+            continue
+        try:
+            children = cur.GetChildren() or []
+        except Exception:
+            children = []
+        for ch in children:
+            queue.append((ch, depth + 1))
+    return None
+
+
+def _find_session_item_control(root, target_chat, aliases=None):
+    """在主窗 session_list 可视子项中找匹配目标聊天的行控件，返回 (cell, list_rect)。"""
+    lst = _find_session_list_control(root)
+    if lst is None:
+        return None, None
+    list_rect = _rect_from_ctrl(lst)
+    try:
+        children = lst.GetChildren() or []
+    except Exception:
+        children = []
+    for ch in children:
+        try:
+            aid = str(getattr(ch, "AutomationId", "") or "")
+            name = str(getattr(ch, "Name", "") or "")
+        except Exception:
+            continue
+        if not is_session_item_match(aid, name, target_chat, aliases=aliases):
+            continue
+        cell_rect = _rect_from_ctrl(ch)
+        if not cell_rect:
+            continue
+        if list_rect and not is_rect_visible_in_container(cell_rect, list_rect):
+            continue
+        return ch, list_rect
+    return None, list_rect
+
+
+def _find_wechat_context_popups(main_hwnd, pids=None):
+    """枚举当前可见的微信右键菜单弹窗句柄（排除主窗与独立聊天子窗）。"""
+    out = []
+    try:
+        import win32gui
+
+        if pids is None:
+            pids = wechat_pids()
+        main_h = int(main_hwnd or 0)
+
+        def _cb(hwnd, _):
+            try:
+                h = int(hwnd)
+                if not h or h == main_h or not win32gui.IsWindowVisible(h):
+                    return True
+                if not _hwnd_belongs_to_wechat(h, pids):
+                    return True
+                cls = str(win32gui.GetClassName(h) or "")
+                if cls in ("mmui::MainWindow", "mmui::ChatSingleWindow"):
+                    return True
+                rect = _rect_ints(win32gui.GetWindowRect(h))
+                if not rect:
+                    return True
+                w, hh = _rect_width(rect), _rect_height(rect)
+                if w > 520 or hh > 900 or w < 40 or hh < 20:
+                    return True
+                if any(k in cls for k in ("Popup", "Menu", "Tool", "Shadow", "XMenu")):
+                    out.append(h)
+            except Exception:
+                pass
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+    except Exception:
+        pass
+    return out
+
+
+def _find_popout_menu_item_ctrl(main_root, main_hwnd, pids=None):
+    """在微信弹窗与主窗 UIA 树里查找「独立窗口显示」菜单项，返回 (ctrl, popup_hwnds)。"""
+    popups = _find_wechat_context_popups(main_hwnd, pids=pids)
+    try:
+        import uiautomation as auto
+    except Exception:
+        return None, popups
+
+    def _scan_root(root_ctrl, max_depth, max_nodes):
+        cands = []
+        queue = [(root_ctrl, 0)]
+        seen = 0
+        while queue and seen < max_nodes:
+            cur, depth = queue.pop(0)
+            seen += 1
+            try:
+                cls = str(getattr(cur, "ClassName", "") or "")
+                ctype = str(getattr(cur, "ControlTypeName", "") or "")
+                name = str(getattr(cur, "Name", "") or "").strip()
+            except Exception:
+                cls = ctype = name = ""
+            if name and (
+                cls in ("mmui::XMenuView", "mmui::XMenuItem")
+                or ctype == "MenuItemControl"
+            ):
+                cands.append((cur, name))
+            if depth >= max_depth:
+                continue
+            try:
+                children = cur.GetChildren() or []
+            except Exception:
+                children = []
+            for ch in children:
+                queue.append((ch, depth + 1))
+        if not cands:
+            return None
+        idx = pick_popout_menu_item([n for _, n in cands])
+        return cands[idx][0] if idx >= 0 else None
+
+    for ph in popups:
+        try:
+            p_root = auto.ControlFromHandle(ph)
+            if p_root is not None:
+                hit = _scan_root(p_root, max_depth=8, max_nodes=250)
+                if hit is not None:
+                    return hit, popups
+        except Exception:
+            continue
+
+    if main_root is not None:
+        hit = _scan_root(main_root, max_depth=18, max_nodes=800)
+        if hit is not None:
+            return hit, popups
+    return None, popups
+
+
+def _click_point_transparent_safe(uia, x, y, *, right=False):
+    """带透明渲染层摘除/恢复的点击，优先复用 wechatauto._click_at。"""
+    ix, iy = int(x), int(y)
+    if uia is not None and hasattr(uia, "_click_at"):
+        try:
+            uia._click_at(ix, iy, right=bool(right))
+            return True
+        except Exception:
+            pass
+    try:
+        import ctypes
+
+        u32 = ctypes.windll.user32
+        u32.SetCursorPos(ix, iy)
+        time.sleep(0.08)
+        if right:
+            u32.mouse_event(0x0008, 0, 0, 0, 0)
+            time.sleep(0.05)
+            u32.mouse_event(0x0010, 0, 0, 0, 0)
+        else:
+            u32.mouse_event(0x0002, 0, 0, 0, 0)
+            time.sleep(0.05)
+            u32.mouse_event(0x0004, 0, 0, 0, 0)
+        time.sleep(0.15)
+        return True
+    except Exception:
+        return False
+
+
+def _restore_main_window_after_popout(snap, cfg=None, log=None):
+    """批量弹完独立子窗后无痕还原主窗：原本隐藏在托盘就 SW_HIDE 收回，绝不滞留桌面。"""
+    log = log or _noop
+    if not snap:
+        return
+    try:
+        import win32gui
+
+        hwnd = snap.get("hwnd")
+        if not hwnd:
+            return
+        if not snap.get("visible", True):
+            try:
+                win32gui.ShowWindow(hwnd, 0)  # SW_HIDE 收回托盘
+            except Exception:
+                pass
+            _snapshot_restore_foreground(snap)
+            return
+        if snap.get("iconic"):
+            try:
+                win32gui.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+            except Exception:
+                pass
+            _snapshot_restore_foreground(snap)
+            return
+        restore_window(snap, cfg=cfg, log=log)
+    except Exception as exc:
+        log("自动弹子窗后还原主窗失败（不影响子窗）：", repr(exc))
+
+
+def popout_chat_window(chat, *, chat_id="", aliases=None, gui=None, uia=None,
+                       log=None, timeout=6.0, sleep=time.sleep, enum_fn=None):
+    """通过主窗 session_list 右键「独立窗口显示」把单个聊天弹为独立子窗。
+
+    绝不调用微信 4.2 会同步死锁的 UIA Invoke/Select，也不对主窗或独立子窗发裸 Esc。
+    """
+    log = log or _noop
+    enum_windows = enum_fn or enum_popout_windows
+    target_chat = str(chat or "").strip()
+    target_id = str(chat_id or "").strip()
+    alias_list = [str(a).strip() for a in (aliases or []) if str(a or "").strip()]
+    if not target_chat and not target_id:
+        return {"ok": False, "chat": target_chat, "reason": "empty_target"}
+
+    # 1) 已开着同名/同 chatId 独立子窗直接复用
+    existing = enum_windows(log)
+    matched, _reason = match_popout_window(
+        existing, target_chat or target_id, target_chat_id=target_id, aliases=alias_list
+    )
+    if matched is not None:
+        return {
+            "ok": True,
+            "already": True,
+            "chat": target_chat or target_id,
+            "chat_id": target_id,
+            "hwnd": int(matched.get("hwnd") or 0),
+        }
+
+    # 2) 确保 UIA 引擎和主窗已物化
+    if uia is None and gui is not None and hasattr(gui, "_get_uia"):
+        try:
+            uia = gui._get_uia()
+        except Exception:
+            uia = None
+    if uia is None:
+        return {"ok": False, "chat": target_chat, "reason": "uia_unavailable"}
+
+    try:
+        if hasattr(uia, "ensure_window"):
+            if not uia.ensure_window(wake=False, timeout=5.0):
+                uia.ensure_materialized(timeout=4.0)
+    except Exception:
+        pass
+
+    main_root = None
+    try:
+        main_root = uia._find_main()
+    except Exception:
+        main_root = None
+    if main_root is None:
+        return {"ok": False, "chat": target_chat, "reason": "main_window_not_ready"}
+
+    main_hwnd = 0
+    try:
+        main_hwnd = int(getattr(main_root, "NativeWindowHandle", 0) or 0)
+    except Exception:
+        main_hwnd = 0
+    if not main_hwnd:
+        main_hwnd = int(find_main_window(log) or 0)
+
+    old_cursor = remember_cursor()
+    try:
+        # 3) 确保主窗在聊天页且 session_list 可见
+        if hasattr(uia, "back_to_chat_tab"):
+            try:
+                uia.back_to_chat_tab(require_list=True)
+            except Exception:
+                pass
+            try:
+                main_root = uia._find_main() or main_root
+            except Exception:
+                pass
+
+        # 4) 先在 session_list 可视区直接找；找不到再用 gui.open_chat 翻到列表里
+        cell, list_rect = _find_session_item_control(
+            main_root, target_chat or target_id, aliases=alias_list
+        )
+        if cell is None and gui is not None and hasattr(gui, "open_chat"):
+            try:
+                opened = gui.open_chat(target_chat or target_id)
+                if opened:
+                    sleep(0.55)
+                    if hasattr(uia, "back_to_chat_tab"):
+                        try:
+                            uia.back_to_chat_tab(require_list=True)
+                        except Exception:
+                            pass
+                    main_root = (uia._find_main() if hasattr(uia, "_find_main") else None) or main_root
+                    cell, list_rect = _find_session_item_control(
+                        main_root, target_chat or target_id, aliases=alias_list
+                    )
+            except Exception as exc:
+                log("自动弹子窗：open_chat 翻找「%s」异常：%r" % (target_chat, exc))
+
+        if cell is None:
+            log("⚠ 自动弹子窗：会话列表未找到「%s」（可能未在最近会话或主窗过窄）" % (target_chat or target_id))
+            return {"ok": False, "chat": target_chat or target_id, "reason": "session_item_not_found"}
+
+        cell_rect = _rect_from_ctrl(cell)
+        pt = compute_session_row_click_point(cell_rect, list_rect)
+        if not pt:
+            return {"ok": False, "chat": target_chat or target_id, "reason": "invalid_row_rect"}
+
+        before_hwnds = {int(w.get("hwnd") or 0) for w in enum_windows(log) if w.get("hwnd")}
+        pids = wechat_pids()
+        before_popups = set(_find_wechat_context_popups(main_hwnd, pids=pids))
+
+        # 5) 右键会话行消息预览区，等待菜单出现「独立窗口显示」
+        if main_hwnd:
+            strong_foreground(main_hwnd, log)
+            sleep(0.12)
+        if not _click_point_transparent_safe(uia, pt[0], pt[1], right=True):
+            return {"ok": False, "chat": target_chat or target_id, "reason": "right_click_failed"}
+
+        menu_item = None
+        new_popups = []
+        deadline_menu = time.time() + 1.8
+        while time.time() < deadline_menu:
+            sleep(0.18)
+            menu_item, cur_popups = _find_popout_menu_item_ctrl(main_root, main_hwnd, pids=pids)
+            new_popups = [h for h in cur_popups if h not in before_popups]
+            if menu_item is not None:
+                break
+
+        if menu_item is None:
+            # 仅对新增存活的右键菜单弹窗发 Esc，绝不向主窗或独立子窗发裸 Esc
+            _close_at_popups_safely(new_popups, sleep=sleep)
+            log("⚠ 自动弹子窗：右键菜单未找到「独立窗口显示」（%s）" % (target_chat or target_id))
+            return {"ok": False, "chat": target_chat or target_id, "reason": "menu_item_not_found"}
+
+        m_rect = _rect_from_ctrl(menu_item)
+        if not m_rect:
+            _close_at_popups_safely(new_popups, sleep=sleep)
+            return {"ok": False, "chat": target_chat or target_id, "reason": "invalid_menu_rect"}
+        mx = int((m_rect[0] + m_rect[2]) // 2)
+        my = int((m_rect[1] + m_rect[3]) // 2)
+        _click_point_transparent_safe(uia, mx, my, right=False)
+
+        # 6) 轮询等待新独立子窗出现并精确校验
+        deadline_win = time.time() + max(1.0, float(timeout or 6.0))
+        while time.time() < deadline_win:
+            sleep(0.25)
+            cur_windows = enum_windows(log)
+            hit, _reason = match_popout_window(
+                cur_windows, target_chat or target_id, target_chat_id=target_id, aliases=alias_list
+            )
+            if hit is not None:
+                return {
+                    "ok": True,
+                    "already": False,
+                    "chat": target_chat or target_id,
+                    "chat_id": target_id,
+                    "hwnd": int(hit.get("hwnd") or 0),
+                }
+            newly = [
+                w for w in cur_windows
+                if int(w.get("hwnd") or 0) and int(w.get("hwnd") or 0) not in before_hwnds
+            ]
+            if len(newly) == 1:
+                return {
+                    "ok": True,
+                    "already": False,
+                    "chat": target_chat or target_id,
+                    "chat_id": target_id,
+                    "hwnd": int(newly[0].get("hwnd") or 0),
+                }
+
+        log("⚠ 自动弹子窗：点击「独立窗口显示」后 %.1fs 内未检测到新子窗（%s）" % (
+            float(timeout or 6.0), target_chat or target_id))
+        return {"ok": False, "chat": target_chat or target_id, "reason": "popout_timeout"}
+    finally:
+        restore_cursor(old_cursor)
+
+
+def ensure_popout_windows(
+    targets,
+    *,
+    cfg=None,
+    gui=None,
+    uia=None,
+    log=None,
+    check_idle=True,
+    idle_max_wait_sec=12.0,
+    park=True,
+    blocked_fn=None,
+    sleep=time.sleep,
+    enum_fn=None,
+    fullscreen_fn=None,
+    idle_wait_fn=None,
+    popout_one_fn=None,
+    park_one_fn=None,
+    park_all_fn=None,
+    snapshot_fn=None,
+    restore_fn=None,
+    reveal_fn=None,
+    find_main_fn=None,
+):
+    """批量检查并弹出缺失的独立聊天子窗，全程防打断、弹完泊车副屏并无痕还原主窗。"""
+    log = log or _noop
+    cfg = cfg if isinstance(cfg, dict) else {}
+    if not cfg.get("优先独立子窗", True):
+        return {
+            "ok": True, "skipped": True, "reason": "popout_disabled",
+            "opened": [], "already": [], "failed": [], "blocked": [], "defer": False,
+        }
+
+    enum_windows = enum_fn or enum_popout_windows
+    existing = enum_windows(log)
+    plan = plan_missing_popouts(targets, existing, blocked_fn=blocked_fn)
+    if not plan["missing"]:
+        return {
+            "ok": True, "skipped": True, "reason": "all_ready",
+            "opened": [], "already": plan["already"], "failed": [],
+            "blocked": plan["blocked"], "defer": False,
+        }
+
+    if check_idle:
+        if cfg.get("全屏护航", True):
+            fs_check = fullscreen_fn or detect_fullscreen_app
+            try:
+                is_fs, fs_info = fs_check(log)
+            except Exception:
+                is_fs, fs_info = False, ""
+            if is_fs:
+                return {
+                    "ok": False, "defer": True, "defer_kind": "fullscreen",
+                    "说": "检测到前台全屏应用（%s），延后自动弹出子窗" % (fs_info or "fullscreen"),
+                    "opened": [], "already": plan["already"], "failed": [], "blocked": plan["blocked"],
+                }
+        if cfg.get("用户活跃避让", True):
+            idle_wait = idle_wait_fn or wait_for_user_idle_strict
+            try:
+                threshold = max(0, int(cfg.get("打字保护毫秒", 4000)))
+            except Exception:
+                threshold = 4000
+            _waited, is_idle = idle_wait(
+                cfg=cfg, log=log, threshold_ms=threshold,
+                max_wait_sec=max(0.0, float(idle_max_wait_sec or 0.0)),
+            )
+            if not is_idle:
+                return {
+                    "ok": False, "defer": True, "defer_kind": "typing",
+                    "说": "主人正在打字/操作电脑，延后自动弹出子窗",
+                    "opened": [], "already": plan["already"], "failed": [], "blocked": plan["blocked"],
+                }
+
+    snap_fn = snapshot_fn or snapshot_window
+    rest_fn = restore_fn or _restore_main_window_after_popout
+    rev_fn = reveal_fn or _reveal_hidden_main_window
+    find_main = find_main_fn or find_main_window
+    do_one = popout_one_fn or popout_chat_window
+    do_park_one = park_one_fn or park_window_to_monitor
+    do_park_all = park_all_fn or park_popout_windows
+
+    snap = snap_fn(log)
+    old_cursor = remember_cursor()
+    opened = []
+    failed = []
+
+    try:
+        main_hwnd = (snap or {}).get("hwnd") or find_main(log)
+        if main_hwnd:
+            if not (snap or {}).get("visible", True):
+                rev_fn(main_hwnd, log)
+            elif (snap or {}).get("iconic"):
+                _show_no_activate(main_hwnd, log)
+
+        for item in plan["missing"]:
+            res = do_one(
+                item["chat"],
+                chat_id=item["chat_id"],
+                aliases=item["aliases"],
+                gui=gui,
+                uia=uia,
+                log=log,
+                sleep=sleep,
+                enum_fn=enum_windows,
+            ) or {}
+            if res.get("ok"):
+                entry = {
+                    "chat": item["chat"],
+                    "chat_id": item["chat_id"],
+                    "hwnd": int(res.get("hwnd") or 0),
+                    "already": bool(res.get("already")),
+                }
+                opened.append(entry)
+                if park and entry["hwnd"] and cfg.get("副屏常驻", True):
+                    # 刚弹出的子窗可能暂时处在前台，传 fg_hwnd=None 立即无焦点泊去虚拟/副屏
+                    try:
+                        do_park_one(
+                            entry["hwnd"],
+                            cfg=cfg,
+                            slot_index=len(plan["already"]) + len(opened) - 1,
+                            is_main=False,
+                            fg_hwnd=None,
+                            log=log,
+                        )
+                    except Exception:
+                        pass
+            else:
+                failed.append({
+                    "chat": item["chat"],
+                    "chat_id": item["chat_id"],
+                    "reason": str(res.get("reason") or "unknown"),
+                })
+
+        if park and opened and cfg.get("副屏常驻", True):
+            try:
+                do_park_all(cfg, log)
+            except Exception:
+                pass
+    finally:
+        try:
+            rest_fn(snap, cfg=cfg, log=log)
+        except Exception:
+            pass
+        restore_cursor(old_cursor)
+
+    return {
+        "ok": len(failed) == 0 or len(opened) > 0,
+        "skipped": False,
+        "opened": opened,
+        "already": plan["already"],
+        "failed": failed,
+        "blocked": plan["blocked"],
+        "defer": False,
+    }

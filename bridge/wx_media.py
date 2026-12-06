@@ -58,6 +58,9 @@ __all__ = [
     "transcribe_voice",
     "ANIMATED_GIF_MAX_BYTES",
     "is_animated_gif",
+    "is_animated_webp",
+    "is_static_meme_candidate",
+    "convert_to_wechat_sticker_gif",
     "prepare_image_for_paste",
     "clipboard_text_guard",
 ]
@@ -2125,6 +2128,7 @@ def _validate_image_path(path):
 
 
 ANIMATED_GIF_MAX_BYTES = 10 * 1024 * 1024
+STICKER_GIF_CACHE_LIMIT = 400
 
 
 def is_animated_gif(path, max_bytes=None):
@@ -2154,20 +2158,340 @@ def is_animated_gif(path, max_bytes=None):
         return False
 
 
-def prepare_image_for_paste(path):
-    """发图前预处理：保留可直发动画 GIF，易白板静态图转 RGB PNG，正常 RGB PNG/JPEG 原样用。
+def is_animated_webp(path, max_bytes=None):
+    """纯判断：path 是否为多帧动画 WebP。"""
+    ok, p, _why = _validate_image_path(path)
+    if not ok:
+        return False
+    try:
+        limit = int(ANIMATED_GIF_MAX_BYTES if max_bytes is None else max_bytes)
+        if limit <= 0 or os.path.getsize(p) > limit:
+            return False
+    except (OSError, TypeError, ValueError):
+        return False
+    try:
+        from PIL import Image
+    except Exception:
+        return False
+    try:
+        with Image.open(p) as im:
+            fmt = str(getattr(im, "format", "") or "").upper()
+            if fmt != "WEBP":
+                return False
+            if bool(getattr(im, "is_animated", False)):
+                return True
+            return int(getattr(im, "n_frames", 1) or 1) > 1
+    except Exception:
+        return False
 
-    返回 `(要发送的路径, 需要清理的临时文件或 None)`。
-    - 多帧动画 GIF（未超过 ``ANIMATED_GIF_MAX_BYTES``）：保留全部动画帧，
-      供剪贴板 ``CF_HDROP`` 路线作为微信原生「动画表情」直发；若文件本身
-      缺少 ``.gif`` 后缀，则复制为临时 ``.gif``（微信依赖扩展名识别动图）。
-    - webp / RGBA / LA / P / 超限或非 GIF 动图：取第 1 帧并按前景亮度智能
-      铺白/深灰底转为临时 RGB PNG，防止粘贴位图变白板。
-    - 普通 RGB PNG / JPEG 不重编码，避免拖慢发送。
+
+def is_static_meme_candidate(path, max_bytes=2 * 1024 * 1024):
+    """判断普通微信图片（type=图片）是否符合静态表情包/梗图特征（排除长截图与大照片）。"""
+    ok, p, _why = _validate_image_path(path)
+    if not ok:
+        return False
+    try:
+        size = os.path.getsize(p)
+        if size <= 0 or size > int(max_bytes):
+            return False
+    except (OSError, TypeError, ValueError):
+        return False
+    try:
+        from PIL import Image
+    except Exception:
+        return False
+    try:
+        with Image.open(p) as im:
+            w, h = im.size
+            if w < 48 or h < 48 or w > 1280 or h > 1280:
+                return False
+            ratio = float(w) / float(h)
+            return 0.4 <= ratio <= 2.5
+    except Exception:
+        return False
+
+
+def _rgba_to_gif_frame(im):
+    """把单帧 PIL Image 转为带高质量自适应调色板的 P 模式帧，保留透明通道。"""
+    from PIL import Image
+
+    rgba = im.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    alpha_extrema = alpha.getextrema()
+    has_trans = bool(alpha_extrema and alpha_extrema[0] < 128)
+    dither_cls = getattr(Image, "Dither", Image)
+    dither_fs = getattr(dither_cls, "FLOYDSTEINBERG", 3)
+    quant_cls = getattr(Image, "Quantize", Image)
+    mediancut = getattr(quant_cls, "MEDIANCUT", 0)
+
+    if has_trans:
+        rgb = rgba.convert("RGB")
+        try:
+            pal = rgb.quantize(colors=255, method=mediancut, dither=dither_fs)
+        except Exception:
+            pal = rgb.convert("P", palette=getattr(getattr(Image, "Palette", Image), "ADAPTIVE", 1), colors=255)
+        mask = Image.eval(alpha, lambda a: 255 if a < 128 else 0)
+        pal.paste(255, mask)
+        return pal, 255
+
+    rgb = rgba.convert("RGB")
+    try:
+        pal = rgb.quantize(colors=256, method=mediancut, dither=dither_fs)
+    except Exception:
+        pal = rgb.convert("P", palette=getattr(getattr(Image, "Palette", Image), "ADAPTIVE", 1), colors=256)
+    return pal, None
+
+
+def _prune_gif_cache(cache_dir, limit=STICKER_GIF_CACHE_LIMIT):
+    """控制 GIF 缓存目录文件数量，超出上限时淘汰最旧的条目。"""
+    try:
+        entries = []
+        for fn in os.listdir(cache_dir):
+            if not fn.lower().endswith(".gif"):
+                continue
+            fp = os.path.join(cache_dir, fn)
+            try:
+                st = os.stat(fp)
+                entries.append((st.st_mtime, fp))
+            except OSError:
+                pass
+        if len(entries) <= int(limit):
+            return
+        entries.sort(key=lambda x: x[0])
+        for _mt, fp in entries[: len(entries) - int(limit) + 32]:
+            try:
+                os.unlink(fp)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def convert_to_wechat_sticker_gif(
+    path,
+    cache_dir=None,
+    max_side=320,
+    dual_frame=True,
+    max_bytes=None,
+):
+    """将图片按需转为可供微信 4.2 CF_HDROP 发成原生表情气泡的标准 GIF（带哈希缓存）。
+
+    返回 ``(gif_path, temp_to_cleanup_or_None)``；失败返回 ``(None, None)``。
+    - 多帧动画 GIF（未超限）：原样返回，不重编码；
+    - 多帧动画 WebP：逐帧转为动画 GIF（保留透明与帧间隔）；
+    - 静态 PNG/JPG/WebP/单帧 GIF：等比缩放到 ``<= max_side``，用自适应 256 色调色板保留透明底；
+      ``dual_frame=True`` 时写 2 帧同画面（``duration=[1000, 1000], loop=1, optimize=False``），
+      肉眼完全静止但可 100% 触发 PC 微信原生表情气泡。
     """
     ok, p, _why = _validate_image_path(path)
     if not ok:
         return None, None
+    limit = int(ANIMATED_GIF_MAX_BYTES if max_bytes is None else max_bytes)
+    try:
+        from PIL import Image
+    except Exception:
+        return None, None
+
+    try:
+        with Image.open(p) as im:
+            fmt = str(getattr(im, "format", "") or "").upper()
+            n_frames = int(getattr(im, "n_frames", 1) or 1)
+            animated = bool(getattr(im, "is_animated", False)) or n_frames > 1
+            if fmt == "GIF" and animated:
+                if 0 < os.path.getsize(p) <= limit:
+                    if os.path.splitext(p)[1].lower() == ".gif":
+                        return p, None
+                    fd, tmp = tempfile.mkstemp(suffix=".gif", prefix="wxbridge_anim_")
+                    os.close(fd)
+                    shutil.copyfile(p, tmp)
+                    return tmp, tmp
+
+            # 缓存命中直接返回，避免重复编码
+            side = max(64, min(640, int(max_side or 320)))
+            tag = "anim" if (fmt == "WEBP" and animated) else ("d2" if dual_frame else "d1")
+            target_path = None
+            is_temp = False
+            if cache_dir:
+                try:
+                    os.makedirs(cache_dir, exist_ok=True)
+                    h = hashlib.sha256()
+                    with open(p, "rb") as rf:
+                        for chunk in iter(lambda: rf.read(65536), b""):
+                            h.update(chunk)
+                    digest = h.hexdigest()[:16]
+                    target_path = os.path.join(cache_dir, f"{digest}_{tag}_{side}.gif")
+                    if os.path.isfile(target_path) and 0 < os.path.getsize(target_path) <= limit:
+                        return target_path, None
+                except Exception:
+                    target_path = None
+
+            if not target_path:
+                fd, target_path = tempfile.mkstemp(suffix=".gif", prefix="wxbridge_stgif_")
+                os.close(fd)
+                is_temp = True
+
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", getattr(Image, "LANCZOS", 1))
+
+            def _fit(img_obj):
+                w, h_px = img_obj.size
+                if max(w, h_px) <= side:
+                    return img_obj
+                scale = float(side) / float(max(w, h_px))
+                nw = max(1, int(round(w * scale)))
+                nh = max(1, int(round(h_px * scale)))
+                return img_obj.resize((nw, nh), resample)
+
+            tmp_write = target_path if is_temp else f"{target_path}.{uuid.uuid4().hex[:6]}.tmp"
+            try:
+                if fmt == "WEBP" and animated:
+                    frames = []
+                    durations = []
+                    trans_idx = None
+                    step = max(1, n_frames // 60) if n_frames > 60 else 1
+                    for idx in range(0, n_frames, step):
+                        try:
+                            im.seek(idx)
+                            frame_img = _fit(im.convert("RGBA"))
+                            pf, ti = _rgba_to_gif_frame(frame_img)
+                            frames.append(pf)
+                            if ti is not None:
+                                trans_idx = ti
+                            dur = int(im.info.get("duration", 80) or 80) * step
+                            durations.append(max(20, min(5000, dur)))
+                        except Exception:
+                            break
+                    if not frames:
+                        raise ValueError("动画 WebP 无可用帧")
+                    save_kw = {
+                        "format": "GIF",
+                        "save_all": True,
+                        "append_images": frames[1:],
+                        "duration": durations if len(durations) == len(frames) else 80,
+                        "loop": int(im.info.get("loop", 0) or 0),
+                        "disposal": 2 if trans_idx is not None else 0,
+                    }
+                    if trans_idx is not None:
+                        save_kw["transparency"] = trans_idx
+                    frames[0].save(tmp_write, **save_kw)
+                else:
+                    if animated:
+                        try:
+                            im.seek(0)
+                        except Exception:
+                            pass
+                    im.load()
+                    fitted = _fit(im)
+                    pf, trans_idx = _rgba_to_gif_frame(fitted)
+                    if dual_frame:
+                        pf2 = pf.copy()
+                        w_f, h_f = pf2.size
+                        if w_f > 0 and h_f > 0:
+                            # Pillow 遇到两帧像素完全一致时会跳过写第 2 帧；
+                            # 在右下角 1 像素（或首个不透明像素）切到极近的备用调色板索引，
+                            # 肉眼完全静止无感，但确保写出实打实 n_frames == 2 的双帧 GIF。
+                            pal_data = list(pf2.getpalette() or [])
+                            if len(pal_data) < 768:
+                                pal_data.extend([0] * (768 - len(pal_data)))
+                            px_x, px_y = w_f - 1, h_f - 1
+                            orig_idx = int(pf2.getpixel((px_x, px_y)))
+                            if trans_idx is not None and orig_idx == trans_idx:
+                                # 透明图优先挑一个不透明像素微调，绝不在透明背景角落留点
+                                cx, cy = w_f // 2, h_f // 2
+                                if int(pf2.getpixel((cx, cy))) != trans_idx:
+                                    px_x, px_y = cx, cy
+                                    orig_idx = int(pf2.getpixel((cx, cy)))
+                                else:
+                                    for yy in range(0, h_f, max(1, h_f // 16)):
+                                        found_px = False
+                                        for xx in range(0, w_f, max(1, w_f // 16)):
+                                            if int(pf2.getpixel((xx, yy))) != trans_idx:
+                                                px_x, px_y = xx, yy
+                                                orig_idx = int(pf2.getpixel((xx, yy)))
+                                                found_px = True
+                                                break
+                                        if found_px:
+                                            break
+                            alt_idx = 254 if trans_idx == 255 else 255
+                            if alt_idx == orig_idx:
+                                alt_idx = 253 if trans_idx == 255 else 254
+                            r0 = pal_data[orig_idx * 3]
+                            g0 = pal_data[orig_idx * 3 + 1]
+                            b0 = pal_data[orig_idx * 3 + 2]
+                            pal_data[alt_idx * 3] = r0 ^ 1
+                            pal_data[alt_idx * 3 + 1] = g0
+                            pal_data[alt_idx * 3 + 2] = b0
+                            pf2.putpalette(pal_data[:768])
+                            pf2.putpixel((px_x, px_y), alt_idx)
+                        save_kw = {
+                            "format": "GIF",
+                            "save_all": True,
+                            "append_images": [pf2],
+                            "duration": [1000, 1000],
+                            "loop": 1,
+                            "optimize": False,
+                            "disposal": 2 if trans_idx is not None else 0,
+                        }
+                        if trans_idx is not None:
+                            save_kw["transparency"] = trans_idx
+                        pf.save(tmp_write, **save_kw)
+                    else:
+                        save_kw = {"format": "GIF"}
+                        if trans_idx is not None:
+                            save_kw["transparency"] = trans_idx
+                            save_kw["disposal"] = 2
+                        pf.save(tmp_write, **save_kw)
+
+                if not os.path.isfile(tmp_write) or os.path.getsize(tmp_write) <= 0:
+                    raise OSError("生成的 GIF 为空")
+                if os.path.getsize(tmp_write) > limit:
+                    raise OSError("生成的 GIF 超出体积上限")
+                if tmp_write != target_path:
+                    os.replace(tmp_write, target_path)
+                    _prune_gif_cache(cache_dir)
+                return target_path, (target_path if is_temp else None)
+            except Exception:
+                try:
+                    if os.path.isfile(tmp_write):
+                        os.unlink(tmp_write)
+                except OSError:
+                    pass
+                if is_temp:
+                    try:
+                        if os.path.isfile(target_path):
+                            os.unlink(target_path)
+                    except OSError:
+                        pass
+                return None, None
+    except Exception:
+        return None, None
+
+
+def prepare_image_for_paste(path, as_sticker=False, dual_frame=True, cache_dir=None):
+    """发图前预处理：保留可直发动画 GIF，按需将表情包转标准 GIF，易白板静态图转 RGB PNG。
+
+    返回 `(要发送的路径, 需要清理的临时文件或 None)`。
+    - ``as_sticker=True`` 时：走 ``convert_to_wechat_sticker_gif`` 转为可供微信 4.2
+      ``CF_HDROP`` 直发成原生表情气泡的标准 ``.gif``（原图库不动，带哈希缓存）；
+      转换失败自动回落原有防白板 PNG 路线。
+    - 多帧动画 GIF（未超过 ``ANIMATED_GIF_MAX_BYTES``）：保留全部动画帧直发；
+    - 多帧动画 WebP：自动转为动画 GIF 走原生动图直发；
+    - 其它静态图 / 超限图：转 RGB PNG 防止粘贴位图变白板。
+    """
+    ok, p, _why = _validate_image_path(path)
+    if not ok:
+        return None, None
+    if as_sticker:
+        gif_p, gif_tmp = convert_to_wechat_sticker_gif(
+            p, cache_dir=cache_dir, dual_frame=dual_frame,
+        )
+        if gif_p:
+            return gif_p, gif_tmp
+    elif is_animated_webp(p):
+        gif_p, gif_tmp = convert_to_wechat_sticker_gif(
+            p, cache_dir=cache_dir, dual_frame=dual_frame,
+        )
+        if gif_p:
+            return gif_p, gif_tmp
     try:
         from PIL import Image
     except Exception:

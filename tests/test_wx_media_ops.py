@@ -4772,10 +4772,10 @@ def test_put_file_hdrop_payload_structure():
 
 
 def test_bridge_sent_image_types_include_animated_emoji():
-    bridge_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bridge", "wechat_bridge.py")
+    bridge_path = os.path.join(BRIDGE, "wechat_bridge.py") if "BRIDGE" in globals() else os.path.join(os.path.dirname(os.path.dirname(__file__)), "bridge", "wechat_bridge.py")
     src = open(bridge_path, "r", encoding="utf-8").read()
     assert '_SENT_IMAGE_TYPES = ("图片", "动画表情")' in src
-    assert "return put_image_for_paste(path, log)" in src
+    assert "return put_image_for_paste(path, log" in src
     # 确认四处落库确认与引用登记均已切至 _SENT_IMAGE_TYPES
     assert src.count("in _SENT_IMAGE_TYPES") >= 4
     assert src.count("not in _SENT_IMAGE_TYPES") >= 1
@@ -5082,6 +5082,304 @@ def test_wx_window_pure_bg_mention_matching_and_fallback():
     assert posts_b == ["李四，到点啦"]
 
 
+def test_convert_static_png_to_sticker_gif_dual_and_single_frame_with_cache():
+    """静态透明 PNG 按需转标准 GIF：双帧模式 n_frames==2、保留透明、命中哈希缓存，单帧模式 n_frames==1。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "whale_alpha.png")
+        cache_dir = os.path.join(td, "gif-cache")
+        img = Image.new("RGBA", (420, 420), (0, 0, 0, 0))
+        for x in range(100, 320):
+            for y in range(100, 320):
+                img.putpixel((x, y), (40, 140, 230, 255))
+        img.save(src, format="PNG")
+
+        out1, tmp1 = wx_media.prepare_image_for_paste(
+            src, as_sticker=True, dual_frame=True, cache_dir=cache_dir,
+        )
+        assert out1 and out1.lower().endswith(".gif")
+        assert tmp1 is None  # 缓存文件不作为临时文件误删
+        with Image.open(out1) as g:
+            assert g.format == "GIF"
+            assert int(getattr(g, "n_frames", 1)) == 2
+            assert max(g.size) <= 320
+            assert "transparency" in g.info
+
+        # 第二次转换直接命中缓存（路径与 mtime 不变）
+        mt1 = os.path.getmtime(out1)
+        out2, tmp2 = wx_media.prepare_image_for_paste(
+            src, as_sticker=True, dual_frame=True, cache_dir=cache_dir,
+        )
+        assert out2 == out1 and tmp2 is None
+        assert os.path.getmtime(out2) == mt1
+
+        # 单帧模式生成 n_frames == 1
+        out_single, tmp_single = wx_media.prepare_image_for_paste(
+            src, as_sticker=True, dual_frame=False, cache_dir=cache_dir,
+        )
+        assert out_single and out_single != out1 and tmp_single is None
+        with Image.open(out_single) as g1:
+            assert g1.format == "GIF"
+            assert int(getattr(g1, "n_frames", 1)) == 1
+
+
+def test_convert_animated_webp_to_gif_preserves_animation():
+    """多帧动画 WebP 无论是普通发图还是表情包发图，均自动转成多帧动画 GIF。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "anim.webp")
+        f1 = Image.new("RGBA", (120, 120), (255, 60, 60, 255))
+        f2 = Image.new("RGBA", (120, 120), (60, 200, 90, 255))
+        try:
+            f1.save(src, format="WEBP", save_all=True, append_images=[f2], duration=120, loop=0)
+        except Exception:
+            return
+        assert wx_media.is_animated_webp(src) is True
+        out, tmp = wx_media.prepare_image_for_paste(src, as_sticker=False)
+        try:
+            assert out and out.lower().endswith(".gif")
+            assert wx_media.is_animated_gif(out) is True
+        finally:
+            if tmp and os.path.isfile(tmp):
+                os.unlink(tmp)
+
+
+def test_is_static_meme_candidate_filters_long_screenshots_and_allows_memes():
+    """静态梗图判断：放行方图/短图，过滤长截图和超大分辨率照片。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    with tempfile.TemporaryDirectory() as td:
+        meme_p = os.path.join(td, "meme.png")
+        Image.new("RGB", (360, 320), (200, 180, 160)).save(meme_p, format="PNG")
+        assert wx_media.is_static_meme_candidate(meme_p) is True
+
+        long_shot = os.path.join(td, "long.png")
+        Image.new("RGB", (400, 1200), (255, 255, 255)).save(long_shot, format="PNG")
+        assert wx_media.is_static_meme_candidate(long_shot) is False
+
+        big_photo = os.path.join(td, "big.jpg")
+        Image.new("RGB", (2000, 1500), (100, 100, 100)).save(big_photo, format="JPEG")
+        assert wx_media.is_static_meme_candidate(big_photo) is False
+
+
+def test_put_image_for_paste_allows_static_gif_when_as_sticker():
+    """单帧 GIF：allow_static_gif=False 回落 CF_DIB；allow_static_gif=True 走 CF_HDROP 原生表情气泡。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "single.gif")
+        Image.new("RGB", (120, 120), (30, 150, 220)).save(p, format="GIF")
+        assert wx_media.is_animated_gif(p) is False
+
+        calls = []
+        with mock.patch.object(wx_window, "put_file_hdrop", lambda path, log=None: (calls.append(("hdrop", path)), True)[1]), \
+                mock.patch.object(wx_window, "put_image_dib", lambda path, log=None: (calls.append(("dib", path)), True)[1]):
+            assert wx_window.put_image_for_paste(p, allow_static_gif=False) is True
+            assert wx_window.put_image_for_paste(p, allow_static_gif=True) is True
+        assert calls == [("dib", p), ("hdrop", p)]
+
+
+def test_bg_clear_edit_box_never_sends_esc_to_chat_window():
+    """回归防线：_bg_clear_edit_box 绝不能向独立子窗句柄发 VK_ESCAPE(0x1B)，否则会关掉微信子窗。"""
+    import types
+
+    posted = []
+
+    class FakeUser32:
+        def IsWindow(self, h):
+            return h == 7777
+
+        def IsWindowVisible(self, h):
+            return h == 7777
+
+        def PostMessageW(self, hwnd, msg, wp, lp):
+            posted.append((hwnd, msg, wp))
+            return 1
+
+    class FakeVP:
+        def __init__(self):
+            self.val = "@大酱法师"
+
+        def SetValue(self, v):
+            self.val = v
+
+    class FakeEdit:
+        def __init__(self):
+            self.vp = FakeVP()
+
+        def GetValuePattern(self):
+            return self.vp
+
+    edit = FakeEdit()
+    fake_ctypes = types.SimpleNamespace(windll=types.SimpleNamespace(user32=FakeUser32()))
+    with mock.patch.dict(sys.modules, {"ctypes": fake_ctypes}), \
+            mock.patch.object(wx_window, "read_control_value", lambda _e: edit.vp.val):
+        # 1) 无浮层时：绝不对子窗 9999 发任何 0x1B
+        ok1 = wx_window._bg_clear_edit_box(9999, edit, sleep=lambda _s: None)
+        assert ok1 is True
+        assert all(not (h == 9999 and wp == 0x1B) for (h, _m, wp) in posted)
+        assert edit.vp.val == ""
+
+        # 2) 传入存活浮层 7777 时：只对浮层 7777 发 0x1B，绝不对子窗 9999 发 0x1B
+        posted.clear()
+        edit.vp.val = "@test"
+        ok2 = wx_window._bg_clear_edit_box(9999, edit, sleep=lambda _s: None, popup_hwnds=[7777])
+        assert ok2 is True
+        assert any(h == 7777 and wp == 0x1B for (h, _m, wp) in posted)
+        assert all(not (h == 9999 and wp == 0x1B) for (h, _m, wp) in posted)
+
+
+def test_main_window_image_send_allows_recent_self_input_grace():
+    """回归防线：主窗发图前复检必须允许 _可动键盘(允许自身=True)，防止 open_chat 重置 idle 后自锁。"""
+    bridge_path = os.path.join(BRIDGE, "wechat_bridge.py")
+    src = open(bridge_path, "r", encoding="utf-8").read()
+    assert "not (_用户已停手() or _可动键盘(允许自身=True))" in src
+    # 回归防线：send_one 查群名片映射必须用 chat_id(@chatroom) 而非中文群名 chat
+    assert "card_map = 群名片映射(room_key)" in src
+    assert "card_map = 群名片映射(chat)" not in src
+
+
+def test_plan_missing_popouts_dedup_already_and_blocked():
+    existing = [
+        {"hwnd": 1001, "title": "示例群A", "automation_id": "ChatSingleWindow100@chatroom"},
+    ]
+    targets = [
+        {"chat": "示例群A", "chat_id": "100@chatroom", "aliases": []},
+        {"chat": "示例群A重复", "chat_id": "100@chatroom", "aliases": []},
+        {"chat": "示例群B", "chat_id": "200@chatroom", "aliases": ["别名B"]},
+        {"chat": "文件传输助手", "chat_id": "filehelper", "aliases": []},
+    ]
+    plan = wx_window.plan_missing_popouts(
+        targets,
+        existing,
+        blocked_fn=lambda c, cid: cid == "filehelper" or c == "文件传输助手",
+    )
+    assert [x["chat"] for x in plan["already"]] == ["示例群A"]
+    assert plan["already"][0]["hwnd"] == 1001
+    assert [x["chat"] for x in plan["missing"]] == ["示例群B"]
+    assert [x["chat"] for x in plan["blocked"]] == ["文件传输助手"]
+
+
+def test_session_item_match_and_click_geometry():
+    assert wx_window.is_session_item_match("session_item_示例群B", "", "示例群B") is True
+    assert wx_window.is_session_item_match("MainView.session_list.session_item_示例群B", "", "示例群B") is True
+    assert wx_window.is_session_item_match("", "示例群B 03:20\n最新一条消息", "示例群B") is True
+    assert wx_window.is_session_item_match("", "示例群B2 03:20\n消息", "示例群B") is False
+    assert wx_window.is_session_item_match("", "示例群B2", "示例群B") is False
+    assert wx_window.is_session_item_match("", "备注名\n内容", "原名", aliases=["备注名"]) is True
+
+    cont = (100, 100, 360, 700)
+    assert wx_window.is_rect_visible_in_container((100, 120, 360, 180), cont) is True
+    assert wx_window.is_rect_visible_in_container((100, 710, 360, 770), cont) is False
+    pt = wx_window.compute_session_row_click_point((100, 120, 360, 180), cont)
+    assert pt == (256, 150)  # x=100+260*0.6=256（消息预览区，避开头像）
+
+
+def test_pick_popout_menu_item():
+    assert wx_window.pick_popout_menu_item(["置顶", "消息免打扰", "独立窗口显示", "删除"]) == 2
+    assert wx_window.pick_popout_menu_item(["Pin", "在独立窗口中打开"]) == 1
+    assert wx_window.pick_popout_menu_item(["关闭独立窗口", "标为未读"]) == -1
+    assert wx_window.pick_popout_menu_item(["Pop Out"]) == 0
+
+
+def test_ensure_popout_windows_skip_defer_open_park_and_restore():
+    # 1) 全已打开：0 窗口操作直接跳过
+    snap_called = []
+    res_skip = wx_window.ensure_popout_windows(
+        [{"chat": "示例群A", "chat_id": "100@chatroom"}],
+        cfg={"优先独立子窗": True, "副屏常驻": True},
+        enum_fn=lambda _l=None: [{"hwnd": 1001, "title": "示例群A", "automation_id": "ChatSingleWindow100@chatroom"}],
+        snapshot_fn=lambda _l=None: (snap_called.append(1), {})[1],
+    )
+    assert res_skip["ok"] is True and res_skip["skipped"] is True
+    assert snap_called == []
+
+    # 2) 全屏护航：直接 defer，不碰主窗
+    res_fs = wx_window.ensure_popout_windows(
+        [{"chat": "示例群B", "chat_id": "200@chatroom"}],
+        cfg={"优先独立子窗": True, "全屏护航": True},
+        enum_fn=lambda _l=None: [],
+        fullscreen_fn=lambda _l=None: (True, "game.exe"),
+        snapshot_fn=lambda _l=None: (snap_called.append(1), {})[1],
+    )
+    assert res_fs["ok"] is False and res_fs["defer"] is True and res_fs["defer_kind"] == "fullscreen"
+    assert snap_called == []
+
+    # 3) 打字活跃：直接 defer
+    res_typing = wx_window.ensure_popout_windows(
+        [{"chat": "示例群B", "chat_id": "200@chatroom"}],
+        cfg={"优先独立子窗": True, "全屏护航": False, "用户活跃避让": True},
+        enum_fn=lambda _l=None: [],
+        idle_wait_fn=lambda **_k: (12.0, False),
+    )
+    assert res_typing["ok"] is False and res_typing["defer"] is True and res_typing["defer_kind"] == "typing"
+
+    # 4) 隐藏主窗亮出 → 逐个弹出 → 立刻无焦点泊副屏 → 必还原主窗
+    events = []
+
+    def fake_popout(chat, **_k):
+        events.append(("popout", chat))
+        if chat == "示例群B":
+            return {"ok": True, "hwnd": 2002, "already": False}
+        return {"ok": False, "reason": "session_item_not_found"}
+
+    res_ok = wx_window.ensure_popout_windows(
+        [
+            {"chat": "示例群A", "chat_id": "100@chatroom"},
+            {"chat": "示例群B", "chat_id": "200@chatroom"},
+            {"chat": "示例群C", "chat_id": "300@chatroom"},
+        ],
+        cfg={"优先独立子窗": True, "副屏常驻": True, "全屏护航": False, "用户活跃避让": False},
+        enum_fn=lambda _l=None: [{"hwnd": 1001, "title": "示例群A", "automation_id": "ChatSingleWindow100@chatroom"}],
+        snapshot_fn=lambda _l=None: {"hwnd": 9000, "visible": False, "iconic": False, "foreground": 8888},
+        reveal_fn=lambda h, _l=None: events.append(("reveal", h)),
+        popout_one_fn=fake_popout,
+        park_one_fn=lambda h, **k: events.append(("park_one", h, k.get("fg_hwnd"))),
+        park_all_fn=lambda _c, _l=None: events.append(("park_all",)),
+        restore_fn=lambda snap, **_k: events.append(("restore", snap["hwnd"], snap["visible"])),
+        sleep=lambda _s: None,
+    )
+    assert res_ok["ok"] is True
+    assert [x["chat"] for x in res_ok["opened"]] == ["示例群B"]
+    assert [x["chat"] for x in res_ok["failed"]] == ["示例群C"]
+    assert ("reveal", 9000) in events
+    assert ("park_one", 2002, None) in events
+    assert ("park_all",) in events
+    assert events[-1] == ("restore", 9000, False)
+
+
+def test_popout_auto_guard_startup_restart_and_manual_close_safety():
+    guard = wx_ops.PopoutAutoGuard(cooldown_sec=120.0)
+    # 微信未运行不触发
+    assert guard.try_begin(main_pid=None, pids=[], now=100.0) == (False, "no_wechat")
+
+    # 首次启动放行，并发期间互斥
+    assert guard.try_begin(main_pid=5000, pids=[5000, 5001, 5002], now=100.0) == (True, "startup")
+    assert guard.try_begin(main_pid=5000, pids=[5000, 5001], now=105.0) == (False, "in_flight")
+    guard.finish(main_pid=5000, pids=[5000, 5001, 5002], succeeded=True, now=110.0)
+
+    # 同一微信主进程（即使小程序辅助进程增减）：绝不重开（保护主人手动关子窗）
+    assert guard.try_begin(main_pid=5000, pids=[5000, 5099], now=500.0) == (False, "same_wechat_session")
+
+    # 手动指令无视同进程/冷却直接放行
+    assert guard.try_begin(main_pid=5000, pids=[5000, 5099], manual=True, now=505.0) == (True, "manual")
+    guard.finish(main_pid=5000, pids=[5000, 5099], succeeded=True, now=510.0)
+
+    # 微信主进程重启但在冷却期内：先挡住；过冷却后自动触发 wechat_restart
+    assert guard.try_begin(main_pid=6000, pids=[6000, 6001], now=550.0) == (False, "cooldown")
+    assert guard.try_begin(main_pid=6000, pids=[6000, 6001], now=650.0) == (True, "wechat_restart")
+    guard.finish(main_pid=6000, pids=[6000, 6001], succeeded=True, now=655.0)
+    assert guard.try_begin(main_pid=6000, pids=[6000, 6001], now=900.0) == (False, "same_wechat_session")
 
 
 if __name__ == "__main__":

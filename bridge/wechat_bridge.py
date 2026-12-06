@@ -58,12 +58,12 @@ from wx_media import (
     download_media_thumb, parse_video_meta, analyze_local_video,
     is_video_file_card, resolve_bili_short_url,
     parse_system_event, resolve_pat_sender_name, parse_voice_meta, parse_emoji_attrs,
-    sticker_ref_id, append_sticker_ref,
+    sticker_ref_id, append_sticker_ref, is_static_meme_candidate,
     fetch_sticker_bytes, transcribe_voice, prepare_image_for_paste,
     clipboard_text_guard,
 )
 from wx_ops import (
-    HealthTracker, calc_typing_delay, calc_reply_pacing_delay, calc_defer_retry,
+    HealthTracker, PopoutAutoGuard, calc_typing_delay, calc_reply_pacing_delay, calc_defer_retry,
     cleanup_old_files, notify_windows, send_with_defer_retry,
     should_apply_pacing_delay, extract_heartbeat_commands,
     SYSTEM_BLOCK_CHATS, normalize_block_rules, evaluate_block_rule,
@@ -72,14 +72,14 @@ from wx_ops import (
 from wx_window import (
     compose_mentions_fallback_text,
     detect_fullscreen_app, detect_ime_active, draft_has_content,
-    ensure_gui_main_window, enum_popout_windows, find_main_window,
+    ensure_gui_main_window, ensure_popout_windows, enum_popout_windows, find_main_window,
     find_popout_input, fix_window, get_idle_ms,
-    install_cursor_guard_click, park_popout_windows, popout_display_names, read_control_value,
+    install_cursor_guard_click, park_popout_windows, plan_missing_popouts, popout_display_names, read_control_value,
     put_image_dib, put_image_for_paste, restore_window, restrict_to_wechat_processes,
     sanitize_normal_position, send_via_popout_window, set_clipboard_text,
     should_defer_fastpath, snapshot_window, strong_foreground, wait_for_user_idle,
     wait_for_user_idle_strict, watch_minimized, wechat_is_foreground,
-    window_belongs_to_wechat,
+    wechat_pids, window_belongs_to_wechat,
 )
 # 收图后做一次轻量「是否纯白/全透明」体检：微信 4.x 的 wxgf（HEVC）转 JPEG 时
 # 偶尔只解到白色首帧/丢透明层，必须在这里发现并换缩略图档，否则视觉模型只能看到白图。
@@ -390,6 +390,7 @@ CFG = {
     "批自适应": True,
     # 2026-11-30：微信窗口与防抢鼠标。三项都默认开。
     "优先独立子窗": True,
+    "启动自动弹子窗": True,
     "副屏常驻": True,
     "用户活跃避让": True,
     "全屏护航": True,
@@ -523,6 +524,7 @@ def refresh_config():
             "连聊熔断冷却秒": max(0.0, min(3600.0, float(
                 src.get("连聊熔断冷却秒") if src.get("连聊熔断冷却秒") is not None else 300))),
             "优先独立子窗": bool(src.get("优先独立子窗", True)),
+            "启动自动弹子窗": bool(src.get("启动自动弹子窗", True)),
             "副屏常驻": bool(src.get("副屏常驻", True)),
             "用户活跃避让": bool(src.get("用户活跃避让", True)),
             "全屏护航": bool(src.get("全屏护航", True)),
@@ -2615,11 +2617,13 @@ def main():
                 pass
             return None
 
-    def _put_image_dib(path):
-        return put_image_for_paste(path, log)
+    _sticker_gif_cache_dir = os.path.join(WX_TMP_DIR, "gif-stickers")
 
-    def _send_image_dib(gui, path, chat):
-        """发图：动图 GIF 走 CF_HDROP 发原生动画表情，其它图转 CF_DIB 位图 → Ctrl+V → 回车。
+    def _put_image_dib(path, allow_static_gif=False):
+        return put_image_for_paste(path, log, allow_static_gif=allow_static_gif)
+
+    def _send_image_dib(gui, path, chat, allow_static_gif=False):
+        """发图：动图 GIF / 表情包 GIF 走 CF_HDROP 发原生动画表情，其它图转 CF_DIB 位图 → Ctrl+V → 回车。
 
         微信 4.2 实测：
         - 含完整 ``DROPFILES`` + ``Preferred DropEffect`` 的 ``.gif`` 文件粘贴后会直接
@@ -2627,7 +2631,7 @@ def main():
         - 静态图片与超限 GIF 仍走 ``CF_DIB`` 位图防白板通道，并在 ``CF_HDROP`` 异常时
           自动降级回退。
         """
-        if not _put_image_dib(path):
+        if not _put_image_dib(path, allow_static_gif=allow_static_gif):
             return False
 
         box = None
@@ -2654,10 +2658,14 @@ def main():
         if not box:
             log("⚠ 发图时找不到输入框")
             return False
-        # 聚焦/粘贴前最后复检：主人刚开始打字或输入法在组合时放弃这次抢焦点。
-        if not _用户已停手():
+        # 聚焦/粘贴前最后复检：IME 在组合时一律放弃；
+        # 若刚由本桥自己切到微信/发完文字（idle 被自身操作重置，前台仍在微信且 ≤3s），
+        # 通过 _可动键盘(允许自身=True) 放行，避免主窗发图自己把自己锁死。
+        _ime_now, _ = _ime状态()
+        if _ime_now or not (_用户已停手() or _可动键盘(允许自身=True)):
             log("⏸ 发图聚焦前主人仍在打字/输入法组合，放弃抢前台")
             return False
+        _标记自发()
         try:
             gui.focus_input(box)
         except Exception as e:
@@ -2757,8 +2765,17 @@ def main():
             return True
 
     def _独立子窗发送(win_info, text, images, chat, chat_id, allow_focus_fallback=True,
-                  since_self_send_ms=None, mentions=None):
+                  since_self_send_ms=None, mentions=None, as_sticker=False):
         """给 wx_window.send_via_popout_window 注入本程序的查库/剪贴板回调。"""
+        _dual = bool(CFG.get("表情包GIF双帧兼容", True))
+
+        def _prep_img(p):
+            return _prepare_image_for_paste(
+                p, as_sticker=bool(as_sticker), dual_frame=_dual, cache_dir=_sticker_gif_cache_dir,
+            )
+
+        def _put_img(p):
+            return _put_image_dib(p, allow_static_gif=bool(as_sticker))
         def _已发(seg, within=60):
             return _already_sent(seg, chat, within=within)
 
@@ -2789,11 +2806,11 @@ def main():
             split_text=拆条, wait_text_landed=_等落库,
             already_sent=_已发, segment_sent=_段已发过, mark_sent=_记发过,
             on_text_sent=_文字已发, on_image_sent=_图已发,
-            localize_image=_localize_image, prepare_image=_prepare_image_for_paste,
+            localize_image=_localize_image, prepare_image=_prep_img,
             last_image_ts=_图时, has_new_image=_新图,
             clipboard_guard=_clipboard_text_guard,
             set_clipboard=_设置剪贴板文本,
-            put_image_dib_fn=_put_image_dib,
+            put_image_dib_fn=_put_img,
             allow_focus_fallback=allow_focus_fallback,
             since_self_send_ms=since_self_send_ms,
             mentions=mentions,
@@ -3020,6 +3037,8 @@ def main():
         chat = str(item.get("chat") or "").strip()
         chat_id = str(item.get("chatId") or "").strip()
         images = [str(p) for p in (item.get("images") or []) if p]
+        as_sticker = bool(item.get("asSticker")) and bool(CFG.get("表情包转GIF发送", True))
+        dual_frame = bool(CFG.get("表情包GIF双帧兼容", True))
         raw_mentions = item.get("mentions") or []
         if isinstance(raw_mentions, str):
             raw_mentions = [raw_mentions]
@@ -3027,16 +3046,29 @@ def main():
         # 把每个 @ 目标扩展为 [群名片, 备注/昵称] 候选别名组，提高微信 @ 选人框命中率
         mention_specs = []
         if raw_mentions and (item.get("isGroup") or str(chat_id).endswith("@chatroom")):
-            card_map = 群名片映射(chat) or {}
+            room_key = chat_id if str(chat_id).endswith("@chatroom") else chat
+            card_map = 群名片映射(room_key) or {}
             rev_cards = {}
             for card_name, nick in card_map.items():
                 if nick and card_name:
                     rev_cards.setdefault(str(nick).strip(), []).append(str(card_name).strip())
+            # 直接补扫 _名片表，确保无论传昵称还是传群名片都能双向扩充 [群名片, 昵称]
+            room_entries = (_名片表.get(room_key) or {}) if str(room_key).endswith("@chatroom") else {}
             for m_name in raw_mentions:
                 cands = []
                 for cn in rev_cards.get(m_name, []):
                     if cn not in cands:
                         cands.append(cn)
+                for _ent in room_entries.values():
+                    if not isinstance(_ent, dict):
+                        continue
+                    _cn = str(_ent.get("群名片") or "").strip()
+                    _nk = str(_ent.get("昵称") or "").strip()
+                    if m_name in (_cn, _nk):
+                        if _cn and _cn not in cands:
+                            cands.insert(0, _cn)
+                        if _nk and _nk not in cands:
+                            cands.append(_nk)
                 if m_name not in cands:
                     cands.append(m_name)
                 mention_specs.append(cands)
@@ -3251,7 +3283,10 @@ def main():
                 if 窗 is not None:
                     log("⚡ 独立子窗直发（跳过主窗切会话）：%s (%s)" % (chat, 子窗原因))
                     独立前图时 = _last_image_ts(chat)
-                    独立结果 = _独立子窗发送(窗, text, images, chat, chat_id, mentions=mention_specs)
+                    独立结果 = _独立子窗发送(
+                        窗, text, images, chat, chat_id,
+                        mentions=mention_specs, as_sticker=as_sticker,
+                    )
                     if not (独立结果 or {}).get("defer"):
                         _尝试["活跃"] = True
                     if (独立结果 or {}).get("defer"):
@@ -3595,7 +3630,9 @@ def main():
                         if not p:
                             log("⚠ 图拿不到，跳过")
                             continue
-                        p, 预处理 = _prepare_image_for_paste(p)
+                        p, 预处理 = _prepare_image_for_paste(
+                            p, as_sticker=as_sticker, dual_frame=dual_frame, cache_dir=_sticker_gif_cache_dir,
+                        )
                         if not p:
                             continue
                         if 预处理:
@@ -3610,13 +3647,14 @@ def main():
                                 time.sleep(0.2)
                                 gui.open_chat(chat)
                                 time.sleep(0.4)
+                            _标记自发()
                         except Exception as e:
                             log("⚠ 发图前准备窗口失败（继续试）：", repr(e))
                         前图时 = _last_image_ts(chat)
                         try:
                             # 发图走剪贴板：只备份纯文本，发完 0.15 秒还回去。
                             with _clipboard_text_guard():
-                                ok_img = _send_image_dib(gui, p, chat)
+                                ok_img = _send_image_dib(gui, p, chat, allow_static_gif=as_sticker)
                         except Exception as e:
                             log("✗ 发图异常：", repr(e))
                             ok_img = False
@@ -3650,6 +3688,7 @@ def main():
                                 gui2 = get_gui()
                                 gui2.open_chat(chat)
                                 time.sleep(0.5)
+                                _标记自发()
                                 前图时2 = _last_image_ts(chat)
                                 with _clipboard_text_guard():
                                     _send_image_dib(gui2, p, chat)
@@ -4232,23 +4271,32 @@ def main():
         except Exception:
             return ""
 
-    def _表情引用条目(path, raw=""):
-        """把落盘路径变成宿主可校验的短引用元数据（handle/path/md5）。
+    def _表情引用条目(path, raw="", kind="sticker"):
+        """把落盘路径变成宿主可校验的短引用元数据（handle/path/md5/kind）。
 
-        handle 只取 8 位 hex，不含路径信息；宿主仍会用「是否在 stickers 目录内」
+        handle 只取 8 位 hex，不含路径信息；宿主仍会用「是否在允许入站目录内」
         二次校验，模型即使把 handle 乱传也读不到任意文件。
         """
         p = str(path or "").strip()
         if not p:
             return {}
         try:
-            md5 = str(parse_emoji_attrs(raw).get("md5") or "")
+            md5 = str(parse_emoji_attrs(raw).get("md5") or "").strip().lower()
         except Exception:
             md5 = ""
+        if not md5 and os.path.isfile(p):
+            try:
+                h = hashlib.md5()
+                with open(p, "rb") as rf:
+                    for chunk in iter(lambda: rf.read(65536), b""):
+                        h.update(chunk)
+                md5 = h.hexdigest().lower()
+            except Exception:
+                md5 = ""
         handle = sticker_ref_id(md5 or p)
         if not handle:
             return {}
-        return {"handle": handle, "path": p, "md5": md5}
+        return {"handle": handle, "path": p, "md5": md5, "kind": str(kind or "sticker")}
 
     def _保存表情包(raw, msg=None, username=""):
         """表情包落盘：cdnurl/thumburl → 本地 md5 缓存 → MediaDownloader → 明确失败日志。"""
@@ -4937,7 +4985,12 @@ def main():
             if p:
                 图 = [p]
                 if 图片待下 == "表情包":
-                    ref = _表情引用条目(p, raw)
+                    ref = _表情引用条目(p, raw, kind="sticker")
+                    if ref:
+                        表情引用.append(ref)
+                        文 = append_sticker_ref(文, ref["handle"])
+                elif 图片待下 == "图片" and CFG.get("静态梗图可偷", True) and is_static_meme_candidate(p):
+                    ref = _表情引用条目(p, raw, kind="image")
                     if ref:
                         表情引用.append(ref)
                         文 = append_sticker_ref(文, ref["handle"])
@@ -5551,7 +5604,12 @@ def main():
                 if p:
                     图片路径 = [p]
                     if 图片待下 == "表情包":
-                        ref = _表情引用条目(p, raw)
+                        ref = _表情引用条目(p, raw, kind="sticker")
+                        if ref:
+                            表情引用.append(ref)
+                            content = append_sticker_ref(content, ref["handle"])
+                    elif 图片待下 == "图片" and CFG.get("静态梗图可偷", True) and is_static_meme_candidate(p):
+                        ref = _表情引用条目(p, raw, kind="image")
                         if ref:
                             表情引用.append(ref)
                             content = append_sticker_ref(content, ref["handle"])
@@ -5593,6 +5651,183 @@ def main():
         except Exception:
             log("处理消息出错：", traceback.format_exc(limit=2))
 
+    _自动弹子窗守卫 = PopoutAutoGuard(cooldown_sec=120.0)
+    _自动弹子窗停止 = threading.Event()
+
+    def _取微信身份():
+        """返回 (main_pid, pids)：供自动弹子窗区分首次启动与微信主进程真重启。"""
+        pids = wechat_pids(force=True)
+        main_pid = None
+        try:
+            mh = find_main_window(None, pids=pids)
+            if mh:
+                import win32process as _wp
+
+                main_pid = int(_wp.GetWindowThreadProcessId(mh)[1] or 0) or None
+        except Exception:
+            main_pid = None
+        return main_pid, pids
+
+    def _收集自动弹子窗目标():
+        """默认弹出配置.绑定里的全部聊天，附带 chatId 与别名并过滤已屏蔽聊天。"""
+        raw_names = list(CFG.get("绑定名") or [])
+        targets = []
+        for raw in raw_names:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            cid = ""
+            try:
+                u = _chat_username(name)
+                if u and (str(u).endswith("@chatroom") or str(u).startswith(("wxid_", "gh_"))):
+                    cid = str(u)
+            except Exception:
+                cid = ""
+            aliases = _会话别名(name)
+            if cid and cid not in aliases and cid != name:
+                aliases.append(cid)
+            targets.append({"chat": name, "chat_id": cid, "aliases": aliases})
+        return targets
+
+    def _子窗目标是否屏蔽(chat, chat_id=""):
+        try:
+            mode = evaluate_block_rule(
+                CFG.get("屏蔽规则") or [],
+                block_system=bool(CFG.get("屏蔽系统号", True)),
+                chat=chat,
+                chat_id=chat_id,
+                is_group=str(chat_id or "").endswith("@chatroom"),
+            )
+            return mode == "block"
+        except Exception:
+            return False
+
+    def _触发自动弹子窗(reason="startup", manual=False, delay_sec=0.0):
+        """在独立守护线程里检查并弹出缺失的绑定子窗（全程防打断 + 泊进副屏）。"""
+        if not SEND_ENABLED:
+            return False
+        if not CFG.get("优先独立子窗", True):
+            return False
+        if (not manual) and (not CFG.get("启动自动弹子窗", True)):
+            return False
+        if _uia熔断中():
+            return False
+
+        main_pid, pids = _取微信身份()
+        allowed, trigger_tag = _自动弹子窗守卫.try_begin(
+            main_pid=main_pid, pids=pids, manual=manual
+        )
+        if not allowed:
+            return False
+
+        def _worker():
+            final_ok = False
+            try:
+                if delay_sec > 0 and _自动弹子窗停止.wait(float(delay_sec)):
+                    return
+                if not CFG.get("优先独立子窗", True):
+                    final_ok = True
+                    return
+                if (not manual) and (not CFG.get("启动自动弹子窗", True)):
+                    final_ok = True
+                    return
+                targets = _收集自动弹子窗目标()
+                if not targets:
+                    final_ok = True
+                    return
+
+                def _run_once():
+                    # 锁外预检：全齐或正在全屏/打字时不占 send_lock，免得阻塞独立子窗纯后台发送
+                    pre_plan = plan_missing_popouts(
+                        targets, enum_popout_windows(log), blocked_fn=_子窗目标是否屏蔽
+                    )
+                    if not pre_plan["missing"]:
+                        return {
+                            "ok": True, "skipped": True, "opened": [],
+                            "already": pre_plan["already"], "failed": [], "defer": False,
+                        }
+                    if CFG.get("全屏护航", True):
+                        try:
+                            is_fs, fs_info = detect_fullscreen_app(log)
+                        except Exception:
+                            is_fs, fs_info = False, ""
+                        if is_fs:
+                            return {
+                                "ok": False, "defer": True, "defer_kind": "fullscreen",
+                                "说": "检测到前台全屏应用（%s），延后自动弹出子窗" % (fs_info or "fullscreen"),
+                            }
+                    if CFG.get("用户活跃避让", True):
+                        _w, ok_idle = _等用户停手(max_wait_sec=10.0)
+                        if not ok_idle:
+                            return {
+                                "ok": False, "defer": True, "defer_kind": "typing",
+                                "说": "主人正在打字/操作电脑，延后自动弹出子窗",
+                            }
+
+                    with send_lock, _自发尝试() as _尝试:
+                        gui = get_gui()
+                        uia = _取引擎()
+                        res = ensure_popout_windows(
+                            targets,
+                            cfg=CFG,
+                            gui=gui,
+                            uia=uia,
+                            log=log,
+                            check_idle=True,
+                            idle_max_wait_sec=0.0,
+                            park=bool(CFG.get("副屏常驻", True)),
+                            blocked_fn=_子窗目标是否屏蔽,
+                            sleep=_自动弹子窗停止.wait,
+                        )
+                        if not res.get("skipped") and not res.get("defer"):
+                            _尝试["活跃"] = True
+                        try:
+                            health.set_popouts(popout_display_names(enum_popout_windows(log)))
+                        except Exception:
+                            pass
+                        return res
+
+                def _on_defer(attempt, plan, orig):
+                    log("⏸ 自动弹子窗（%s）遇到防打断，第 %d 次延后，%.0f 秒后重试（%s）" % (
+                        trigger_tag, attempt, float(plan.get("delay") or 0.0),
+                        (orig or {}).get("defer_kind") or "typing"))
+
+                res = send_with_defer_retry(
+                    _run_once,
+                    sleep_fn=_自动弹子窗停止.wait,
+                    now_fn=time.time,
+                    reason="typing",
+                    max_wait_sec=300.0,
+                    max_retries=25,
+                    should_stop=_自动弹子窗停止.is_set,
+                    on_defer=_on_defer,
+                ) or {}
+                if res.get("stopped"):
+                    return
+                # 无论部分失败与否，只要本轮不是被停机打断，都标记本微信 PID 已处理，
+                # 避免后台死循环骚扰用户（主人可随时在设置页点「弹出缺失子窗」重跑）。
+                final_ok = not bool(res.get("give_up"))
+                opened = res.get("opened") or []
+                already = res.get("already") or []
+                failed = res.get("failed") or []
+                if opened or failed or manual:
+                    log("🪟 自动弹子窗完成（%s）：新弹 %d｜已有 %d｜未命中 %d%s" % (
+                        trigger_tag, len(opened), len(already), len(failed),
+                        ("（%s）" % "、".join(x.get("chat", "?") for x in opened)) if opened else "",
+                    ))
+            except Exception:
+                log("自动弹子窗异常（不影响主监听）：", traceback.format_exc(limit=2))
+            finally:
+                cur_main_pid, cur_pids = _取微信身份()
+                _自动弹子窗守卫.finish(
+                    main_pid=cur_main_pid or main_pid,
+                    pids=cur_pids or pids,
+                    succeeded=final_ok,
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
     def _运维线程():
         """每 30 秒心跳；异常弹一次通知；启动 5 分钟后每 6 小时清理旧文件。"""
         next_cleanup = time.time() + 300.0
@@ -5615,12 +5850,28 @@ def main():
                     pass
                 hb_resp = http_json("/dsh-wechat-bridge/heartbeat", hb_payload)
                 for _cmd in extract_heartbeat_commands(hb_resp):
-                    if _cmd.get("action") == "repark_popouts":
+                    _act = _cmd.get("action")
+                    if _act == "repark_popouts":
                         try:
                             park_popout_windows(CFG, log)
                             log("已执行宿主指令：重新泊车所有独立子窗到副屏")
                         except Exception as _pe:
                             log("执行重新泊车副屏指令失败：", repr(_pe))
+                    elif _act == "ensure_popouts":
+                        try:
+                            if _触发自动弹子窗(reason="manual", manual=True):
+                                log("已接收宿主指令：后台弹出缺失独立子窗并泊进副屏")
+                            else:
+                                log("跳过宿主指令 ensure_popouts（已在执行或已关闭独立子窗）")
+                        except Exception as _pe:
+                            log("执行弹出缺失子窗指令失败：", repr(_pe))
+            except Exception:
+                pass
+
+            # 微信主进程重启检测：仅在主进程 PID 变更（微信真重启）时自动补弹子窗；
+            # 平时主人手动关子窗时 PID 没变，绝不强行重开。
+            try:
+                _触发自动弹子窗(reason="wechat_restart", manual=False, delay_sec=3.0)
             except Exception:
                 pass
 
@@ -5704,10 +5955,13 @@ def main():
         log("批量自适应：点名→静默 5 秒即发｜热聊 55 秒内最短 14 秒（连聊 2 轮自动降温）｜慢聊 22 秒｜±25% 拟人抖动｜刷屏→静默 12 秒/最长 150 秒｜[不回] 连续 2 批最短×1.5(≤90 秒)")
     else:
         log("批量自适应关：严格使用配置的 最短/静默/最长，不做点名快通道、热聊、刷屏与 [不回] 退避")
-    log("窗口与防抢鼠标：独立子窗直发 %s｜副屏沉底常驻 %s｜用户活跃避让 %s" % (
+    log("窗口与防抢鼠标：独立子窗直发 %s｜启动自动弹子窗 %s｜副屏沉底常驻 %s｜用户活跃避让 %s" % (
         "开" if CFG.get("优先独立子窗", True) else "关",
+        "开" if CFG.get("启动自动弹子窗", True) else "关",
         "开" if CFG.get("副屏常驻", True) else "关",
         "开" if CFG.get("用户活跃避让", True) else "关"))
+    # 启动 6 秒后（待 UIA 预热完成）趁空闲把缺失的已绑定子窗自动弹出并泊进副屏
+    _触发自动弹子窗(reason="startup", manual=False, delay_sec=6.0)
     log("运维：长轮询 %d 秒｜自动清理 %.0f 天｜异常通知 %s｜语音转文字 %s" % (
         int(CFG.get("长轮询秒", 20) or 0), float(CFG.get("自动清理天数", 7) or 0),
         "开" if CFG.get("异常桌面通知", True) else "关",
@@ -5814,6 +6068,7 @@ def main():
         log("收到 Ctrl+C，退出")
     finally:
         _撒娇停止.set()
+        _自动弹子窗停止.set()
         try:
             listener.stop()
         except Exception:

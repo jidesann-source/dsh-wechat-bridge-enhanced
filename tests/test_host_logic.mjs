@@ -7,6 +7,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const 模块地址 = new URL('../lib/host_logic.js', import.meta.url).href
@@ -32,6 +33,16 @@ const {
   buildStickerLearnMeta,
   sanitizeMemeText,
   shouldAllowStickerLearn,
+  parseMultiImageDescriptions,
+  refineStolenCaption,
+  normalizeStolenStickerStore,
+  findStolenByMd5,
+  countStolenToday,
+  recordStickerHeat,
+  upsertStolenSticker,
+  bumpStolenUseCount,
+  removeStolenSticker,
+  summarizeStolenStickers,
   pickMemeNudgeCandidates,
   buildMemeNudgeHint,
   shouldNudgeMeme,
@@ -49,6 +60,11 @@ const {
   formatProfileHint,
   normalizeNickname,
   isReservedNickname,
+  isAbusiveNickname,
+  normalizeNicknameList,
+  resolveSpeakerDisplayName,
+  annotateIncomingSpeakerNames,
+  checkNicknameRateLimit,
   normalizeChatAliases,
   resolveChatByNickname,
   resolveProfileByTarget,
@@ -76,6 +92,8 @@ const {
   normalizeReminderList,
   validateReminderCreate,
   pickDueReminders,
+  resolveMentionTarget,
+  extractLeadingMentionsFromText,
   isAllowedForeignTool,
   buildMediaToolHint,
   shouldAutoRotateSession,
@@ -170,6 +188,7 @@ const 默认配置 = {
   固定窗口: null,
   // 2026-11-30 窗口策略三件套（配合 Python 侧 1+2+3 窗口大改）
   优先独立子窗: true,
+  启动自动弹子窗: true,
   副屏常驻: true,
   用户活跃避让: true,
   价_缓存读: 0.025,
@@ -3326,10 +3345,14 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
   // 切回路由与权限页，验证该 wxid 规则与展示名都同步出现
   tree = clickTab(tree, '路由与权限')
   assert.match(collectText(tree), /张三 \(wxid_demo\)/)
-  // 切回记忆与档案继续测其余子页
+  // 切回记忆与档案继续测其余子页（已下线聊天窗口外号子页，验证人物卡编辑含锁定称呼与别名池）
   tree = clickTab(tree, '记忆与档案')
-  tree = clickTab(tree, '聊天窗口外号')
-  assert.match(collectText(tree), /冰群 → 测试群/)
+  assert.doesNotMatch(collectText(tree), /聊天窗口外号/)
+  const editCardBtn = findButtons(tree).find((b) => collectText(b) === '编辑')
+  assert.ok(editCardBtn, '人物卡应有编辑按钮')
+  editCardBtn.props.onClick()
+  tree = render2(Comp2)
+  assert.match(collectText(tree), /锁定称呼/)
   tree = clickTab(tree, '群日记与大事件')
   assert.match(collectText(tree), /群聊大事件记忆库/)
   assert.match(collectText(tree), /大事件总结时间/)
@@ -4294,6 +4317,409 @@ test('wx_remind 微信轻提醒：时间解析、默认全开放与外人安全�
   assert.equal(normalizeReminderList([stale, ...list], base).length, 4)
   assert.match(formatReminderTime(base + 30 * 60_000, base), /今天 20:30/)
 })
+
+test('偷图全闭环配置归一化：偷图模式 / 热图阈值 / 日上限 / 静态梗图 / 出站转GIF', () => {
+  const def = {
+    偷图模式: 'auto',
+    热图自动偷阈值: 2,
+    偷图每日上限: 10,
+    静态梗图可偷: true,
+    表情包转GIF发送: true,
+    表情包GIF双帧兼容: true,
+  }
+  const c0 = normalizeConfig({}, def)
+  assert.equal(c0.偷图模式, 'auto')
+  assert.equal(c0.热图自动偷阈值, 2)
+  assert.equal(c0.偷图每日上限, 10)
+  assert.equal(c0.静态梗图可偷, true)
+  assert.equal(c0.表情包转GIF发送, true)
+  assert.equal(c0.表情包GIF双帧兼容, true)
+
+  const c1 = normalizeConfig({
+    偷图模式: 'invalid',
+    热图自动偷阈值: 99,
+    偷图每日上限: -5,
+    静态梗图可偷: false,
+    表情包转GIF发送: false,
+    表情包GIF双帧兼容: false,
+  }, def)
+  assert.equal(c1.偷图模式, 'auto')
+  assert.equal(c1.热图自动偷阈值, 10)
+  assert.equal(c1.偷图每日上限, 0)
+  assert.equal(c1.静态梗图可偷, false)
+  assert.equal(c1.表情包转GIF发送, false)
+  assert.equal(c1.表情包GIF双帧兼容, false)
+  assert.equal(normalizeConfig({ 偷图模式: 'manual' }, def).偷图模式, 'manual')
+  assert.equal(normalizeConfig({ 偷图模式: 'off' }, def).偷图模式, 'off')
+})
+
+test('parseMultiImageDescriptions / refineStolenCaption / buildStickerRefHint：防串味、精炼短标题与边聊边偷引导', () => {
+  const split = parseMultiImageDescriptions('第1张：小猫咧嘴笑；第2张：柴犬翻白眼', 2)
+  assert.deepEqual(split, ['小猫咧嘴笑', '柴犬翻白眼'])
+  assert.deepEqual(parseMultiImageDescriptions('单图描述', 1), ['单图描述'])
+  assert.deepEqual(parseMultiImageDescriptions('没标号描述', 2), ['没标号描述', ''])
+
+  const shortCap = refineStolenCaption('粉色头发角色眯眼露齿憨笑，表达“嘿嘿傻乐”或“得意看戏”的开心情绪。', 'a1b2c3d4')
+  assert.ok(shortCap.length <= 32)
+  assert.match(shortCap, /嘿嘿傻乐/)
+  assert.equal(refineStolenCaption('', 'a1b2c3d4'), '微信表情包 a1b2c3d4')
+
+  const hintOn = buildStickerRefHint(['a1b2c3d4'], { stealEnabled: true })
+  assert.match(hintOn, /steal="a1b2c3d4"/)
+  assert.match(hintOn, /wx_sticker action=send handle=a1b2c3d4/)
+  assert.match(hintOn, /action=both/)
+  assert.match(hintOn, /action=learn/)
+
+  const hintOff = buildStickerRefHint(['a1b2c3d4'], { stealEnabled: false })
+  assert.match(hintOff, /wx_sticker action=send handle=a1b2c3d4/)
+  assert.doesNotMatch(hintOff, /steal=/)
+})
+
+test('偷图轻索引闭环：MD5 强去重 / 热图自动偷 / 每日上限 / 反杀计数 / 删除与汇总', () => {
+  const now = new Date(2026, 11, 5, 20, 0, 0).getTime()
+  const md5 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+  let st = normalizeStolenStickerStore(null)
+
+  // 1. 同一群 2 个不同人发送同一表情包触发热图自动偷
+  let h1 = recordStickerHeat(st, { md5, chat: '测试群', chatId: '123@chatroom', senderId: 'u1', nowMs: now }, { threshold: 2 })
+  assert.equal(h1.hot, false)
+  st = h1.store
+  let h2 = recordStickerHeat(st, { md5, chat: '测试群', chatId: '123@chatroom', senderId: 'u2', nowMs: now + 5000 }, { threshold: 2 })
+  assert.equal(h2.hot, true)
+  assert.equal(h2.reason, 'unique_senders')
+  st = h2.store
+  // 已尝试过的同一张图不会反复触发
+  let h3 = recordStickerHeat(st, { md5, chat: '测试群', chatId: '123@chatroom', senderId: 'u3', nowMs: now + 9000 }, { threshold: 2 })
+  assert.equal(h3.hot, false)
+
+  // 2. 写入轻索引 + MD5 强去重 + 今日统计
+  st = upsertStolenSticker(st, {
+    md5,
+    handle: 'a1b2c3d4',
+    relPath: 'memes/wechat/1.gif',
+    caption: '熊猫头看戏',
+    fromChat: '测试群',
+    fromChatId: '123@chatroom',
+    fromSender: '群友甲',
+    source: 'auto',
+    stolenAt: now,
+  })
+  assert.equal(findStolenByMd5(st, md5).caption, '熊猫头看戏')
+  assert.equal(countStolenToday(st, now), 1)
+  // 重复写入同 MD5 不增加条数
+  st = upsertStolenSticker(st, { md5, relPath: 'memes/wechat/1.gif', caption: '熊猫头看戏', stolenAt: now + 1000 })
+  assert.equal(st.items.length, 1)
+
+  // 3. 反杀命中累加 useCount + 汇总 + 删除
+  const bumped = bumpStolenUseCount(st, { caption: '熊猫头看戏' }, now + 60_000)
+  assert.equal(bumped.hit.useCount, 1)
+  st = bumped.store
+  const sum = summarizeStolenStickers(st, now + 60_000)
+  assert.deepEqual(sum, { total: 1, todayCount: 1, weekCount: 1, totalUses: 1 })
+
+  const rem = removeStolenSticker(st, { md5 })
+  assert.equal(rem.removed.md5, md5)
+  assert.equal(rem.store.items.length, 0)
+})
+
+test('偷图反杀回流与外人工具闸：本群偷图专属轻推槽位 + wx_say(steal) 短号安全护栏', () => {
+  const catalog = [
+    { caption: '开心比心', path: 'dafeiyu-001/memes/happy/1.jpg', packId: 'dafeiyu-001' },
+    { caption: '委屈巴巴', path: 'dafeiyu-001/memes/sad/2.jpg', packId: 'dafeiyu-001' },
+    { caption: '无语凝噎', path: 'dafeiyu-001/memes/sigh/3.jpg', packId: 'dafeiyu-001' },
+    { caption: '本群神图坏笑', path: 'dsh-meme-user/memes/wechat/99.gif', packId: 'dsh-meme-user' },
+  ]
+  const stolenItems = [{
+    md5: '11223344556677889900aabbccddeeff',
+    memePath: 'dsh-meme-user/memes/wechat/99.gif',
+    relPath: 'memes/wechat/99.gif',
+    caption: '本群神图坏笑',
+    fromChat: '哈基龙粉丝群',
+    fromChatId: '100@chatroom',
+    stolenAt: Date.now(),
+    useCount: 0,
+  }]
+  const picked = pickMemeNudgeCandidates('随便聊聊', catalog, {
+    limit: 3,
+    stolenItems,
+    currentChat: '哈基龙粉丝群',
+    currentChatId: '100@chatroom',
+    returnMeta: true,
+    rng: () => 0.5,
+  })
+  assert.equal(picked[0].caption, '本群神图坏笑')
+  assert.equal(picked[0].fromCurrentChat, true)
+  const hint = buildMemeNudgeHint(picked)
+  assert.match(hint, /\[表情: 本群神图坏笑\]（刚从本群偷的）/)
+  assert.match(hint, /反杀群友/)
+
+  // 外人工具闸：wx_say 带合法 8 位 steal 短号放行，夹带路径或非法值拦截
+  assert.equal(isAllowedForeignTool('wx_say', { text: '笑死', steal: 'a1b2c3d4' }).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_say', { text: '笑死', steal: 'C:/secret.png' }).allowed, false)
+  assert.equal(isAllowedForeignTool('wx_say', { text: '笑死', steal: 'a1b2c3d4', path: 'C:/secret.png' }).allowed, false)
+  // 偷图模式=off 时拦 wx_sticker(action=learn)
+  assert.equal(isAllowedForeignTool('wx_sticker', { action: 'learn', handle: 'a1b2c3d4' }, { stealMode: 'off' }).allowed, false)
+  assert.equal(isAllowedForeignTool('wx_sticker', { action: 'send', handle: 'a1b2c3d4' }, { stealMode: 'off' }).allowed, true)
+})
+
+test('resolveMentionTarget 与轻提醒显式 mentions：外号/曾用名/唯一子串解析 + 提醒优先 @ 指定目标', () => {
+  const profiles = {
+    wxid_1: { name: 'Less', nickname: '大酱法师', aliases: ['九一法师'] },
+    wxid_2: { name: '一次好梦？', nickname: '老末', aliases: [] },
+    wxid_3: { name: '丢了只猫', nickname: '小碗猫', aliases: [] },
+    wxid_4: { name: '猫哥', nickname: '', aliases: [] },
+  }
+  assert.equal(resolveMentionTarget('大酱法师', profiles), 'Less')
+  assert.equal(resolveMentionTarget('@九一法师', profiles), 'Less')
+  assert.equal(resolveMentionTarget('老末', profiles), '一次好梦？')
+  assert.equal(resolveMentionTarget('好梦', profiles), '一次好梦？')
+  // 多人包含「猫」时歧义不乱猜，原样保留
+  assert.equal(resolveMentionTarget('猫', profiles), '猫')
+  assert.equal(resolveMentionTarget('继德', profiles), '继德')
+
+  const base = new Date(2026, 11, 5, 22, 0, 0).getTime()
+  const rMaster = validateReminderCreate({
+    list: [], chat: '测试群', isGroup: true, text: '该造大酱了', dueAt: base + 120_000,
+    isMaster: true, creatorKey: 'master', creatorName: '继德', mentions: ['Less', '一次好梦？'], nowMs: base, id: 'rm1',
+  })
+  assert.equal(rMaster.ok, true)
+  assert.deepEqual(rMaster.entry.mentions, ['Less', '一次好梦？'])
+
+  // 外人最多 1 个显式 mention
+  const rOut = validateReminderCreate({
+    list: [], chat: '测试群', isGroup: true, text: '喝水', dueAt: base + 120_000,
+    isMaster: false, creatorKey: 'wxid_2', creatorName: '一次好梦？', mentions: ['继德', 'Less'], nowMs: base, id: 'ro1',
+  })
+  assert.equal(rOut.ok, true)
+  assert.deepEqual(rOut.entry.mentions, ['继德'])
+
+  // 到期触发：优先使用显式 mentions；若无显式 mentions 且 creatorName 退化成「群友」则不发假 @
+  const rAnon = {
+    id: 'ra1', chat: '测试群', chatId: '', isGroup: true, text: '十点半喝水',
+    dueAt: base + 60_000, createdAt: base, status: 'pending', isMaster: false,
+    creatorKey: '群友', creatorName: '群友', mentions: [], sentAt: 0,
+  }
+  const norm = normalizeReminderList([rMaster.entry, rOut.entry, rAnon], base)
+  assert.deepEqual(norm.find((x) => x.id === 'rm1').mentions, ['Less', '一次好梦？'])
+  const picked = pickDueReminders(norm, base + 180_000)
+  assert.deepEqual(picked.due.find((x) => x.id === 'rm1').mentions, ['Less', '一次好梦？'])
+  assert.deepEqual(picked.due.find((x) => x.id === 'ro1').mentions, ['继德'])
+  assert.deepEqual(picked.due.find((x) => x.id === 'ra1').mentions, [])
+})
+
+test('client.js 静态防崩：S.btn / S.tabBtn / S.pillBtn / S.dot 必须作为函数调用，不可直接当样式对象', async () => {
+  const { readFileSync } = await import('node:fs')
+  const clientUrl = new URL('../lib/client.js', import.meta.url)
+  const src = readFileSync(clientUrl, 'utf8')
+  assert.doesNotMatch(src, /style:\s*S\.(?:btn|tabBtn|pillBtn|dot)\s*[,}]/)
+  assert.doesNotMatch(src, /\.\.\.S\.(?:btn|tabBtn|pillBtn|dot)\s*[,}]/)
+})
+
+test('启动自动弹子窗：配置归一化默认开、宿主指令白名单与设置页按钮联动完整', async () => {
+  assert.equal(normalizeConfig({}, 默认配置).启动自动弹子窗, true)
+  assert.equal(normalizeConfig({ 启动自动弹子窗: false }, 默认配置).启动自动弹子窗, false)
+  assert.equal(normalizeConfig({ 启动自动弹子窗: 'false' }, 默认配置).启动自动弹子窗, true)
+
+  const { readFileSync } = await import('node:fs')
+  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.match(hostSrc, /启动自动弹子窗:\s*true/)
+  assert.match(hostSrc, /'ensure_popouts'/)
+  assert.match(clientSrc, /action:\s*'ensure_popouts'/)
+  assert.match(clientSrc, /启动时自动弹出独立子窗/)
+  assert.match(clientSrc, /弹出缺失子窗/)
+})
+
+test('extractLeadingMentionsFromText：群聊手打 @ 自动升真 @ + 显式 mention 剥重防叠两遍', () => {
+  const profiles = {
+    wxid_1: { name: 'Less', nickname: '大酱法师', aliases: ['九一法师'] },
+    wxid_2: { name: '一次好梦？', nickname: '老末', aliases: [] },
+  }
+  const baseOpts = { isGroup: true, profiles, owners: ['继德', 'wxid_owner'], speakerName: '新人甲' }
+
+  // 1) 未填 mention，手打外号自动升级真 @ 并剥掉开头文本
+  const r1 = extractLeadingMentionsFromText('@大酱法师 你快出来看这个', '', baseOpts)
+  assert.deepEqual(r1.mentions, ['Less'])
+  assert.equal(r1.text, '你快出来看这个')
+  assert.equal(r1.strippedLeading, true)
+
+  // 2) 同时填了 mention 又在正文开头手打同人（外号/曾用名），剥重不叠两遍
+  const r2 = extractLeadingMentionsFromText('@九一法师，快来看看', '大酱法师', baseOpts)
+  assert.deepEqual(r2.mentions, ['Less'])
+  assert.equal(r2.text, '快来看看')
+  assert.equal(r2.strippedLeading, true)
+
+  // 3) 多人连续手打 + 主人/本轮说话人识别
+  const r3 = extractLeadingMentionsFromText('@继德 @老末 @新人甲 开饭啦', '', baseOpts)
+  assert.deepEqual(r3.mentions, ['继德', '一次好梦？', '新人甲'])
+  assert.equal(r3.text, '开饭啦')
+
+  // 4) 未知词 / 非开头邮箱 / 私聊均不误伤
+  const r4 = extractLeadingMentionsFromText('@不存在的梗词 哈哈', '', baseOpts)
+  assert.deepEqual(r4.mentions, [])
+  assert.equal(r4.text, '@不存在的梗词 哈哈')
+
+  const r5 = extractLeadingMentionsFromText('@继德 晚安', '继德', { ...baseOpts, isGroup: false })
+  assert.deepEqual(r5.mentions, [])
+  assert.equal(r5.text, '@继德 晚安')
+
+  // 5) 只有裸 "@大酱法师" 且无图：不把正文剥空导致空消息拦截
+  const r6 = extractLeadingMentionsFromText('@大酱法师', '', baseOpts)
+  assert.equal(r6.text, '@大酱法师')
+  assert.equal(r6.strippedLeading, false)
+})
+
+test('称呼与别名系统 v2：双槽 nicknames 自动沉淀、锁定、脏词过滤与列表清洗', () => {
+  assert.equal(isAbusiveNickname('大酱法师'), false)
+  assert.equal(isAbusiveNickname('傻逼玩意'), true)
+  assert.equal(isAbusiveNickname('CNM'), true)
+
+  assert.deepEqual(
+    normalizeNicknameList('九一法师，巴马时光, 小鲸鱼, 九一法师, 大酱法师', { exclude: ['大酱法师'], max: 5 }),
+    ['九一法师', '巴马时光'],
+  )
+
+  // 设初始首选称呼 → 换新首选称呼时，旧首选自动沉淀进 nicknames 池不丢
+  const t1 = upsertPersonProfile({}, 'wxid_1', { name: 'Less', nickname: '大酱法师' }, 1000)
+  assert.equal(t1.wxid_1.nickname, '大酱法师')
+  assert.equal('nicknames' in t1.wxid_1, false)
+
+  const t2 = upsertPersonProfile(t1, 'wxid_1', { nickname: '九一法师', nicknameLocked: true, count: 1 }, 2000)
+  assert.equal(t2.wxid_1.nickname, '九一法师')
+  assert.deepEqual(t2.wxid_1.nicknames, ['大酱法师'])
+  assert.equal(t2.wxid_1.nicknameLocked, true)
+
+  // addNickname / removeNickname 增量维护别名池
+  const t3 = upsertPersonProfile(t2, 'wxid_1', { addNickname: '巴马时光', count: 1 }, 3000)
+  assert.deepEqual(t3.wxid_1.nicknames, ['巴马时光', '大酱法师'])
+  const t4 = upsertPersonProfile(t3, 'wxid_1', { removeNickname: '大酱法师', nicknameLocked: false, count: 1 }, 4000)
+  assert.deepEqual(t4.wxid_1.nicknames, ['巴马时光'])
+  assert.equal('nicknameLocked' in t4.wxid_1, false)
+
+  // resolveProfileByTarget / resolveMentionTarget / resolveChatByNickname / extractLeadingMentionsFromText 全打通 nicknames 池
+  assert.equal(resolveProfileByTarget(t3, '巴马时光').key, 'wxid_1')
+  assert.equal(resolveMentionTarget('巴马时光', t3), 'Less')
+  assert.equal(resolveMentionTarget('巴马', t3), 'Less')
+  assert.equal(resolveChatByNickname('巴马时光', { profiles: t3 }).chat, 'Less')
+  const ext = extractLeadingMentionsFromText('@巴马时光 晚上吃啥', '', { isGroup: true, profiles: t3 })
+  assert.deepEqual(ext.mentions, ['Less'])
+  assert.equal(ext.text, '晚上吃啥')
+})
+
+test('resolveSpeakerDisplayName & annotateIncomingSpeakerNames & formatProfileHint：抬头显称呼 + 负好感冷淡退回原名', () => {
+  const now = Date.now()
+  const profiles = {
+    wxid_1: { name: 'Less', nickname: '大酱法师', nicknames: ['九一法师', '巴马时光'] },
+    wxid_2: { name: '一次好梦？', nickname: '老末' },
+    wxid_3: { name: '谢石材大全建材大超市～拾财', nickname: '拾财' },
+  }
+  const affinityTable = {
+    wxid_1: { name: 'Less', score: 15, lastInteractionAt: now },
+    wxid_2: { name: '一次好梦？', score: -12, lastInteractionAt: now },
+  }
+
+  // 正常/高好感：抬头展示 首选称呼(原名)
+  const d1 = resolveSpeakerDisplayName('Less', profiles.wxid_1, affinityTable.wxid_1, now)
+  assert.equal(d1.display, '大酱法师(Less)')
+  assert.equal(d1.usedNickname, true)
+  assert.equal(d1.cooled, false)
+
+  // 负好感冷淡期：不叫爱称，自动退回微信原名
+  const d2 = resolveSpeakerDisplayName('一次好梦？', profiles.wxid_2, affinityTable.wxid_2, now)
+  assert.equal(d2.display, '一次好梦？')
+  assert.equal(d2.usedNickname, false)
+  assert.equal(d2.cooled, true)
+
+  // 群聊批消息行头批量标注：冷淡人保持原名，正常熟人自动标 称呼(原名)
+  const rawBatch = [
+    '（「哈基龙粉丝群」刚才在聊：',
+    '[22:01] Less：发张图看看',
+    '[22:02] 一次好梦？：欧哟',
+    '[22:03] 谢石材大全建材大超市～拾财：阿黄呢',
+    '[22:04] 继德：吃饭了没',
+    '）',
+  ].join('\n')
+  const annotated = annotateIncomingSpeakerNames(rawBatch, { profiles, affinityTable, nowMs: now })
+  assert.match(annotated, /\[22:01\] 大酱法师\(Less\)：发张图看看/)
+  assert.match(annotated, /\[22:02\] 一次好梦？：欧哟/)
+  assert.match(annotated, /\[22:03\] 拾财\(谢石材大全建材大超市～拾财\)：阿黄呢/)
+  assert.match(annotated, /\[22:04\] 继德：吃饭了没/)
+
+  // formatProfileHint：带别名池 + 冷淡期标注
+  const hNormal = formatProfileHint(profiles.wxid_1, now, affinityTable.wxid_1)
+  assert.match(hNormal, /外号：大酱法师｜别名：九一法师、巴马时光/)
+  const hCold = formatProfileHint(profiles.wxid_2, now, affinityTable.wxid_2)
+  assert.match(hCold, /外号：老末（关系冷淡期暂喊原名）/)
+})
+
+test('isAllowedForeignTool & checkNicknameRateLimit：外人轮允许给本群活跃群友起外号，严防脏词与跨群乱改', () => {
+  const opts = {
+    currentSpeakerId: 'wxid_a',
+    currentSpeakerName: '张三',
+    currentSpeakerNickname: '大壮',
+    allowedTargets: ['wxid_a', '张三', '大壮', 'wxid_b', '李四', '阿四'],
+  }
+  // 允许给同群活跃群友设称呼 / 记别名
+  assert.equal(isAllowedForeignTool('wx_nickname', { action: 'set', target: '李四', nickname: '四哥' }, opts).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_nickname', { action: 'add_alias', target: '阿四', nickname: '表情包王' }, opts).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_nickname', { action: 'remove_alias', target: '李四', nickname: '表情包王' }, opts).allowed, true)
+  // 拦不在本群活跃列表里的无关联系人
+  const cross = isAllowedForeignTool('wx_nickname', { action: 'set', target: '王五', nickname: '老五' }, opts)
+  assert.equal(cross.allowed, false)
+  assert.match(cross.reason, /活跃/)
+  // 拦脏词和已下线的聊天窗口外号
+  const dirty = isAllowedForeignTool('wx_nickname', { action: 'set', target: '李四', nickname: '大傻逼' }, opts)
+  assert.equal(dirty.allowed, false)
+  assert.match(dirty.reason, /骂人/)
+  const legacy = isAllowedForeignTool('wx_nickname', { action: 'set_chat', target: '群', nickname: '别名' }, opts)
+  assert.equal(legacy.allowed, false)
+  assert.match(legacy.reason, /下线|聊天窗口/)
+
+  // 频控：同一发起人 60s 冷却 + 单日单目标改首选称呼最多 2 次 + 别名最多 3 次
+  const t0 = new Date('2026-12-06T10:00:00+08:00').getTime()
+  const r1 = checkNicknameRateLimit({}, { actorKey: 'a', targetKey: 'b', action: 'set', nowMs: t0 })
+  assert.equal(r1.allowed, true)
+  const rCool = checkNicknameRateLimit(r1.nextState, { actorKey: 'a', targetKey: 'b', action: 'set', nowMs: t0 + 10_000 })
+  assert.equal(rCool.allowed, false)
+  const r2 = checkNicknameRateLimit(r1.nextState, { actorKey: 'c', targetKey: 'b', action: 'set', nowMs: t0 + 5_000 })
+  assert.equal(r2.allowed, true)
+  const r3 = checkNicknameRateLimit(r2.nextState, { actorKey: 'd', targetKey: 'b', action: 'set', nowMs: t0 + 10_000 })
+  assert.equal(r3.allowed, false)
+  assert.match(r3.reason, /2 次/)
+  // 跨天清零
+  const rNextDay = checkNicknameRateLimit(r2.nextState, { actorKey: 'a', targetKey: 'b', action: 'set', nowMs: t0 + 24 * 3600_000 })
+  assert.equal(rNextDay.allowed, true)
+})
+
+test('buildProfileSummaryPrompt & parseProfileSummaryJson：顺带提炼长名简称与高频别名，向后兼容旧 JSON', () => {
+  const prompt = buildProfileSummaryPrompt('谢石材大全建材大超市～拾财', { tags: ['建材老板'], note: '爱起外号' }, ['叫我谢老板'])
+  assert.match(prompt.system, /suggestedNickname/)
+  assert.match(prompt.system, /extraNicknames/)
+
+  const parsed = parseProfileSummaryJson(
+    '{"tags":["建材老板","直脾气"],"note":"嘴硬心软的建材老板","suggestedNickname":"谢老板","extraNicknames":["拾财","主人","傻逼"]}',
+    { originalName: '谢石材大全建材大超市～拾财' },
+  )
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.suggestedNickname, '谢老板')
+  assert.deepEqual(parsed.extraNicknames, ['拾财'])
+
+  // 向后兼容：旧模型只返回 tags + note 也正常通过
+  const old = parseProfileSummaryJson('{"tags":["猫党"],"note":"爱晒猫"}')
+  assert.equal(old.ok, true)
+  assert.equal(old.suggestedNickname, '')
+  assert.deepEqual(old.extraNicknames, [])
+})
+
+test('client.js 静态回归：已移除聊天窗口外号子页，人物卡支持锁定称呼与别名池', () => {
+  const clientPath = new URL('../lib/client.js', import.meta.url)
+  const clientSrc = readFileSync(clientPath, 'utf8')
+  assert.doesNotMatch(clientSrc, /const\s+聊天外号子页\s*=/)
+  assert.match(clientSrc, /锁定称呼/)
+  assert.match(clientSrc, /别名池/)
+  assert.doesNotMatch(clientSrc, /style\s*:\s*S\.btn\s*[,}]/)
+})
+
 
 
 

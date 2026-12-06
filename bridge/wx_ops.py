@@ -25,6 +25,7 @@ __all__ = [
     "calc_defer_retry",
     "send_with_defer_retry",
     "HealthTracker",
+    "PopoutAutoGuard",
     "notify_windows",
 ]
 
@@ -817,5 +818,99 @@ def is_master_rotate_command(text):
     if not s:
         return False
     return bool(_RE_MASTER_ROTATE_CMD.match(s))
+
+
+class PopoutAutoGuard:
+    """自动弹出独立子窗的触发守卫：只在「首次启动」或「微信主进程重启」时自动放行。
+
+    设计目的：
+      - 微信 4.2 存在多辅助进程（小程序/渲染进程增减不会改变主窗 PID），
+        优先跟踪 main_pid；拿不到 main_pid 时仅在所有旧 PID 全部消失（完全无交集）
+        才判定微信重启。
+      - 主人平时主动关闭某个子窗时微信主进程 PID 未变，本守卫返回 False，
+        绝不和主人对着干无限重开。
+    """
+
+    def __init__(self, cooldown_sec=120.0):
+        self._lock = threading.Lock()
+        self.cooldown_sec = max(0.0, float(cooldown_sec or 0.0))
+        self.last_main_pid = None
+        self.last_pids = frozenset()
+        self.last_done_ts = 0.0
+        self.in_flight = False
+
+    @staticmethod
+    def _norm_pids(pids):
+        out = set()
+        for p in pids or ():
+            try:
+                v = int(p)
+                if v > 0:
+                    out.add(v)
+            except Exception:
+                continue
+        return frozenset(out)
+
+    @staticmethod
+    def _norm_main(main_pid):
+        try:
+            v = int(main_pid or 0)
+            return v if v > 0 else None
+        except Exception:
+            return None
+
+    def try_begin(self, *, main_pid=None, pids=None, manual=False, now=None):
+        """判断是否应开始一轮自动/手动弹子窗；返回 ``(allowed, trigger_reason)``。"""
+        ts = _to_timestamp(now)
+        mpid = self._norm_main(main_pid)
+        pset = self._norm_pids(pids)
+        if mpid is not None:
+            pset = pset | {mpid}
+
+        with self._lock:
+            if self.in_flight:
+                return False, "in_flight"
+            if manual:
+                self.in_flight = True
+                return True, "manual"
+            if not pset:
+                return False, "no_wechat"
+            if not self.last_pids and self.last_main_pid is None:
+                self.in_flight = True
+                return True, "startup"
+
+            restarted = False
+            if mpid is not None and self.last_main_pid is not None:
+                restarted = mpid != self.last_main_pid
+            elif mpid is not None and self.last_pids:
+                restarted = mpid not in self.last_pids
+            elif self.last_main_pid is not None:
+                restarted = self.last_main_pid not in pset
+            elif self.last_pids:
+                restarted = pset.isdisjoint(self.last_pids)
+
+            if not restarted:
+                return False, "same_wechat_session"
+            if self.cooldown_sec > 0 and (ts - self.last_done_ts) < self.cooldown_sec:
+                return False, "cooldown"
+            self.in_flight = True
+            return True, "wechat_restart"
+
+    def finish(self, *, main_pid=None, pids=None, succeeded=True, now=None):
+        """结束一轮弹子窗；成功或非延后结束时记录当前微信身份，避免重复触发。"""
+        ts = _to_timestamp(now)
+        mpid = self._norm_main(main_pid)
+        pset = self._norm_pids(pids)
+        if mpid is not None:
+            pset = pset | {mpid}
+        with self._lock:
+            self.in_flight = False
+            if succeeded and (mpid is not None or pset):
+                if mpid is not None:
+                    self.last_main_pid = mpid
+                if pset:
+                    self.last_pids = pset
+                self.last_done_ts = ts
+
 
 
