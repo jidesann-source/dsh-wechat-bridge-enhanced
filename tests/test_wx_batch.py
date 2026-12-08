@@ -17,13 +17,10 @@ from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,
                      backoff_label, pacing_summary, TIER_FIXED, TIER_NORMAL,
                      TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_COOLDOWN, TIER_MENTION,
                      BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC,
-                     HOT_WINDOW_SEC, HOT_COOLDOWN_STREAK,
-                     STREAK_MUTE_LIMIT, STREAK_MUTE_SEC, should_mute_streak,
-                     HINT_PLAIN, resolve_streak_policy,
-                     STREAK_TIER_FIXED, STREAK_TIER_FLOOD, STREAK_TIER_SLOW,
-                     STREAK_TIER_NORMAL)
-from wx_batch import (MUTE_BUFFER_MAX_ROWS, MUTE_BUFFER_TTL_SEC,  # noqa: E402
-                      append_mute_buffer, pop_mute_buffer, format_mute_recap)
+                     HOT_WINDOW_SEC, HOT_COOLDOWN_STREAK, HINT_PLAIN,
+                     AI_PINGPONG_LIMIT, SOLO_PINGPONG_LIMIT, AI_PINGPONG_COOL_SEC,
+                     normalize_ai_accounts, classify_batch_senders,
+                     check_pingpong_gate, record_pingpong_reply)
 from wx_window import (draft_has_content, draft_has_content_ignoring_image,  # noqa: E402
                        should_defer_focus_action, is_virtual_display_monitor,
                        pick_parking_monitor, pick_physical_monitor,
@@ -127,13 +124,13 @@ def test_hint_for_mixed_owner():
 
 def test_hint_for_plain():
     pkg = {"rows": [ROW_CAT], "owner": False, "at_me": False}
-    assert hint_for(pkg, False).startswith("（这一小段攒着一起给你看的。")
+    assert hint_for(pkg, False).startswith("（攒着发你的；")
 
 
 def test_hint_plain_allows_several_messages():
     assert "最多一句" not in HINT_PLAIN
-    assert "短说或连发几句都行" in HINT_PLAIN
-    assert "别写长篇大论" in HINT_PLAIN
+    assert "短说或连发几句" in HINT_PLAIN
+    assert "不写长篇大论" in HINT_PLAIN
 
 
 def test_silence_only_marker():
@@ -870,82 +867,95 @@ def test_focus_guard_still_blocks_new_user_input_after_key():
         since_local_key_ms=100)[0] is True
 
 
-ROW_PLAIN = {"t": T0 + 30, "谁": "群友甲", "文": "接着聊", "at": False, "sid": "wxid_cat"}
+# ---------- AI 乒乓防线（多 AI 群 + 真人顶号）----------
+
+ROW_AI_1 = {"t": T0 + 30, "谁": "铁蛋AI", "文": "哈哈你好呀", "at": False, "sid": "wxid_bot_1"}
+ROW_AI_1_AT = {"t": T0 + 40, "谁": "铁蛋AI", "文": "@小鲸鱼 继续聊", "at": True, "sid": "wxid_bot_1"}
+ROW_AI_2 = {"t": T0 + 45, "谁": "狗蛋AI", "文": "@小鲸鱼 我也来", "at": True, "sid": "wxid_bot_2"}
+ROW_HUMAN = {"t": T0 + 50, "谁": "路人甲", "文": "晚上吃啥", "at": False, "sid": "wxid_human_1"}
+ROW_HUMAN_2 = {"t": T0 + 55, "谁": "路人乙", "文": "吃火锅", "at": False, "sid": "wxid_human_2"}
 
 
-def test_streak_mute_below_limit():
-    muted, reason = should_mute_streak(
-        STREAK_MUTE_LIMIT - 1, T0 + 60, T0 + 100, [ROW_PLAIN], is_master)
-    assert muted is False and reason == ""
+def test_ai_pingpong_normalize_and_classify():
+    ai_set = normalize_ai_accounts([" wxid_BOT_1 ", "狗蛋AI, 铁蛋AI\nwxid_bot_1"])
+    assert ai_set == frozenset({"wxid_bot_1", "狗蛋ai", "铁蛋ai"})
+    c1 = classify_batch_senders([ROW_AI_1, ROW_AI_2], ai_set, is_master)
+    assert c1["only_ai"] is True and c1["has_other_human"] is False and c1["solo_key"] == ""
+    c2 = classify_batch_senders([ROW_AI_1, ROW_HUMAN], ai_set, is_master)
+    assert c2["only_ai"] is False and c2["has_ai"] is True and c2["has_other_human"] is True
+    c3 = classify_batch_senders([ROW_HUMAN], ai_set, is_master)
+    assert c3["only_ai"] is False and c3["solo_key"] == "wxid_human_1"
+    # 主人哪怕被误写进 AI 名单也永远按主人放行
+    c4 = classify_batch_senders([ROW_MASTER], normalize_ai_accounts(["wxid_master"]), is_master)
+    assert c4["has_master"] is True and c4["only_ai"] is False
 
 
-def test_streak_mute_hits_at_limit_without_mention():
-    muted, reason = should_mute_streak(
-        STREAK_MUTE_LIMIT, T0 + 60, T0 + 100, [ROW_PLAIN], is_master)
-    assert (muted, reason) == (True, "streak_mute")
+def test_ai_pingpong_mutes_after_limit_even_when_at_me():
+    ai_set = normalize_ai_accounts(["wxid_bot_1", "wxid_bot_2"])
+    st = None
+    # 第 1 轮 AI 发话 → 放行，小鲸鱼回复后计数 = 1
+    blk, reason, rem, st, tag = check_pingpong_gate(st, [ROW_AI_1], T0 + 10, ai_set, is_master, ai_limit=2, cool_sec=300)
+    assert blk is False and tag["only_ai"] is True
+    st = record_pingpong_reply(st, tag, T0 + 12, ai_limit=2, cool_sec=300)
+    assert st["ai_streak"] == 1 and st["muted_until"] == 0.0
+    # 第 2 轮另一个 AI @小鲸鱼 → 仍放行（最后 1 轮），回复后满 2 轮立即挂停火冷却
+    blk, reason, rem, st, tag = check_pingpong_gate(st, [ROW_AI_2], T0 + 20, ai_set, is_master, ai_limit=2, cool_sec=300)
+    assert blk is False
+    st = record_pingpong_reply(st, tag, T0 + 22, ai_limit=2, cool_sec=300)
+    assert st["ai_streak"] == 2 and st["mute_kind"] == "ai_list" and st["muted_until"] == T0 + 322
+    # 第 3 轮 AI 即使带 @小鲸鱼 也不清零不放行！彻底堵死永动机
+    blk, reason, rem, st, _ = check_pingpong_gate(st, [ROW_AI_1_AT], T0 + 30, ai_set, is_master, ai_limit=2, cool_sec=300)
+    assert blk is True and reason == "ai_list" and rem == 292.0
 
 
-def test_streak_mute_released_by_at_me():
-    muted, reason = should_mute_streak(
-        STREAK_MUTE_LIMIT + 1, T0 + 60, T0 + 100, [ROW_CAT_AT], is_master)
-    assert (muted, reason) == (False, "at_me")
+def test_ai_pingpong_released_by_human_master_or_cooldown():
+    ai_set = normalize_ai_accounts(["wxid_bot_1"])
+    locked = {
+        "ai_streak": 2, "solo_sid": "", "solo_streak": 0,
+        "last_reply_at": T0 + 20, "muted_until": T0 + 320, "mute_kind": "ai_list",
+    }
+    # 任意真人插话（哪怕和 AI 同批）→ 立即解冻清零
+    blk, reason, _, st_h, _ = check_pingpong_gate(locked, [ROW_AI_1_AT, ROW_HUMAN], T0 + 50, ai_set, is_master)
+    assert (blk, reason) == (False, "human_release") and st_h["muted_until"] == 0.0
+    # 主人插话 → 立即解冻清零
+    blk, reason, _, st_m, _ = check_pingpong_gate(locked, [ROW_MASTER], T0 + 50, ai_set, is_master)
+    assert (blk, reason) == (False, "master_release") and st_m["muted_until"] == 0.0
+    # 冷却期满 → 自动解冻清零
+    blk, reason, _, st_e, _ = check_pingpong_gate(locked, [ROW_AI_1], T0 + 320, ai_set, is_master)
+    assert (blk, reason) == (False, "expired") and st_e["ai_streak"] == 0
 
 
-def test_streak_mute_released_by_master():
-    muted, reason = should_mute_streak(
-        STREAK_MUTE_LIMIT + 1, T0 + 60, T0 + 100, [ROW_MASTER], is_master)
-    assert (muted, reason) == (False, "master")
+def test_ai_pingpong_human_takeover_with_group_never_counts():
+    # 真人顶着 AI 号和群友一起聊天（每批都有其他真人）→ 永远不涨计数、不触发停火
+    ai_set = normalize_ai_accounts(["wxid_bot_1"])
+    st = None
+    for i in range(6):
+        t = T0 + i * 20
+        blk, _, _, st, tag = check_pingpong_gate(st, [ROW_AI_1, ROW_HUMAN], t, ai_set, is_master, ai_limit=2)
+        assert blk is False and tag["only_ai"] is False
+        st = record_pingpong_reply(st, tag, t + 2, ai_limit=2)
+        assert st["ai_streak"] == 0 and st["muted_until"] == 0.0
 
 
-def test_streak_mute_released_after_cooldown():
-    # 距上次发言刚好满 600 秒 → 冷却期满放行
-    muted, reason = should_mute_streak(
-        STREAK_MUTE_LIMIT, T0 + 100 - STREAK_MUTE_SEC, T0 + 100,
-        [ROW_PLAIN], is_master)
-    assert (muted, reason) == (False, "expired")
-
-
-def test_resolve_streak_policy_adaptive_tiers():
-    slow = resolve_streak_policy({"count": 2, "senders": 2, "flood": False})
-    assert slow == {"tier": STREAK_TIER_SLOW, "limit": 6,
-                    "cool_sec": 180.0, "cooldown_streak": 4}
-    normal = resolve_streak_policy({"count": 5, "senders": 2, "flood": False})
-    assert normal == {"tier": STREAK_TIER_NORMAL, "limit": 5,
-                      "cool_sec": 300.0, "cooldown_streak": 3}
-    flood = resolve_streak_policy({"count": 9, "senders": 1, "flood": True})
-    assert flood == {"tier": STREAK_TIER_FLOOD, "limit": 3,
-                     "cool_sec": 480.0, "cooldown_streak": 2}
-
-
-def test_resolve_streak_policy_fixed_and_zero_disables_mute():
-    fixed = resolve_streak_policy(
-        {"count": 99, "senders": 9, "flood": True},
-        adaptive=False, fixed_limit=4, fixed_cool_sec=90)
-    assert fixed == {"tier": STREAK_TIER_FIXED, "limit": 4,
-                     "cool_sec": 90.0, "cooldown_streak": 3}
-    zero = resolve_streak_policy(
-        {"flood": True}, adaptive=False, fixed_limit=0, fixed_cool_sec=0)
-    assert zero == {"tier": STREAK_TIER_FIXED, "limit": 0,
-                    "cool_sec": 0.0, "cooldown_streak": 2}
-
-
-def test_should_mute_streak_custom_limit_and_cool_sec():
-    now = T0 + 100
-    rows = [ROW_PLAIN]
-    assert should_mute_streak(
-        4, now - 10, now, rows, is_master, limit=5, cool_sec=90) == (False, "")
-    assert should_mute_streak(
-        5, now - 100, now, rows, is_master, limit=5, cool_sec=90) == (False, "expired")
-    assert should_mute_streak(
-        5, now - 10, now, rows, is_master, limit=5, cool_sec=200) == (True, "streak_mute")
-
-
-def test_should_mute_streak_limit_zero_never_mutes():
-    now = T0 + 100
-    assert should_mute_streak(
-        999, now - 10, now, [ROW_PLAIN], is_master, limit=0, cool_sec=0) == (False, "")
-    assert should_mute_streak(
-        999, 0, now, [ROW_PLAIN], is_master, limit=-3, cool_sec=600) == (False, "")
+def test_ai_pingpong_unknown_solo_fallback_and_zero_disables():
+    # 未知第 5 个 AI（不在 ai_set 里）纯 1v1 连续互回满 4 轮 → 自动兜底停火
+    st = None
+    for i in range(SOLO_PINGPONG_LIMIT):
+        t = T0 + i * 15
+        blk, _, _, st, tag = check_pingpong_gate(st, [ROW_HUMAN], t, frozenset(), is_master, ai_limit=2, solo_limit=4, cool_sec=300)
+        assert blk is False
+        st = record_pingpong_reply(st, tag, t + 2, ai_limit=2, solo_limit=4, cool_sec=300)
+    assert st["mute_kind"] == "solo_1v1" and st["muted_until"] > 0
+    # 同一个人继续 @ 也被拦
+    row_human_at = dict(ROW_HUMAN, at=True)
+    blk, reason, _, _, _ = check_pingpong_gate(st, [row_human_at], T0 + 80, frozenset(), is_master, ai_limit=2, solo_limit=4, cool_sec=300)
+    assert (blk, reason) == (True, "solo_1v1")
+    # 第三个群友插话 → 立即解冻
+    blk, reason, _, _, _ = check_pingpong_gate(st, [ROW_HUMAN_2], T0 + 85, frozenset(), is_master, ai_limit=2, solo_limit=4, cool_sec=300)
+    assert (blk, reason) == (False, "other_release")
+    # ai_limit=0 完全关闭防线
+    blk, reason, _, _, _ = check_pingpong_gate(st, [row_human_at], T0 + 80, frozenset(), is_master, ai_limit=0, solo_limit=4, cool_sec=300)
+    assert (blk, reason) == (False, "")
 
 
 def test_batch_pacing_custom_cooldown_streak():
@@ -963,75 +973,6 @@ def test_batch_pacing_custom_cooldown_streak():
         rows, now, BASE_MIN, BASE_SILENCE, BASE_MAX, idle=10,
         last_spoke_at=now - 10, consecutive_replies=HOT_COOLDOWN_STREAK)
     assert p_default["tier"] == TIER_COOLDOWN
-
-
-# ---------- 熔断静默积压缓冲（方案 A，2026-12-02）----------
-
-def test_append_mute_buffer_strips_media_at_sid_to_light_summary():
-    now = T0 + 100
-    buf = append_mute_buffer(None, [
-        {"t": now - 5, "谁": "猫哥", "文": "  看这个  ", "at": True,
-         "sid": "wxid_cat", "图": ["a.png"], "图型": "图片",
-         "表情引用": [{"handle": "h1", "path": "a.png"}]},
-        {"t": now - 3, "谁": "", "文": "", "图": ["b.png"]},
-    ], now)
-    assert buf["dropped"] == 0
-    rows = buf["rows"]
-    assert len(rows) == 2
-    assert rows[0] == {"t": now - 5, "谁": "猫哥", "文": "看这个"}
-    assert set(rows[0]) == {"t", "谁", "文"}     # at/sid/图/图型/表情引用 全部剥离
-    assert rows[1]["谁"] == "某人" and rows[1]["文"] == "（图）"
-    assert MUTE_BUFFER_MAX_ROWS >= 1 and MUTE_BUFFER_TTL_SEC > 0
-
-
-def test_append_mute_buffer_truncates_to_latest_and_accumulates_dropped():
-    now = T0 + 1000
-    # 新行按时间递增传入；t 用 now-i，文保留唯一标记
-    old = [{"t": now - i, "谁": "甲", "文": "旧%d" % i} for i in range(4)]
-    b1 = append_mute_buffer(None, old, now, max_rows=3)
-    assert [r["文"] for r in b1["rows"]] == ["旧1", "旧2", "旧3"]
-    assert b1["dropped"] == 1
-    fresh = [{"t": now + 1, "谁": "乙", "文": "新1"},
-             {"t": now + 2, "谁": "乙", "文": "新2"}]
-    b2 = append_mute_buffer(b1, fresh, now + 2, max_rows=3)
-    assert [r["文"] for r in b2["rows"]] == ["旧3", "新1", "新2"]
-    assert b2["dropped"] == 3
-    # 原 buf 不被原地修改
-    assert [r["文"] for r in b1["rows"]] == ["旧1", "旧2", "旧3"]
-
-
-def test_mute_buffer_ttl_expires_single_row_and_zeroes_dropped_when_all_gone():
-    now = T0 + 5000
-    stale_t = now - MUTE_BUFFER_TTL_SEC - 10
-    # 单条过长：旧行清掉，保留新行，dropped 保留（尚有有效行）
-    buf = {"rows": [{"t": stale_t, "谁": "甲", "文": "过期"}], "dropped": 4}
-    kept = append_mute_buffer(buf, [], now)
-    assert kept["rows"] == [] and kept["dropped"] == 0
-    # 一旧一新：只清旧的，dropped 保留
-    mixed = {"rows": [{"t": stale_t, "谁": "甲", "文": "过期"},
-                      {"t": now - 1, "谁": "乙", "文": "有效"}], "dropped": 4}
-    out = append_mute_buffer(mixed, [], now)
-    assert [r["文"] for r in out["rows"]] == ["有效"] and out["dropped"] == 4
-    # 全部过期：dropped 归零，pop 返回空
-    expired = {"rows": [{"t": stale_t, "谁": "甲", "文": "过期"}], "dropped": 5}
-    assert append_mute_buffer(expired, [], now) == {"rows": [], "dropped": 0}
-    assert pop_mute_buffer(expired, now) == ([], 0)
-    assert pop_mute_buffer(None, now) == ([], 0)
-
-
-def test_format_mute_recap_with_and_without_dropped_and_empty():
-    import time
-    stamp = time.strftime("%H:%M", time.localtime(T0))
-    rows = [{"t": T0, "谁": "猫哥", "文": "在吗"},
-            {"t": 0, "谁": "", "文": ""}]
-    text = format_mute_recap(rows)
-    assert text == (
-        "（以下为刚才连聊熔断静默期间错过的群聊记录（共 2 条），仅作背景参考：\n"
-        "[%s] 猫哥：在吗\n[??:??] 某人：（图）\n）" % stamp)
-    with_drop = format_mute_recap([rows[0]], dropped=3)
-    assert "共 1 条，已省略更早 3 条" in with_drop
-    assert with_drop.endswith("[%s] 猫哥：在吗\n）" % stamp)
-    assert format_mute_recap([], dropped=9) == ""
 
 
 # ---------- 虚拟屏优先自动泊车（纯逻辑） ----------

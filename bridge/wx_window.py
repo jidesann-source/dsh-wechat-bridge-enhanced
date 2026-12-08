@@ -74,8 +74,11 @@ __all__ = [
     "has_typing_activity",
     "should_defer_fastpath",
     "should_defer_focus_action",
+    "is_input_desktop_locked_state",
+    "is_desktop_locked",
     "draft_has_content",
     "draft_has_content_ignoring_image",
+    "classify_main_draft_gate",
     "describe_draft_value",
     "remember_popout_residue",
     "popout_self_residue",
@@ -670,7 +673,8 @@ def has_typing_activity(idle_ms, ime_active, threshold_ms=4000):
 def should_defer_fastpath(ime_active, idle_ms, fg_is_wechat,
                           fast_idle_ms=1500, wechat_idle_ms=4000,
                           since_self_send_ms=None, self_send_grace_ms=2500,
-                          draft_active=False, fg_is_target=None):
+                          draft_active=False, fg_is_target=None,
+                          defer_elapsed_sec=0.0, max_non_wechat_defer_sec=None):
     """纯函数：快通道是否应让路（H1）。
 
     规则：
@@ -684,6 +688,9 @@ def should_defer_fastpath(ime_active, idle_ms, fg_is_wechat,
          fast_idle_ms 设成 4000ms：中文输入/思考时 2~3 秒的停顿很常见，
          旧的 1500ms 会在主人打字中途放行并抢走焦点。这一条不受自身发送
          宽限影响：主人在别的窗口持续打字仍要保护。
+      4. 若提供 ``max_non_wechat_defer_sec`` 且当前非微信前台、IME 未激活、
+         且该条已经累计礼貌避让超过该秒数（如玩游戏/持续外设输入导致 idle
+         长期归零），则放行纯后台快通道一次，避免傻等 180 秒直接丢消息。
     """
     if ime_active:
         return True, "输入法正在组合/选词"
@@ -713,6 +720,14 @@ def should_defer_fastpath(ime_active, idle_ms, fg_is_wechat,
             return False, ""
         return True, "用户正在微信中活动（idle %dms < %.0fms）" % (idle, wechat)
     if not fg_is_wechat and idle < fast:
+        if max_non_wechat_defer_sec is not None:
+            try:
+                elapsed = max(0.0, float(defer_elapsed_sec or 0.0))
+                cap = max(0.0, float(max_non_wechat_defer_sec))
+                if cap > 0.0 and elapsed >= cap:
+                    return False, ""
+            except (TypeError, ValueError):
+                pass
         return True, "前台连续猛打字（idle %dms < %.0fms）" % (idle, fast)
     return False, ""
 
@@ -791,6 +806,31 @@ def draft_has_content(value):
     if not text:
         return False
     return text not in _DRAFT_PLACEHOLDERS
+
+
+def classify_main_draft_gate(box_value, pending_texts=None, is_sent_fn=None):
+    """纯函数：分类主窗草稿门禁结果，返回 ``(blocked, defer_kind, reason)``。
+
+    区分「UIA 读不到输入框（uia_unready）」与「输入框真有主人草稿（typing）」：
+      - ``box_value is None``：UIA 树未就绪/桌面不可交互，标 ``uia_unready``，
+        绝不伪装成主人在打字；
+      - 空值 / 占位词 / 自身待发或内存确认已发残留：放行清框；
+      - 其余可见文本：标 ``typing`` 延后，严守草稿绝不误清。
+    """
+    if box_value is None:
+        return True, "uia_unready", "读不到输入框内容，无法确认是否主人草稿"
+    if not draft_has_content(box_value):
+        return False, "", ""
+    pending = set(pending_texts or ())
+    if box_value in pending:
+        return False, "", "自身待发残留"
+    if is_sent_fn is not None:
+        try:
+            if is_sent_fn(box_value):
+                return False, "", "已发残留"
+        except Exception:
+            pass
+    return True, "typing", "输入框有非空草稿"
 
 
 def draft_has_content_ignoring_image(value):
@@ -1991,6 +2031,81 @@ def wechat_is_foreground(log=None):
         return False
 
 
+def is_input_desktop_locked_state(winsta_name, desk_opened, desk_name="", last_error=0):
+    """纯函数：判断当前会话是否处于锁屏 / UAC 安全桌面。
+
+    只有在交互窗口站（``WinSta0``）内才生效（测试/无头进程直接放行，0 误杀）：
+      - ``OpenInputDesktop`` 成功打开但桌面名不是 ``Default``（如 ``Winlogon`` /
+        ``Screen-saver`` / ``Disconnect``）→ 已锁屏；
+      - ``OpenInputDesktop`` 失败且错误码为 ``5``（``ERROR_ACCESS_DENIED``，安全桌面
+        拒绝普通/管理员读取）→ 已锁屏。
+    """
+    ws = str(winsta_name or "").strip().lower()
+    if ws != "winsta0":
+        return False
+    if desk_opened:
+        dn = str(desk_name or "").strip().lower()
+        return bool(dn) and dn != "default"
+    try:
+        err = int(last_error or 0)
+    except (TypeError, ValueError):
+        err = 0
+    return err == 5
+
+
+def is_desktop_locked(log=None):
+    """检测当前 Windows 桌面是否已锁屏或处于安全桌面（<1ms 只读系统调用）。"""
+    log = log or _noop
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        uoi_name = 2
+        desktop_readobjects = 0x0001
+
+        user32.GetProcessWindowStation.restype = wt.HANDLE
+        user32.GetUserObjectInformationW.argtypes = [
+            wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
+            ctypes.POINTER(wt.DWORD),
+        ]
+        user32.GetUserObjectInformationW.restype = wt.BOOL
+        user32.OpenInputDesktop.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        user32.OpenInputDesktop.restype = wt.HANDLE
+        user32.CloseDesktop.argtypes = [wt.HANDLE]
+        user32.CloseDesktop.restype = wt.BOOL
+
+        ws = user32.GetProcessWindowStation()
+        if not ws:
+            return False
+        ws_buf = ctypes.create_unicode_buffer(128)
+        need = wt.DWORD(0)
+        if not user32.GetUserObjectInformationW(
+                ws, uoi_name, ws_buf, ctypes.sizeof(ws_buf), ctypes.byref(need)):
+            return False
+
+        ctypes.set_last_error(0)
+        h_desk = user32.OpenInputDesktop(0, False, desktop_readobjects)
+        err = ctypes.get_last_error()
+        if not h_desk:
+            return is_input_desktop_locked_state(ws_buf.value, False, "", err)
+        try:
+            d_buf = ctypes.create_unicode_buffer(128)
+            d_name = ""
+            if user32.GetUserObjectInformationW(
+                    h_desk, uoi_name, d_buf, ctypes.sizeof(d_buf), ctypes.byref(need)):
+                d_name = d_buf.value
+            return is_input_desktop_locked_state(ws_buf.value, True, d_name, 0)
+        finally:
+            try:
+                user32.CloseDesktop(h_desk)
+            except Exception:
+                pass
+    except Exception as exc:
+        log("锁屏检测异常（按未锁放行）：", repr(exc))
+        return False
+
+
 def strong_foreground(hwnd, log=None):
     """把窗口真正顶到前台（AttachThreadInput 绕过前台锁定）。"""
     log = log or _noop
@@ -3159,7 +3274,10 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                            typing_threshold_ms=None, foreground_fn=None,
                            draft_fn=None, since_self_send_ms=None,
                            self_send_grace_ms=2500, mentions=None,
-                           write_mentions_fn=None):
+                           write_mentions_fn=None,
+                           defer_elapsed_sec=0.0,
+                           max_non_wechat_defer_sec=None,
+                           fg_wechat_fn=None):
     """直接给独立聊天子窗发文字/图，不切主窗会话。
 
     返回 ``{"ok", "说", "文字已发", "图已发"}``。文字走
@@ -3199,6 +3317,17 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         _self_grace = max(0.0, float(self_send_grace_ms))
     except (TypeError, ValueError):
         _since_self, _self_grace = None, 0.0
+    try:
+        _defer_elapsed = max(0.0, float(defer_elapsed_sec or 0.0))
+    except (TypeError, ValueError):
+        _defer_elapsed = 0.0
+    try:
+        _max_non_wechat_defer = (
+            max(0.0, float(max_non_wechat_defer_sec))
+            if max_non_wechat_defer_sec is not None else None
+        )
+    except (TypeError, ValueError):
+        _max_non_wechat_defer = None
     try:
         typing_threshold = float(
             typing_threshold_ms if typing_threshold_ms is not None
@@ -3284,6 +3413,14 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             return int(idle_check())
         except Exception:
             return 10 ** 9
+
+    def _fg_wechat_now():
+        try:
+            if fg_wechat_fn is not None:
+                return bool(fg_wechat_fn())
+            return bool(window_belongs_to_wechat(_fg_now()))
+        except Exception:
+            return False
 
     fg_before = _fg_now()
     ime_before, ime_before_reason = _ime_now()
@@ -3545,7 +3682,14 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             self_send_grace_ms=_self_grace,
         )
         if defer:
-            return "typing", "%s，延后发送" % why2
+            if (background and not active and not fg_is_target
+                    and _max_non_wechat_defer is not None
+                    and _defer_elapsed >= _max_non_wechat_defer
+                    and not _fg_wechat_now()):
+                log("⚡ 独立子窗纯后台长时避让放行（非微信前台无 IME，已避让 %.0fs ≥ %.0fs｜idle=%sms）"
+                    % (_defer_elapsed, _max_non_wechat_defer, idle))
+            else:
+                return "typing", "%s，延后发送" % why2
         # 门禁已过：输入框里有字/读不到值都不再是阻塞条件，清掉或覆盖后继续。
         current = read_control_value(edit_ctrl)
         if current is None:

@@ -1,6 +1,6 @@
 {
   "name": "dsh-wechat-bridge",
-  "version": "1.4.0-enhanced.9",
+  "version": "1.4.0-enhanced.10",
   "description": "通到微信（增强版）：DSH AI 伙伴与微信 4.x 双向互通，支持独立子窗自动补弹/纯后台回车与真@/打字避让、原生 GIF 表情气泡与偷图反杀、五大公开站统一图文直读、定时轻提醒、好感度 v2 与称呼别名系统。",
   "license": "MIT",
   "type": "module",

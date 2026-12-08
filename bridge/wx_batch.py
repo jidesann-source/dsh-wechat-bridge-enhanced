@@ -12,7 +12,7 @@ import re
 
 HINT_MENTION = "（有人点你名了，必须回。）"
 HINT_MIXED_OWNER = "（主人在这批里说了话；这几句是他说的。）"
-HINT_PLAIN = "（这一小段攒着一起给你看的。想插话就自然接话，短说或连发几句都行，别写长篇大论；不想接就只回 [不回]。）"
+HINT_PLAIN = "（攒着发你的；想接就短说或连发几句，不写长篇大论，不接回 [不回]）"
 
 # 「[不回]」的几种写法：方括号、中文六角括号，中间允许空格
 SILENCE_MARK = re.compile(r"[\[【]\s*不回\s*[\]】]")
@@ -542,14 +542,10 @@ HOT_WINDOW_SEC = 55.0            # 伙伴发言后 55 秒内算热聊（收紧�
 HOT_COOLDOWN_STREAK = 2          # 未被点名连续自发接话满 2 轮，下一轮自动进入连聊降温
 COOLDOWN_FACTOR = 1.4            # 连聊降温倍率：常态基准 ×1.4（上限 90 秒）
 COOLDOWN_RESET_SEC = 180.0       # 超过 3 分钟没开口，连聊计数自动归零
-# 兼容旧常量：新逻辑走 resolve_streak_policy 的动态三档，默认值仍保留。
-STREAK_MUTE_LIMIT = 3            # 未被点名连续自发接话满 3 轮触发连聊熔断
-STREAK_MUTE_SEC = 600.0          # 连聊熔断静默冷却 10 分钟（600 秒）
-# 动态三档：按群近 60 秒活跃度自动切轮数 / 冷却秒。
-STREAK_TIER_FIXED = "固定配置"
-STREAK_TIER_FLOOD = "密群刷屏"
-STREAK_TIER_SLOW = "慢聊宽松"
-STREAK_TIER_NORMAL = "常态水群"
+# AI 乒乓防线：专治同群多 AI 无限互聊，同时不拉黑（真人顶号与群友聊天零影响）。
+AI_PINGPONG_LIMIT = 2            # 与标记 AI 号纯互聊（无真人/主人插话）满 2 轮即停火
+SOLO_PINGPONG_LIMIT = 4          # 未知单一非主人账号纯 1v1 互聊满 4 轮兜底停火
+AI_PINGPONG_COOL_SEC = 300.0     # 停火默认冷却 5 分钟（主人或真人插话立即提前解冻）
 MENTION_SILENCE_SEC = 5.0        # 点名：只要静默 5 秒就发
 FLOOD_WINDOW_SEC = 60.0          # 刷屏看最近 60 秒
 FLOOD_MSG_COUNT = 8              # 近 60 秒 >= 8 条 = 刷屏
@@ -603,33 +599,6 @@ def recent_stats(recent, now, window=FLOOD_WINDOW_SEC):
         "high": 对线,
         "flood": 条数 >= FLOOD_MSG_COUNT or 对线,
     }
-
-
-def resolve_streak_policy(stats, adaptive=True, fixed_limit=5,
-                          fixed_cool_sec=300.0):
-    """连聊熔断策略：自适应时按群活跃度动态切三档，关掉则用固定配置。
-
-    stats 来自 recent_stats()：count 近 60 秒条数、senders 发言人数、
-    flood 是否刷屏。返回 tier / limit / cool_sec / cooldown_streak。
-    limit 允许为 0（固定配置里填 0 = 完全关闭熔断）。
-    """
-    s = stats or {}
-    if not adaptive:
-        n = max(0, int(fixed_limit or 0))
-        return {
-            "tier": STREAK_TIER_FIXED,
-            "limit": n,
-            "cool_sec": max(0.0, float(fixed_cool_sec or 0.0)),
-            "cooldown_streak": max(1, n - 1) if n >= 2 else 2,
-        }
-    if s.get("flood"):
-        return {"tier": STREAK_TIER_FLOOD, "limit": 3,
-                "cool_sec": 480.0, "cooldown_streak": 2}
-    if int(s.get("count") or 0) <= 2 and int(s.get("senders") or 0) <= 2:
-        return {"tier": STREAK_TIER_SLOW, "limit": 6,
-                "cool_sec": 180.0, "cooldown_streak": 4}
-    return {"tier": STREAK_TIER_NORMAL, "limit": 5,
-            "cool_sec": 300.0, "cooldown_streak": 3}
 
 
 def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=None,
@@ -818,105 +787,203 @@ def resolve_takeover(entries, pairs, pending, now):
     return table, pend
 
 
-def should_mute_streak(consecutive_replies, last_spoke_at, now, rows,
-                       is_master_fn=None, limit=STREAK_MUTE_LIMIT,
-                       cool_sec=STREAK_MUTE_SEC):
-    """「群聊连聊硬熔断」判定：未被点名连续自发接话满 limit 轮时静默。
-
-    返回 (是否熔断, 原因)：
-      - limit <= 0（关闭熔断）           -> (False, "")
-      - 未满 limit                        -> (False, "")
-      - 已满且距上次发言 >= cool_sec      -> (False, "expired") 冷却期满解除
-      - 本批有人 @ 我                     -> (False, "at_me")    点名立刻放行
-      - 本批有主人发言                    -> (False, "master")   主人立刻放行
-      - 其余                              -> (True, "streak_mute")
-    """
-    n_limit = int(limit or 0)
-    if n_limit <= 0:
-        return False, ""
-    n_cool = float(cool_sec or 0.0)
-    if int(consecutive_replies or 0) < n_limit:
-        return False, ""
-    if float(last_spoke_at or 0) > 0 and \
-            (float(now) - float(last_spoke_at)) >= n_cool:
-        return False, "expired"
-    for r in rows or []:
-        if bool(r.get("at")):
-            return False, "at_me"
-    if is_master_fn is not None:
-        for r in rows or []:
-            if is_master_fn(r.get("sid"), r.get("谁")):
-                return False, "master"
-    return True, "streak_mute"
+def normalize_ai_accounts(raw):
+    """把「AI乒乓账号」配置清洗为去重小写集合（支持 list 或逗号/换行字符串）。"""
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        parts = re.split(r"[,，\r\n]+", raw)
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        parts = []
+        for item in raw:
+            parts.extend(re.split(r"[,，\r\n]+", str(item or "")))
+    else:
+        return frozenset()
+    return frozenset(p.strip().lower() for p in parts if p and p.strip())
 
 
-# 熔断静默期间错过的群聊，暂存成轻量摘要；恢复放行时作为背景附在首包前。
-MUTE_BUFFER_MAX_ROWS = 30
-MUTE_BUFFER_TTL_SEC = 1800.0
+def _empty_pingpong_state():
+    return {
+        "ai_streak": 0,
+        "solo_sid": "",
+        "solo_streak": 0,
+        "last_reply_at": 0.0,
+        "muted_until": 0.0,
+        "mute_kind": "",
+    }
 
 
-def append_mute_buffer(buf, rows, now, max_rows=MUTE_BUFFER_MAX_ROWS,
-                       ttl_sec=MUTE_BUFFER_TTL_SEC):
-    """把新错过的行并入积压缓冲（纯函数，不改传入的 buf）。
-
-    只保留 t/谁/文 三个字段：图、表情引用、at、sid 等一律剥离，避免唤醒时
-    带图爆 token 或干扰权限判定。返回 {"rows": kept, "dropped": dropped}。
-    """
-    now = float(now)
-    ttl_sec = float(ttl_sec)
-    max_rows = max(1, int(max_rows))
-    old_rows = []
-    dropped = 0
-    if isinstance(buf, dict):
-        old_rows = list(buf.get("rows") or [])
-        dropped = int(buf.get("dropped") or 0)
-        old_rows = [r for r in old_rows
-                    if isinstance(r, dict)
-                    and (now - float(r.get("t") or 0)) <= ttl_sec]
-        if not old_rows:
-            dropped = 0
-    fresh = []
+def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
+    """分析本批发言人构成，区分主人 / 标记 AI 号 / 其他真人 / 未知单人 1v1。"""
+    ai_set = (ai_accounts if isinstance(ai_accounts, (set, frozenset))
+              else normalize_ai_accounts(ai_accounts))
+    has_master = False
+    has_ai = False
+    has_other_human = False
+    sender_keys = set()
+    non_ai_keys = set()
     for r in rows or []:
         if not isinstance(r, dict):
             continue
-        item = {
-            "t": float(r.get("t") or now),
-            "谁": str(r.get("谁") or "某人"),
-            "文": (str(r.get("文") or "").strip() or "（图）"),
-        }
-        if (now - item["t"]) <= ttl_sec:
-            fresh.append(item)
-    merged = old_rows + fresh
-    if len(merged) > max_rows:
-        dropped += len(merged) - max_rows
-        merged = merged[-max_rows:]
-    return {"rows": merged, "dropped": dropped}
+        sid = str(r.get("sid") or "").strip()
+        name = str(r.get("谁") or "").strip()
+        key = (sid or name).lower()
+        if key:
+            sender_keys.add(key)
+        if is_master_fn is not None and is_master_fn(sid, name):
+            has_master = True
+            continue
+        if ai_set and ((sid and sid.lower() in ai_set) or (name and name.lower() in ai_set)):
+            has_ai = True
+            continue
+        has_other_human = True
+        if key:
+            non_ai_keys.add(key)
+    only_ai = bool(has_ai and not has_master and not has_other_human)
+    solo_key = (next(iter(non_ai_keys))
+                if (not has_master and not has_ai and len(non_ai_keys) == 1)
+                else "")
+    return {
+        "has_master": has_master,
+        "has_ai": has_ai,
+        "has_other_human": has_other_human,
+        "only_ai": only_ai,
+        "solo_key": solo_key,
+        "sender_keys": frozenset(sender_keys),
+    }
 
 
-def pop_mute_buffer(buf, now, ttl_sec=MUTE_BUFFER_TTL_SEC):
-    """取出仍未过期的积压行；全部过期或不是 dict 时返回 ([], 0)。"""
-    if not isinstance(buf, dict):
-        return [], 0
+def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
+                        ai_limit=AI_PINGPONG_LIMIT,
+                        solo_limit=SOLO_PINGPONG_LIMIT,
+                        cool_sec=AI_PINGPONG_COOL_SEC):
+    """AI 乒乓防线闸门（纯函数，不修改入参）。
+
+    返回 (blocked, reason, remaining_sec, new_state, batch_tag)：
+      - ai_limit <= 0：防线关闭，一律放行。
+      - 停火冷却期中：
+          * 冷却期满 -> 自动解除并放行 ("expired")
+          * 主人发言 -> 立即解冻并放行 ("master_release")
+          * ai_list 停火时任意非 AI 真人发言 -> 立即解冻并放行 ("human_release")
+          * solo_1v1 停火时除 solo_sid 外的其他人发言 -> 立即解冻并放行 ("other_release")
+          * 否则（仍是 AI 号或那个 solo 人，哪怕 @ 我或喊名字）-> 拦截跳过！
+      - 非停火期：超过闲置窗口自动清旧计数；有真人/主人发言清 ai_streak；
+        已满阈值且无真人插话 -> 进入停火并拦截。
+    """
     now = float(now)
-    ttl_sec = float(ttl_sec)
-    valid = [r for r in (buf.get("rows") or [])
-             if isinstance(r, dict)
-             and (now - float(r.get("t") or 0)) <= ttl_sec]
-    if not valid:
-        return [], 0
-    return valid, int(buf.get("dropped") or 0)
+    n_ai = max(0, int(ai_limit or 0))
+    n_solo = max(0, int(solo_limit or 0))
+    n_cool = max(0.0, float(cool_sec or 0.0))
+    info = classify_batch_senders(rows, ai_accounts, is_master_fn)
+    batch_tag = {
+        "only_ai": info["only_ai"],
+        "solo_key": info["solo_key"],
+        "has_human": bool(info["has_master"] or info["has_other_human"]),
+    }
+
+    if n_ai <= 0:
+        return False, "", 0.0, _empty_pingpong_state(), batch_tag
+
+    cur = _empty_pingpong_state()
+    if isinstance(state, dict):
+        cur.update({
+            "ai_streak": max(0, int(state.get("ai_streak") or 0)),
+            "solo_sid": str(state.get("solo_sid") or "").strip().lower(),
+            "solo_streak": max(0, int(state.get("solo_streak") or 0)),
+            "last_reply_at": float(state.get("last_reply_at") or 0.0),
+            "muted_until": float(state.get("muted_until") or 0.0),
+            "mute_kind": str(state.get("mute_kind") or ""),
+        })
+
+    # 1. 已在停火冷却期
+    if cur["muted_until"] > 0.0:
+        if now >= cur["muted_until"]:
+            return False, "expired", 0.0, _empty_pingpong_state(), batch_tag
+        if info["has_master"]:
+            return False, "master_release", 0.0, _empty_pingpong_state(), batch_tag
+        if cur["mute_kind"] == "ai_list" and info["has_other_human"]:
+            return False, "human_release", 0.0, _empty_pingpong_state(), batch_tag
+        if cur["mute_kind"] == "solo_1v1":
+            other_present = any(k != cur["solo_sid"] for k in info["sender_keys"])
+            if other_present or info["has_ai"]:
+                return False, "other_release", 0.0, _empty_pingpong_state(), batch_tag
+        rem = max(0.0, cur["muted_until"] - now)
+        return True, cur["mute_kind"] or "ai_list", rem, cur, batch_tag
+
+    # 2. 非停火期：长时间无回复则自然归零
+    idle_reset = max(COOLDOWN_RESET_SEC, n_cool)
+    if cur["last_reply_at"] > 0.0 and (now - cur["last_reply_at"]) >= idle_reset:
+        cur = _empty_pingpong_state()
+
+    if info["has_master"] or info["has_other_human"]:
+        cur["ai_streak"] = 0
+    if not info["solo_key"] or info["solo_key"] != cur["solo_sid"]:
+        cur["solo_sid"] = ""
+        cur["solo_streak"] = 0
+
+    if info["only_ai"] and cur["ai_streak"] >= n_ai:
+        if n_cool > 0.0:
+            cur["muted_until"] = now + n_cool
+            cur["mute_kind"] = "ai_list"
+            return True, "ai_list", n_cool, cur, batch_tag
+        return True, "ai_list", 0.0, cur, batch_tag
+
+    if n_solo > 0 and info["solo_key"] and info["solo_key"] == cur["solo_sid"] and cur["solo_streak"] >= n_solo:
+        if n_cool > 0.0:
+            cur["muted_until"] = now + n_cool
+            cur["mute_kind"] = "solo_1v1"
+            return True, "solo_1v1", n_cool, cur, batch_tag
+        return True, "solo_1v1", 0.0, cur, batch_tag
+
+    return False, "", 0.0, cur, batch_tag
 
 
-def format_mute_recap(rows, dropped=0):
-    """把积压行拼成一段背景说明；没有有效行时返回空串。"""
-    if not rows:
-        return ""
-    lines = []
-    for r in rows:
-        t = float(r.get("t") or 0)
-        stamp = time.strftime("%H:%M", time.localtime(t)) if t else "??:??"
-        lines.append("[%s] %s：%s" % (
-            stamp, r.get("谁") or "某人", (r.get("文") or "（图）").strip()))
-    drop_note = ("，已省略更早 %d 条" % int(dropped)) if int(dropped or 0) > 0 else ""
-    return ("（以下为刚才连聊熔断静默期间错过的群聊记录（共 %d 条%s），"
-            "仅作背景参考：\n%s\n）" % (len(rows), drop_note, "\n".join(lines)))
+def record_pingpong_reply(state, batch_tag, now,
+                          ai_limit=AI_PINGPONG_LIMIT,
+                          solo_limit=SOLO_PINGPONG_LIMIT,
+                          cool_sec=AI_PINGPONG_COOL_SEC):
+    """小鲸鱼真实发出一条群回复后，更新乒乓计数；满轮立即挂停火冷却。"""
+    now = float(now)
+    n_ai = max(0, int(ai_limit or 0))
+    n_solo = max(0, int(solo_limit or 0))
+    n_cool = max(0.0, float(cool_sec or 0.0))
+    if n_ai <= 0 or not isinstance(batch_tag, dict):
+        return _empty_pingpong_state()
+
+    cur = _empty_pingpong_state()
+    if isinstance(state, dict):
+        cur.update({
+            "ai_streak": max(0, int(state.get("ai_streak") or 0)),
+            "solo_sid": str(state.get("solo_sid") or "").strip().lower(),
+            "solo_streak": max(0, int(state.get("solo_streak") or 0)),
+            "last_reply_at": float(state.get("last_reply_at") or 0.0),
+            "muted_until": float(state.get("muted_until") or 0.0),
+            "mute_kind": str(state.get("mute_kind") or ""),
+        })
+
+    if batch_tag.get("only_ai"):
+        cur["ai_streak"] += 1
+        cur["solo_sid"] = ""
+        cur["solo_streak"] = 0
+        cur["last_reply_at"] = now
+        if cur["ai_streak"] >= n_ai and n_cool > 0.0:
+            cur["muted_until"] = now + n_cool
+            cur["mute_kind"] = "ai_list"
+        return cur
+
+    solo_key = str(batch_tag.get("solo_key") or "").strip().lower()
+    if solo_key:
+        cur["ai_streak"] = 0
+        if cur["solo_sid"] == solo_key:
+            cur["solo_streak"] += 1
+        else:
+            cur["solo_sid"] = solo_key
+            cur["solo_streak"] = 1
+        cur["last_reply_at"] = now
+        if n_solo > 0 and cur["solo_streak"] >= n_solo and n_cool > 0.0:
+            cur["muted_until"] = now + n_cool
+            cur["mute_kind"] = "solo_1v1"
+        return cur
+
+    # 有真人多人或主人参与的正常回复：彻底清零
+    return _empty_pingpong_state()

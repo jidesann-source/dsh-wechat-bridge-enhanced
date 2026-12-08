@@ -46,11 +46,10 @@ from wx_batch import (plan_packages, batch_text, hint_for, strip_silence, image_
                      merge_room_names, prune_room_names, name_map_from_table, at_names,
                      resolve_takeover, batch_pacing, backoff_after, backoff_label,
                      backoff_active, pacing_summary, TIER_FIXED, TIER_MENTION,
-                     resolve_streak_policy, recent_stats,
                      BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC, FLOOD_WINDOW_SEC,
                      HOT_WINDOW_SEC, COOLDOWN_RESET_SEC, JITTER_MAX,
-                     STREAK_MUTE_LIMIT, STREAK_MUTE_SEC, should_mute_streak,
-                     append_mute_buffer, pop_mute_buffer, format_mute_recap,
+                     AI_PINGPONG_LIMIT, SOLO_PINGPONG_LIMIT, AI_PINGPONG_COOL_SEC,
+                     normalize_ai_accounts, check_pingpong_gate, record_pingpong_reply,
                      chat_target_matches, is_placeholder_chat_title,
                      match_popout_window, resolve_mention_aliases, build_self_names)
 from wx_media import (
@@ -60,7 +59,7 @@ from wx_media import (
     parse_system_event, resolve_pat_sender_name, parse_voice_meta, parse_emoji_attrs,
     sticker_ref_id, append_sticker_ref, is_static_meme_candidate,
     fetch_sticker_bytes, transcribe_voice, prepare_image_for_paste,
-    clipboard_text_guard,
+    clipboard_text_guard, is_sent_image_message,
 )
 from wx_ops import (
     HealthTracker, PopoutAutoGuard, calc_typing_delay, calc_reply_pacing_delay, calc_defer_retry,
@@ -70,11 +69,12 @@ from wx_ops import (
     is_master_rotate_command,
 )
 from wx_window import (
+    classify_main_draft_gate,
     compose_mentions_fallback_text,
     detect_fullscreen_app, detect_ime_active, draft_has_content,
     ensure_gui_main_window, ensure_popout_windows, enum_popout_windows, find_main_window,
     find_popout_input, fix_window, get_idle_ms,
-    install_cursor_guard_click, park_popout_windows, plan_missing_popouts, popout_display_names, read_control_value,
+    install_cursor_guard_click, is_desktop_locked, park_popout_windows, plan_missing_popouts, popout_display_names, read_control_value,
     put_image_dib, put_image_for_paste, restore_window, restrict_to_wechat_processes,
     sanitize_normal_position, send_via_popout_window, set_clipboard_text,
     should_defer_fastpath, snapshot_window, strong_foreground, wait_for_user_idle,
@@ -84,6 +84,7 @@ from wx_window import (
 # 收图后做一次轻量「是否纯白/全透明」体检：微信 4.x 的 wxgf（HEVC）转 JPEG 时
 # 偶尔只解到白色首帧/丢透明层，必须在这里发现并换缩略图档，否则视觉模型只能看到白图。
 from wx_vision import image_info as _图片体检
+from wx_doc import analyze_document, format_doc_summary, is_readable_doc_card
 
 # 旧内联实现已删：发图前预处理 / 剪贴板纯文本保护统一由 wx_media 提供，
 # 独立子窗写剪贴板由 wx_window 提供。保留短别名，调用点不用满文件改。
@@ -162,7 +163,13 @@ def _get_logger():
             except Exception:
                 pass
         added = False
-        for path in (LOG_HOME_PATH, LOG_PATH):
+        env_log = str(os.environ.get("DSH_WECHAT_BRIDGE_LOG_FILE") or "").strip()
+        if env_log.lower() in ("null", "none", "off", "nul"):
+            logger.addHandler(logging.NullHandler())
+            _LOG = logger
+            return logger
+        cand_paths = ([env_log] if env_log else []) + [LOG_HOME_PATH, LOG_PATH]
+        for path in cand_paths:
             try:
                 logger.addHandler(make_rotating_handler(path))
                 added = True
@@ -399,8 +406,8 @@ CFG = {
     "自动清理天数": 7,
     "异常桌面通知": True,
     "语音转文字": False,
-    "语音接口": "",
-    "语音模型": "FunAudioLLM/SenseVoiceSmall",
+    "语音接口": "local",
+    "语音模型": "",
 }
 CFG_TS = 0.0
 
@@ -518,11 +525,11 @@ def refresh_config():
             "批最长秒": max(0.0, float(src.get("批最长秒") or 90)),
             "批过期秒": max(0.0, float(src.get("批过期秒") or 120)),
             "批自适应": bool(src.get("批自适应", True)),
-            "连聊熔断自适应": bool(src.get("连聊熔断自适应", True)),
-            "连聊熔断轮数": max(0, min(50, int(
-                src.get("连聊熔断轮数") if src.get("连聊熔断轮数") is not None else 5))),
-            "连聊熔断冷却秒": max(0.0, min(3600.0, float(
-                src.get("连聊熔断冷却秒") if src.get("连聊熔断冷却秒") is not None else 300))),
+            "AI乒乓账号": normalize_ai_accounts(src.get("AI乒乓账号")),
+            "AI乒乓上限": max(0, min(20, int(
+                src.get("AI乒乓上限") if src.get("AI乒乓上限") is not None else AI_PINGPONG_LIMIT))),
+            "AI乒乓冷却秒": max(0.0, min(3600.0, float(
+                src.get("AI乒乓冷却秒") if src.get("AI乒乓冷却秒") is not None else AI_PINGPONG_COOL_SEC))),
             "优先独立子窗": bool(src.get("优先独立子窗", True)),
             "启动自动弹子窗": bool(src.get("启动自动弹子窗", True)),
             "副屏常驻": bool(src.get("副屏常驻", True)),
@@ -533,9 +540,8 @@ def refresh_config():
                 src.get("自动清理天数") if src.get("自动清理天数") is not None else 7, 7),
             "异常桌面通知": bool(src.get("异常桌面通知", True)),
             "语音转文字": bool(src.get("语音转文字", False)),
-            "语音接口": str(src.get("语音接口") or "").strip(),
-            "语音模型": str(src.get("语音模型") or "FunAudioLLM/SenseVoiceSmall").strip()
-            or "FunAudioLLM/SenseVoiceSmall",
+            "语音接口": str(src.get("语音接口") or "").strip() or "local",
+            "语音模型": str(src.get("语音模型") or "").strip(),
         }
         # 设置页改完「点名触发词」立即合并进全局 ALIASES，无需重启桥接。
         ALIASES = resolve_mention_aliases(CFG.get("点名触发词"), CLI_ALIASES)
@@ -641,7 +647,7 @@ _RE_REFER_EMOJI_MD5 = re.compile(
 _RE_REFER_HEX32 = re.compile(
     r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])")
 _RE_REFER_TITLE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.S | re.I)
-_RE_IMG_MD5 = re.compile(r'md5="([0-9a-fA-F]{32})"')
+_RE_IMG_MD5 = re.compile(r'(?:md5="([0-9a-fA-F]{32})"|<emoticonmd5>\s*([0-9a-fA-F]{32})\s*</emoticonmd5>)', re.I)
 _RE_IMG_AES = re.compile(r'aeskey="([0-9a-fA-F]{16,64})"')
 
 # 图片引用键（md5 / aeskey / svrid / 会话内 local_id）→ 本地路径。上限 500，
@@ -774,7 +780,7 @@ def 图指纹列表(text):
     out = []
     for pattern in (_RE_IMG_MD5, _RE_IMG_AES):
         for m in pattern.finditer(s):
-            key = m.group(1).lower()
+            key = next((g for g in m.groups() if g), "").lower()
             if key and key not in out:
                 out.append(key)
     return out
@@ -1388,6 +1394,32 @@ def 引用正文(raw):
             fps.append(hex_m.group(1).lower())
         return "引用了一张图片", fps
     return clean_text(inner), []
+
+
+def _提取引用文档(raw):
+    """若 <refermsg> 引用的是一份可读文档（PDF/Word/Excel/PPT/TXT 等），返回 {card, svrid}；否则 None。"""
+    if not raw or "<refermsg" not in str(raw).lower():
+        return None
+    blocks = _REFER_BLOCK.findall(str(raw))
+    if not blocks:
+        return None
+    block = blocks[-1]
+    rm_content = _RE_REFER_CONTENT.search(block)
+    if not rm_content:
+        return None
+    code = _解引用转义(_去CDATA(rm_content.group(1))).strip()
+    if not code.lower().startswith(("<?xml", "<msg", "<appmsg")):
+        return None
+    ref_card = parse_appmsg_xml(code)
+    if not is_readable_doc_card(ref_card):
+        return None
+    svrid = ""
+    ms = _RE_REFER_SVRID.search(block)
+    if ms:
+        val = html.unescape(ms.group(1)).strip()
+        if val.isdigit():
+            svrid = val
+    return {"card": ref_card, "svrid": svrid}
 
 
 # ---------- HTTP ----------
@@ -2459,11 +2491,8 @@ def main():
 
                 h = _微信主窗()
                 if h:
-                    if not CFG.get("固定窗口"):
-                        sanitize_normal_position(h, log=log)
+                    sanitize_normal_position(h, log=log)
                     win32gui.ShowWindow(h, 9)          # SW_RESTORE
-                    # 恢复显示会按系统记的「正常位置」把窗口打回旧尺寸（600×541 的窄窗口），
-                    # 窄窗口的会话列表/搜索框不在 UIA 树里，切会话必失败 —— 摆回来
                     _固定窗口(强制=True)
                     if not _强设前台(h):
                         # 退路：先最小化再恢复，有时也能把焦点拿回来
@@ -2685,7 +2714,7 @@ def main():
         try:
             u = _chat_username(chat)
             for m in db.get_messages(u, limit=8) or []:
-                if m.get("type") in _SENT_IMAGE_TYPES:
+                if is_sent_image_message(m):
                     return float(m.get("create_time") or 0)
         except Exception:
             pass
@@ -2696,7 +2725,7 @@ def main():
         try:
             u = _chat_username(chat)
             for m in db.get_messages(u, limit=4) or []:
-                if m.get("type") in _SENT_IMAGE_TYPES and float(m.get("create_time") or 0) >= since - 2:
+                if is_sent_image_message(m) and float(m.get("create_time") or 0) >= since - 2:
                     return True
         except Exception:
             pass
@@ -2708,7 +2737,7 @@ def main():
             u = _chat_username(chat)
             n = 0
             for m in db.get_messages(u, limit=12) or []:
-                if (m.get("type") in _SENT_IMAGE_TYPES
+                if (is_sent_image_message(m)
                         and float(m.get("create_time") or 0) > float(since) + 0.5):
                     n += 1
             return n
@@ -2765,7 +2794,8 @@ def main():
             return True
 
     def _独立子窗发送(win_info, text, images, chat, chat_id, allow_focus_fallback=True,
-                  since_self_send_ms=None, mentions=None, as_sticker=False):
+                  since_self_send_ms=None, mentions=None, as_sticker=False,
+                  defer_elapsed_sec=0.0, max_non_wechat_defer_sec=None):
         """给 wx_window.send_via_popout_window 注入本程序的查库/剪贴板回调。"""
         _dual = bool(CFG.get("表情包GIF双帧兼容", True))
 
@@ -2814,6 +2844,8 @@ def main():
             allow_focus_fallback=allow_focus_fallback,
             since_self_send_ms=since_self_send_ms,
             mentions=mentions,
+            defer_elapsed_sec=defer_elapsed_sec,
+            max_non_wechat_defer_sec=max_non_wechat_defer_sec,
         )
 
     def _uia_保活线程():
@@ -2922,20 +2954,16 @@ def main():
         except Exception:
             return False
 
-    def _主窗有主人草稿(chat, text):
-        """主窗输入框是否可能是主人草稿；返回 ``(有草稿, 原因)``。
+    def _主窗草稿门禁(chat, text):
+        """主窗输入框是否可能是主人草稿；返回 ``(有草稿, defer_kind, 原因)``。
 
-        只有精确等于本次待发段、或库里确认已发送过的残留才允许清掉；
-        placeholder / 零宽字符 / 读不到值都按「不能硬清」处理。
+        只有精确等于本次待发段、或内存确认已发送过的残留才允许清掉；
+        读不到输入框（``uia_unready``）与真实草稿（``typing``）严格区分。
         """
         try:
             框 = _框里的字()
         except Exception:
             框 = None
-        if 框 is None:
-            return True, "读不到输入框内容，无法确认是否主人草稿"
-        if not draft_has_content(框):
-            return False, ""
         pending = set()
         try:
             if text:
@@ -2943,16 +2971,12 @@ def main():
                 pending.add(str(text))
         except Exception:
             pass
-        if 框 in pending:
-            return False, "自身待发残留"
-        try:
-            # 只认「本进程确实发过」的内存记录；绝不拿 _already_sent 误认
-            # 对方刚发来的同文消息（那会把主人草稿当成自己的残留清掉）。
-            if _段已发过(框):
-                return False, "已发残留"
-        except Exception:
-            pass
-        return True, "输入框有非空草稿"
+        return classify_main_draft_gate(框, pending_texts=pending, is_sent_fn=_段已发过)
+
+    def _主窗有主人草稿(chat, text):
+        """兼容包装：返回 ``(有草稿, 原因)``。"""
+        有草稿, _kind, 原因 = _主窗草稿门禁(chat, text)
+        return 有草稿, 原因
 
     def _kick_enter(最多=3):
         """把卡在输入框里的话踹出去，返回 True 表示框已空。
@@ -3032,7 +3056,7 @@ def main():
             log("补回车失败：%r" % (e,))
             return False
 
-    def send_one(item):
+    def send_one(item, defer_elapsed_sec=0.0):
         text = str(item.get("text") or "").strip()
         chat = str(item.get("chat") or "").strip()
         chat_id = str(item.get("chatId") or "").strip()
@@ -3159,77 +3183,82 @@ def main():
                 return {"ok": False, "说": "UIA 起不来，先不发（5 分钟内不再试，免得它乱点桌面）"}
             # 方向 0（零抢焦点免避让通道）：纯文字 + 命中独立聊天子窗时，先直接走
             # ValuePattern + 纯后台 PostMessage 回车（不碰焦点/鼠标/剪贴板），主人边打字/打游戏也不受打扰；
-            # 只有纯后台没吃下、或者要发图/回退主窗时，才进入下面的停手避让。
+            # 先匹配目标独立子窗：无匹配子窗时不跑快通道门禁与虚假放行日志，直接进常规路径。
             if CFG.get("优先独立子窗", True) and text and not images:
-                _快fg前 = _前台窗口()
-                _快fg是微信 = False
-                try:
-                    _快fg是微信 = bool(window_belongs_to_wechat(_快fg前))
-                except Exception:
-                    _快fg是微信 = False
-                # 先枚举并匹配目标子窗：既给下面发送用，也用于判断「刚发完的
-                # 目标子窗有没有主人草稿」。有草稿/读不到时不给自身发送宽限。
                 try:
                     _快子窗们 = _枚举微信独立子窗()
                 except Exception:
                     _快子窗们 = []
                 _快窗, _快原因 = match_popout_window(
                     _快子窗们, chat, chat_id, _会话别名(chat))
-                # 自身发送宽限只对「目标子窗正好在前台」生效：主人在微信主窗
-                # 或别的窗口打字时 idle 是真实用户活动，绝不能被自己刚发完吞掉。
-                _快fg是目标 = False
                 if _快窗 is not None:
+                    _快fg前 = _前台窗口()
+                    _快fg是微信 = False
+                    try:
+                        _快fg是微信 = bool(window_belongs_to_wechat(_快fg前))
+                    except Exception:
+                        _快fg是微信 = False
+                    # 自身发送宽限只对「目标子窗正好在前台」生效：主人在微信主窗
+                    # 或别的窗口打字时 idle 是真实用户活动，绝不能被自己刚发完吞掉。
+                    _快fg是目标 = False
                     try:
                         _快fg是目标 = bool(
                             _快fg前 and int(_快窗.get("hwnd") or 0) == int(_快fg前))
                     except Exception:
                         _快fg是目标 = False
-                _自发距今 = None
-                try:
-                    if _最近自发时间[0] > 0:
-                        _自发距今 = max(
-                            0.0, (time.monotonic() - _最近自发时间[0]) * 1000.0)
-                except Exception:
                     _自发距今 = None
-                _快草稿 = False
-                if _快窗 is not None and _自发距今 is not None and _自发距今 < 2500:
-                    _快草稿 = _独立子窗有草稿(_快窗)
-                # 快通道不再盲目免避让：进入纯后台写入前，先过「输入法 / 打字」联合门禁。
-                # 前台不是微信也用 4s 阈值（中文输入/思考停顿 2~3 秒很常见）；
-                # 前台是微信同样 4s。桥自己刚发完 < 2.5s、目标子窗正好在前台、
-                # 无草稿且 IME 未激活时，idle 很可能是自己发送重置的，才给宽限。
-                if CFG.get("用户活跃避让", True) and not item.get("urgent"):
-                    _快ime, _快ime原因 = _ime状态()
-                    _快idle = _取idle_ms()
-                    _在打字, _打字原因 = should_defer_fastpath(
-                        _快ime, _快idle, _快fg是微信,
-                        fast_idle_ms=_快通道非微信打字阈值(),
-                        wechat_idle_ms=_快通道打字阈值(),
-                        since_self_send_ms=_自发距今,
-                        self_send_grace_ms=2500,
-                        draft_active=_快草稿,
-                        fg_is_target=_快fg是目标,
-                    )
-                    if _在打字:
-                        log("⏸ 快通道门禁命中（%s｜ime=%s idle=%sms｜fg是微信=%s），"
-                            "本条延后，绝不 SetValue/PostMessage：%s" % (
-                                _打字原因, _快ime, _快idle, _快fg是微信, chat))
-                        return {
-                            "ok": False, "defer": True, "defer_kind": "typing",
-                            "说": "主人正在打字/输入法组合（%s），延后发送（零抢焦点）" % _打字原因,
-                        }
-                    if (_自发距今 is not None and _自发距今 < 2500
-                            and _快fg是微信 and _快fg是目标
-                            and not _快ime and not _快草稿):
-                        log("⚡ 快通道自身发送宽限：距上次桥自发 %.0fms，"
-                            "idle=%sms 视为自身重置，不误判主人打字：%s" % (
-                                _自发距今, _快idle, chat))
-                _发送遥测("快通道遥测 前", _快fg前)
-                if _快窗 is not None:
+                    try:
+                        if _最近自发时间[0] > 0:
+                            _自发距今 = max(
+                                0.0, (time.monotonic() - _最近自发时间[0]) * 1000.0)
+                    except Exception:
+                        _自发距今 = None
+                    _快草稿 = False
+                    if _自发距今 is not None and _自发距今 < 2500:
+                        _快草稿 = _独立子窗有草稿(_快窗)
+                    # 快通道不再盲目免避让：进入纯后台写入前，先过「输入法 / 打字」联合门禁。
+                    if CFG.get("用户活跃避让", True) and not item.get("urgent"):
+                        _快ime, _快ime原因 = _ime状态()
+                        _快idle = _取idle_ms()
+                        _非微上限 = 20.0
+                        _在打字, _打字原因 = should_defer_fastpath(
+                            _快ime, _快idle, _快fg是微信,
+                            fast_idle_ms=_快通道非微信打字阈值(),
+                            wechat_idle_ms=_快通道打字阈值(),
+                            since_self_send_ms=_自发距今,
+                            self_send_grace_ms=2500,
+                            draft_active=_快草稿,
+                            fg_is_target=_快fg是目标,
+                            defer_elapsed_sec=defer_elapsed_sec,
+                            max_non_wechat_defer_sec=_非微上限,
+                        )
+                        if _在打字:
+                            log("⏸ 快通道门禁命中（%s｜ime=%s idle=%sms｜fg是微信=%s），"
+                                "本条延后，绝不 SetValue/PostMessage：%s" % (
+                                    _打字原因, _快ime, _快idle, _快fg是微信, chat))
+                            return {
+                                "ok": False, "defer": True, "defer_kind": "typing",
+                                "说": "主人正在打字/输入法组合（%s），延后发送（零抢焦点）" % _打字原因,
+                            }
+                        if (not _快fg是微信 and not _快ime
+                                and _快idle < _快通道非微信打字阈值()
+                                and float(defer_elapsed_sec or 0.0) >= _非微上限):
+                            log("⚡ 快通道长时避让保护放行（非微信前台无 IME，已避让 %.0fs ≥ %.0fs｜idle=%sms）：%s" % (
+                                float(defer_elapsed_sec or 0.0), _非微上限, _快idle, chat))
+                        if (_自发距今 is not None and _自发距今 < 2500
+                                and _快fg是微信 and _快fg是目标
+                                and not _快ime and not _快草稿):
+                            log("⚡ 快通道自身发送宽限：距上次桥自发 %.0fms，"
+                                "idle=%sms 视为自身重置，不误判主人打字：%s" % (
+                                    _自发距今, _快idle, chat))
+                    _非微上限 = 20.0 if (CFG.get("用户活跃避让", True) and not item.get("urgent")) else None
+                    _发送遥测("快通道遥测 前", _快fg前)
                     _快结果 = _独立子窗发送(
                         _快窗, text, [], chat, chat_id, allow_focus_fallback=False,
                         since_self_send_ms=_自发距今,
                         mentions=mention_specs,
+                        defer_elapsed_sec=defer_elapsed_sec,
+                        max_non_wechat_defer_sec=_非微上限,
                     )
                     if not (_快结果 or {}).get("defer"):
                         _尝试["活跃"] = True
@@ -3257,6 +3286,13 @@ def main():
                         _fs_app or "全屏窗口", chat))
                     return {"ok": False, "defer": True, "defer_kind": "fullscreen",
                             "说": "全屏应用运行中（%s），暂缓抢焦点发送" % (_fs_app or "全屏")}
+
+            # 锁屏 / 安全桌面护航：主窗切会话与焦点发送在锁屏下必然失效并空转 8 秒 open_chat，
+            # 毫秒级识别后直接温和延后，不唤醒主窗也不误标为 typing。
+            if not item.get("urgent") and is_desktop_locked(log):
+                log("🔒 当前处于锁屏/安全桌面，暂缓主窗发送（跳过 open_chat）：%s" % chat)
+                return {"ok": False, "defer": True, "defer_kind": "locked",
+                        "说": "桌面已锁定或处于安全桌面，暂缓主窗发送"}
 
             # 方向 3：主人刚在用键鼠 / 输入法还在组合就先避让等停手（默认 4 秒，最多等 30 秒）；
             # 等满 30 秒仍不满足则延后重排，绝不硬抢焦点打断输入。
@@ -3370,6 +3406,20 @@ def main():
                     if _defer:
                         return _defer
                     _ensure_wechat_ready(前台=True)
+                    if not item.get("urgent") and is_desktop_locked(log):
+                        log("🔒 切主窗前检测到锁屏/安全桌面，跳过 open_chat：%s" % chat)
+                        return {"ok": False, "defer": True, "defer_kind": "locked",
+                                "说": "桌面已锁定或处于安全桌面，暂缓切主窗"}
+                    try:
+                        import win32gui as _wg_chk
+
+                        _h_chk = _微信主窗()
+                        if _h_chk and (_wg_chk.IsIconic(_h_chk) or not _wg_chk.IsWindowVisible(_h_chk)):
+                            log("⏸ 微信主窗未能拉起（仍最小化/隐藏），跳过盲跑 open_chat：%s" % chat)
+                            return {"ok": False, "defer": True, "defer_kind": "uia_unready",
+                                    "说": "微信主窗未能恢复到桌面，暂缓 open_chat"}
+                    except Exception:
+                        pass
                     gui = get_gui()
                     _引擎 = _取引擎()
                     if _引擎 is None or _uia熔断中():
@@ -3453,11 +3503,20 @@ def main():
                 _defer = _ime_defer("主窗发送")
                 if _defer:
                     return _defer
-                _有草稿, _草稿原因 = _主窗有主人草稿(chat, text)
+                _有草稿, _草稿门禁类型, _草稿原因 = _主窗草稿门禁(chat, text)
+                if _有草稿 and _草稿门禁类型 == "uia_unready":
+                    # 刚切会话/唤醒主窗时 UIA 树可能慢半拍，给 1 次短暂复读缓冲，避免空转重排
+                    time.sleep(0.45)
+                    _引擎 = _取引擎()
+                    _有草稿, _草稿门禁类型, _草稿原因 = _主窗草稿门禁(chat, text)
                 if _有草稿:
-                    log("⏸ 主窗写入门禁：%s，延后：%s" % (_草稿原因, chat))
-                    return {"ok": False, "defer": True, "defer_kind": "typing",
-                            "说": "主窗输入框有非空草稿/无法确认，延后发送"}
+                    log("⏸ 主窗写入门禁：%s，延后（%s）：%s" % (
+                        _草稿原因, _草稿门禁类型 or "typing", chat))
+                    return {"ok": False, "defer": True,
+                            "defer_kind": _草稿门禁类型 or "typing",
+                            "说": "微信主窗 UIA 未就绪，无法确认输入框状态"
+                            if _草稿门禁类型 == "uia_unready"
+                            else "主窗输入框有非空草稿/无法确认，延后发送"}
                 try:
                     _框已清 = _清空输入框()
                 except Exception:
@@ -3946,15 +4005,19 @@ def main():
                         剩余延后.append(entry)
                 延迟待发 = 剩余延后
 
-                # 仍在延后的 groupId：新拉到的同组拆条必须排在原头条后面等待
+                # 仍在延后的 groupId / chat：新拉到的同组拆条或同聊天非紧急消息必须排在原消息后面，防止乱序插队
                 组等待 = {}
+                聊天等待 = {}
                 for e in 剩余延后:
-                    _gid = str((e.get("item") or {}).get("groupId") or "").strip()
-                    if not _gid or _gid in 已放弃组:
-                        continue
+                    _eitem = e.get("item") or {}
+                    _gid = str(_eitem.get("groupId") or "").strip()
+                    _uchat = str(_eitem.get("chat") or "").strip()
                     _until = float(e.get("until") or 0)
-                    _info = 组等待.setdefault(_gid, {"until": _until})
-                    _info["until"] = max(float(_info.get("until") or 0), _until)
+                    if _gid and _gid not in 已放弃组:
+                        _info = 组等待.setdefault(_gid, {"until": _until})
+                        _info["until"] = max(float(_info.get("until") or 0), _until)
+                    if _uchat and not _eitem.get("urgent"):
+                        聊天等待[_uchat] = max(float(聊天等待.get(_uchat) or 0), _until)
 
                 本轮队列 = [
                     (e["item"], int(e.get("retries") or 0), float(e.get("first_defer_at") or 0.0))
@@ -3962,6 +4025,7 @@ def main():
                 ]
                 for it in (r.get("消息") or []):
                     _gid = str(it.get("groupId") or "").strip()
+                    _ichat = str(it.get("chat") or "").strip()
                     if _gid and _gid in 已放弃组:
                         log("⏸ 同组头条延后超时已放弃，跳过剩余（groupId=%s）：%s" % (
                             _gid, str(it.get("text") or "")[:30]))
@@ -3977,14 +4041,25 @@ def main():
                         log("⏸ 同组前条仍在延后，按原顺序排队（groupId=%s）：%s" % (
                             _gid, str(it.get("text") or "")[:30]))
                         continue
+                    if _ichat and not it.get("urgent") and _ichat in 聊天等待:
+                        _until = float(聊天等待[_ichat] or 0)
+                        延迟待发.append({
+                            "item": it, "retries": 0,
+                            "first_defer_at": 0.0, "until": _until,
+                        })
+                        log("⏸ 同聊天前条仍在延后，按序排队防插队（%s）：%s" % (
+                            _ichat, str(it.get("text") or "")[:30]))
+                        continue
                     本轮队列.append((it, 0, 0.0))
 
                 这一批发过了 = False
                 失败组 = set()       # groupId -> 已有一条失败，剩余拆条不再发
                 本轮延后组 = {}      # groupId -> 头条本轮延后的下一次 until
+                本轮延后聊天 = {}    # chat -> 同聊天本轮延后的下一次 until（防后条插队）
                 组内序号 = {}        # 老宿主没给 groupIndex 时按本轮出现顺序补
                 for item, 延后次数, 首次延后 in 本轮队列:
                     gid = str(item.get("groupId") or "").strip()
+                    item_chat = str(item.get("chat") or "").strip()
 
                     # 同组头条已延后超限放弃：后续拆条一并 ack 失败，绝不发残句
                     if gid and gid in 已放弃组:
@@ -4003,6 +4078,17 @@ def main():
                         })
                         log("⏸ 同组头条仍在延后，后续拆条按序等待（groupId=%s）：%s" % (
                             gid, str(item.get("text") or "")[:30]))
+                        continue
+
+                    # 同聊天已有前一条在本轮延后：非紧急后续消息同样按序排队防乱序
+                    if item_chat and not item.get("urgent") and item_chat in 本轮延后聊天:
+                        _until = float(本轮延后聊天[item_chat] or 0)
+                        延迟待发.append({
+                            "item": item, "retries": 0,
+                            "first_defer_at": 0.0, "until": _until,
+                        })
+                        log("⏸ 同聊天前条本轮延后，后续消息按序等待（%s）：%s" % (
+                            item_chat, str(item.get("text") or "")[:30]))
                         continue
 
                     # 同一批拆条：前一条失败 → 跳过剩余半截话，逐条上报失败
@@ -4051,9 +4137,11 @@ def main():
                     #    以前就这么把整条出站循环堵死了 —— 后面的消息全卡在这儿不发。
                     结果盒 = {}
 
-                    def 干(条=item):
+                    _累计延后秒 = max(0.0, time.time() - 首次延后) if 首次延后 else 0.0
+
+                    def 干(条=item, 延后秒=_累计延后秒):
                         try:
-                            结果盒["r"] = send_one(条)
+                            结果盒["r"] = send_one(条, defer_elapsed_sec=延后秒)
                         except Exception as e:  # noqa: BLE001
                             结果盒["e"] = e
 
@@ -4089,6 +4177,8 @@ def main():
                             if gid:
                                 # 同组后续拆条统一等这个时间点，绝不抢跑
                                 本轮延后组[gid] = {"until": _until}
+                            if item_chat and not item.get("urgent"):
+                                本轮延后聊天[item_chat] = max(float(本轮延后聊天.get(item_chat) or 0), _until)
                             log("⏸ 本条暂缓发送（第 %d 次延后｜累计 %.0fs｜%.0fs 后重试｜%s）：%s" % (
                                 _new, _now - _first, float(_plan["delay"]),
                                 res.get("defer_kind") or "typing",
@@ -4629,7 +4719,7 @@ def main():
             cutoff = float(since or 0)
             candidates = []
             for m in msgs:
-                if m.get("type") not in _SENT_IMAGE_TYPES:
+                if not is_sent_image_message(m):
                     continue
                 ct = float(m.get("create_time") or 0)
                 if cutoff and ct < cutoff - 1.0:
@@ -4646,7 +4736,7 @@ def main():
                 image_rows = db.get_image_rows(username, limit=40) or []
                 by_local = {str(r.get("local_id")): r for r in image_rows}
                 for m in msgs:
-                    if m.get("type") in _SENT_IMAGE_TYPES:
+                    if is_sent_image_message(m):
                         ct = float(m.get("create_time") or 0)
                         if not cutoff or ct >= cutoff - 1.0:
                             candidates.append(m)
@@ -4838,11 +4928,11 @@ def main():
         except Exception:
             log("视频解析结果投递失败：", traceback.format_exc(limit=2))
 
-    def _保存视频文件(msg, username, filename=""):
-        """微信视频文件附件（type=6 的 .mp4/.mov/.mkv 等）：先走 MediaDownloader.download_file，再兜底扫 msg/file。"""
+    def _保存附件文件(msg, username, filename="", subdir="files", max_wait_rounds=8):
+        """保存微信文件附件（type=6 的视频/文档等）：先走 MediaDownloader.download_file，再兜底扫 msg/file。"""
         if 媒体["导入失败"]:
             return None
-        folder = os.path.join(INBOUND_DIR, "videos")
+        folder = os.path.join(INBOUND_DIR, subdir or "files")
         os.makedirs(folder, exist_ok=True)
         local_id = int(msg.get("local_id") or 0)
         fname = str(filename or "").strip()
@@ -4898,12 +4988,16 @@ def main():
 
         path = _取一次()
         if not path:
-            for _ in range(5):
+            for _ in range(max(1, int(max_wait_rounds or 5))):
                 time.sleep(2.0)
                 path = _取一次()
                 if path:
                     break
         return path
+
+    def _保存视频文件(msg, username, filename=""):
+        """微信视频文件附件（type=6 的 .mp4/.mov/.mkv 等）。"""
+        return _保存附件文件(msg, username, filename=filename, subdir="videos")
 
     def _视频文件解析线程(msg, listener, card):
         """后台解析微信视频文件附件（type=6 .mp4 等）：抽帧拼图 + 本机听写，失败退回普通文件卡片提示。"""
@@ -4949,6 +5043,74 @@ def main():
         except Exception:
             log("视频文件解析结果投递失败：", traceback.format_exc(limit=2))
 
+    def _文档解析线程(msg, listener, card, quote_ctx=None):
+        """后台解析微信文档附件（含直接发送与引用历史文档），扫描版 PDF 自动渲染页图走视觉看图。"""
+        username = msg.get("username") or ""
+        fname = str((card or {}).get("title") or "文档").strip()
+        fallback = format_card_content(card) if isinstance(card, dict) else f"[文件] {fname}"
+        attach_imgs = []
+        attach_type = ""
+        doc_msg = msg
+        if isinstance(quote_ctx, dict) and quote_ctx.get("svrid"):
+            target_svrid = str(quote_ctx["svrid"]).strip()
+            matched = None
+            try:
+                for row in db.get_messages(username, limit=80) or []:
+                    if str(row.get("server_id") or "").strip() == target_svrid:
+                        matched = row
+                        break
+            except Exception:
+                matched = None
+            doc_msg = matched if matched else {"username": username, "local_id": 0}
+        content = fallback
+        try:
+            fpath = _保存附件文件(doc_msg, username, fname, subdir="files", max_wait_rounds=8)
+            if fpath and os.path.isfile(fpath):
+                log("文档附件落盘：%s" % os.path.basename(fpath))
+                docs_dir = os.path.join(INBOUND_DIR, "docs")
+                res = analyze_document(fpath, out_dir=docs_dir, filename=fname)
+                doc_text = format_doc_summary(res, fallback=fallback)
+                imgs = [p for p in (res.get("image_paths") or []) if p and os.path.isfile(p)]
+                if imgs:
+                    if CFG.get("看图", True) is not False:
+                        attach_imgs = imgs
+                        attach_type = str(res.get("image_type") or "文档扫描页")
+                        log("文档渲染页图（%d 张）：%s" % (len(imgs), ", ".join(os.path.basename(x) for x in imgs)))
+                    else:
+                        doc_text += "（看图开关未开启，暂未识别扫描页图像）"
+                if isinstance(quote_ctx, dict):
+                    qbody = str(quote_ctx.get("body") or "").strip()
+                    content = f"（引用文档：{doc_text}）{qbody}".strip()
+                else:
+                    content = doc_text
+                log("文档解析完成：%s（ok=%s，字数=%d，图=%d）" % (
+                    fname, bool(res.get("ok")), len(res.get("text") or ""), len(attach_imgs)))
+            else:
+                tip = f"{fallback}（微信暂未下载原文件到本地，可提醒发件人或自己在电脑上点开接收）"
+                if isinstance(quote_ctx, dict):
+                    qbody = str(quote_ctx.get("body") or "").strip()
+                    content = f"（引用：{tip}）{qbody}".strip()
+                else:
+                    content = tip
+                log("文档暂未落盘，降级普通文件提示：%s" % fname)
+        except Exception:
+            log("文档解析线程出错（降级普通文件）：", traceback.format_exc(limit=2))
+            if isinstance(quote_ctx, dict):
+                qbody = str(quote_ctx.get("body") or "").strip()
+                qlbl = str(quote_ctx.get("quote_label") or fallback).strip()
+                content = f"（引用：{qlbl}）{qbody}".strip()
+        try:
+            m2 = dict(msg)
+            m2["type"] = "文本"
+            m2["content"] = content
+            if attach_imgs:
+                m2["_attach_images"] = attach_imgs
+                m2["_attach_image"] = attach_imgs[0]
+                m2["_attach_image_type"] = attach_type or "文档扫描页"
+            on_message(m2, listener, _重投=True)
+        except Exception:
+            log("文档解析结果投递失败：", traceback.format_exc(limit=2))
+
     # ---------- 批量群：攒一小段再一次交给它 ----------
     # 不逐条转发。群里说话是连着的，等群安静下来再打包，
     # 一次给模型看这一小段，它只回一句 —— 不会一句一句追，也少花钱。
@@ -4957,13 +5119,80 @@ def main():
     # 2026-11-30：方案 A + B 的运行时状态（都是内存态，重启即归零；不写用户配置）
     批近期 = {}             # chat -> [{"t": 消息时间, "sid": 发送人}] 最近 2 分钟
     批退避 = {}             # chat -> 连续 [不回] 的批数
-    批连聊 = {}             # chat -> 未被点名连续自发接话的轮数（防和群里其他 AI 无限对飙）
-    批熔断积压 = {}  # chat -> {"rows": [...], "dropped": int}
+    批连聊 = {}             # chat -> 未被点名连续自发接话的轮数（常态呼吸感放慢）
+    批乒乓态 = {}           # chat -> AI 乒乓防线状态
+    批乒乓标签 = {}         # batchId -> 本批发言人特征（供实际发言后记账）
     批上次发言 = {}         # chat -> 小鲸鱼上次实际发言的时间
     批上次消息 = {}         # chat -> 最后收到消息的时间（算 15 分钟静默复位）
     批点名 = set()          # batchId -> 本批有人 at_me
     批已发言 = set()        # batchId -> 已经有「发言」反馈（之后的 [不回] 不再记账）
     批已记 = set()          # batchId -> 已经记过一次 [不回]（混合批多包只记一次）
+    预热锁 = threading.Lock()
+    已预热图 = set()        # 进程内已通知宿主预热的本地路径（防短时重复发 HTTP）
+
+    def _预热看图(paths, img_type="图片"):
+        """群批落盘后后台通知宿主预热看图：不阻塞读库，等攒批结束时直接命中缓存。"""
+        if not paths or CFG.get("看图", True) is False:
+            return
+        待发 = []
+        with 预热锁:
+            for p in paths:
+                sp = str(p or "").strip()
+                if not sp or sp in 已预热图:
+                    continue
+                if len(已预热图) >= 500:
+                    已预热图.clear()
+                已预热图.add(sp)
+                待发.append(sp)
+        if not 待发:
+            return
+        类型 = ("表情包" if ("表情" in str(img_type or ""))
+              else ("文档扫描页" if ("文档" in str(img_type or "") or "PDF" in str(img_type or "")) else "图片"))
+
+        def _worker():
+            try:
+                http_json("/dsh-wechat-bridge/vision-prewarm", {
+                    "图片": 待发[:3],
+                    "类型": 类型,
+                }, timeout=5)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _上报群友样本(chat, chat_id, rows):
+        """旁路补采：把因混合批拆包/过期/频控/乒乓跳过而未送进 /receive 的真人发言静默喂给 L3 人物卡。"""
+        if not rows or CFG.get("外人人物卡", True) is False:
+            return
+        _ai_set = CFG.get("AI乒乓账号") or frozenset()
+        items = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            sid = str(r.get("sid") or r.get("senderId") or "").strip()
+            snm = str(r.get("谁") or r.get("sender") or "").strip()
+            txt = str(r.get("文") or r.get("text") or "").strip()
+            if not txt or (not sid and not snm):
+                continue
+            if is_master(sid, snm):
+                continue
+            if (sid and sid.lower() in _ai_set) or (snm and snm.lower() in _ai_set):
+                continue
+            items.append({"wxid": sid, "name": snm, "text": txt[:200]})
+        if not items:
+            return
+
+        def _worker():
+            try:
+                http_json("/dsh-wechat-bridge/profile-samples", {
+                    "chat": chat,
+                    "chatId": chat_id,
+                    "items": items[:30],
+                }, timeout=4)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
     # 2026-11-30：这四个数改成读配置（wechat-bridge-config.json / 设置页可调），
     # 原来写死 7 / 15 / 60 / 120。这里的数字只是配置没给时的兜底。
     def _批参数():
@@ -4974,7 +5203,7 @@ def main():
             CFG.get("批过期秒") or 120,   # 攒了两分钟还没人接着说，丢掉别回
         )
 
-    def _入批(chat, username, 谁, 谁id, 文, at_me, ct, 图片待下, msg, raw, 引用图="", 图片类型="", 引用图类型=""):
+    def _入批(chat, username, 谁, 谁id, 文, at_me, ct, 图片待下, msg, raw, 引用图="", 图片类型="", 引用图类型="", 额外图列表=None):
         图 = []
         表情引用 = []
         if 图片待下:
@@ -4994,6 +5223,9 @@ def main():
                     if ref:
                         表情引用.append(ref)
                         文 = append_sticker_ref(文, ref["handle"])
+        for _ep in (额外图列表 or []):
+            if _ep and _ep not in 图:
+                图.append(_ep)
         if 引用图 and 引用图 not in 图:
             图.append(引用图)
             if 引用图类型 == "表情包":
@@ -5039,6 +5271,19 @@ def main():
         if 退避归零:
             log("批退避归零（%s）：群静默超过 15 分钟或有人点名" % chat)
         log("入批（%s）：%s ｜ %s" % (chat, 谁, (文 or "（图）")[:40]))
+        # 群批落盘即后台预热前 3 张不重复图片：攒批等待期间提前跑完看图写缓存，
+        # 批触发时毫秒级命中（超过宿主单批 3 张上限的不预热，省额度）。
+        if 图 and CFG.get("看图", True) is not False:
+            with 批锁:
+                _cur_b = 批.get(chat)
+                _batch_imgs = image_paths_for((_cur_b or {}).get("rows") or [])
+            _前3 = set(_batch_imgs[:3])
+            _主图 = [p for p in 图 if p in _前3 and p != 引用图]
+            _引图 = [p for p in 图 if p in _前3 and p == 引用图]
+            if _主图:
+                _预热看图(_主图, 图片类型 or 图片待下 or "图片")
+            if _引图:
+                _预热看图(_引图, 引用图类型 or "图片")
 
     def _记发言(chat, batchId=""):
         """伙伴真的在这个群开口了：热聊窗口重新计时，[不回] 退避归零，累计连聊轮数。"""
@@ -5066,6 +5311,22 @@ def main():
             连聊 = int(批连聊.get(chat) or 0)
             旧 = int(批退避.get(chat) or 0)
             批退避[chat] = 0
+            # AI 乒乓记账：仅统计真实发出回复的批；满轮立即挂停火冷却
+            _pp_tag = 批乒乓标签.pop(batchId, None) if batchId else None
+            _pp_after = None
+            if _pp_tag is not None:
+                _pp_lim = int(CFG.get("AI乒乓上限", AI_PINGPONG_LIMIT))
+                _pp_cool = float(CFG.get("AI乒乓冷却秒", AI_PINGPONG_COOL_SEC))
+                _pp_after = record_pingpong_reply(
+                    批乒乓态.get(chat), _pp_tag, now,
+                    ai_limit=_pp_lim, solo_limit=SOLO_PINGPONG_LIMIT,
+                    cool_sec=_pp_cool)
+                批乒乓态[chat] = _pp_after
+        if _pp_after and float(_pp_after.get("muted_until") or 0) > now:
+            _kind_txt = ("标记 AI 号" if _pp_after.get("mute_kind") == "ai_list"
+                         else "单一账号 1v1")
+            log("AI 乒乓停火触发（%s）：已与%s连续互聊满轮 → 进入 %.0f 秒停火冷却（真人或主人发言即解冻）" % (
+                chat, _kind_txt, float(_pp_after["muted_until"]) - now))
         if 旧:
             log("批反馈（%s）：实际发言（连聊第 %d 轮）→ 热聊窗口 %.0f 秒，退避归零（原连续 %d 批 [不回]）"
                 % (chat, 连聊, HOT_WINDOW_SEC, 旧))
@@ -5140,31 +5401,15 @@ def main():
                             批退避[chat] = 0
                         退避 = 0
                         log("批退避归零（%s）：群静默超过 15 分钟" % chat)
-                    # 按群近 60 秒热度选连聊熔断档位；自适应关掉则用固定配置。
-                    stats = recent_stats(近期, now)
-                    mute_policy = resolve_streak_policy(
-                        stats,
-                        adaptive=bool(CFG.get("连聊熔断自适应", True)),
-                        fixed_limit=CFG.get("连聊熔断轮数", 5),
-                        fixed_cool_sec=CFG.get("连聊熔断冷却秒", 300))
-                    连聊熔断轮数 = int(mute_policy.get("limit") or 0)
-                    连聊冷却秒 = float(mute_policy.get("cool_sec") or 0.0)
-                    if 连聊 and 上次发言:
-                        # 满硬熔断阈值后必须等满该档冷却秒才归零；limit=0 表示不熔断。
-                        if 连聊熔断轮数 > 0 and 连聊 >= 连聊熔断轮数:
-                            该归零 = (now - 上次发言) >= 连聊冷却秒
-                        else:
-                            该归零 = (now - 上次发言) > COOLDOWN_RESET_SEC
-                        if 该归零:
-                            with 批锁:
-                                批连聊[chat] = 0
-                            连聊 = 0
+                    if 连聊 and 上次发言 and (now - 上次发言) > COOLDOWN_RESET_SEC:
+                        with 批锁:
+                            批连聊[chat] = 0
+                        连聊 = 0
                     节奏 = batch_pacing(
                         b["rows"], now, 基准最短, 基准静默, 基准最长,
                         recent=近期, idle=闲, last_spoke_at=上次发言,
                         backoff_streak=退避, adaptive=自适应,
-                        consecutive_replies=连聊, jitter=抖动,
-                        cooldown_streak=mute_policy["cooldown_streak"])
+                        consecutive_replies=连聊, jitter=抖动)
                     if 节奏.get("backoff_reset"):
                         with 批锁:
                             批连聊[chat] = 0
@@ -5179,12 +5424,10 @@ def main():
                     if not ((长 >= 最短秒 and 闲 >= 静默秒) or 长 >= 最长秒):
                         continue                  # 还在攒，接着等
                     if 闲 > 过期秒:
-                        if 连聊熔断轮数 > 0 and 连聊 >= 连聊熔断轮数 and b.get("rows"):
-                            with 批锁:
-                                批熔断积压[chat] = append_mute_buffer(
-                                    批熔断积压.get(chat), b["rows"][-20:], now)
                         with 批锁:
-                            批.pop(chat, None)
+                            expired_b = 批.pop(chat, None)
+                        if expired_b and expired_b.get("rows"):
+                            _上报群友样本(chat, expired_b.get("id") or "", expired_b["rows"])
                         log("批量过期（%.0f 秒没人说话）丢掉：%s" % (闲, chat))
                         continue
                     if not 频率允许(chat):
@@ -5194,34 +5437,46 @@ def main():
                     if not b or not b["rows"]:
                         continue
                     rows = b["rows"][-20:]
-                    muted, mute_reason = should_mute_streak(
-                        连聊, 上次发言, now, rows, is_master,
-                        limit=连聊熔断轮数, cool_sec=连聊冷却秒)
-                    if mute_reason in ("expired", "at_me", "master") and 连聊 > 0:
-                        with 批锁:
-                            批连聊[chat] = 0
-                        if mute_reason == "expired":
-                            log("连聊熔断解除（%s）：档位=%s｜轮数=%d｜冷却=%.0f 秒｜冷却已满" % (
-                                chat, mute_policy["tier"], 连聊熔断轮数, 连聊冷却秒))
-                    if muted:
-                        with 批锁:
-                            批熔断积压[chat] = append_mute_buffer(
-                                批熔断积压.get(chat), rows, now)
-                            积压条数 = len(批熔断积压[chat].get("rows") or [])
-                        log("连聊熔断（%s）：档位=%s｜轮数=%d｜冷却=%.0f 秒｜"
-                            "未被点名连续自发接话已满 %d 轮，"
-                            "跳过转进 DSH（剩余冷却 %.0f 秒，静默积压 %d 条）" % (
-                                chat, mute_policy["tier"], 连聊熔断轮数, 连聊冷却秒,
-                                连聊,
-                                max(0.0, 连聊冷却秒 - (now - 上次发言)),
-                                积压条数))
+                    # AI 乒乓防线：只拦与标记 AI 号（或单一未知号 1v1）的无真人插话连续互飙；
+                    # 就算对方 @ 我也不解冻，但主人或任意真人插一句立刻解冻，不回放积压废话。
+                    _pp_accounts = CFG.get("AI乒乓账号") or frozenset()
+                    _pp_limit = int(CFG.get("AI乒乓上限", AI_PINGPONG_LIMIT))
+                    _pp_cool = float(CFG.get("AI乒乓冷却秒", AI_PINGPONG_COOL_SEC))
+                    with 批锁:
+                        _pp_prev = 批乒乓态.get(chat)
+                    pp_blocked, pp_reason, pp_rem, pp_next, pp_tag = check_pingpong_gate(
+                        _pp_prev, rows, now,
+                        ai_accounts=_pp_accounts,
+                        is_master_fn=is_master,
+                        ai_limit=_pp_limit,
+                        solo_limit=SOLO_PINGPONG_LIMIT,
+                        cool_sec=_pp_cool)
+                    with 批锁:
+                        批乒乓态[chat] = pp_next
+                    if pp_reason in ("expired", "master_release", "human_release", "other_release"):
+                        _rel_map = {
+                            "expired": "停火冷却已满",
+                            "master_release": "主人发言解冻",
+                            "human_release": "真人插话解冻",
+                            "other_release": "其他群友插话解冻",
+                        }
+                        log("AI 乒乓停火解除（%s）：%s" % (chat, _rel_map.get(pp_reason, pp_reason)))
+                    if pp_blocked:
+                        _上报群友样本(chat, b.get("id") or "", rows)
+                        _kind_txt = "标记 AI 号" if pp_reason == "ai_list" else "单一账号 1v1"
+                        log("AI 乒乓停火（%s）：拦截与%s的连续互聊（剩余冷却 %.0f 秒；真人/主人说话即解冻）" % (
+                            chat, _kind_txt, pp_rem))
                         continue
                     批点名本批 = any(bool(r.get("at")) for r in rows)
                     batchId = "b-" + hashlib.md5(
                         ("%s|%.3f|%.3f" % (chat, b["首"], now)).encode("utf-8")
                     ).hexdigest()[:12]
-                    if 批点名本批:
-                        with 批锁:
+                    with 批锁:
+                        批乒乓标签[batchId] = pp_tag
+                        if len(批乒乓标签) > 500:
+                            批乒乓标签.clear()
+                            批乒乓标签[batchId] = pp_tag
+                        if 批点名本批:
                             批点名.add(batchId)
                             if len(批点名) > 500:
                                 批点名.clear()
@@ -5232,15 +5487,6 @@ def main():
                     if not pkgs:
                         continue
                     mixed = len(pkgs) > 1 or (pkgs[0]["owner"] and len(pkgs[0]["rows"]) < len(rows))
-                    # 熔断期间积压的静默记录：只要走到正常放行就取出（不依赖 mute_reason，
-                    # 到点提前归零也会走这里），仅附加到第 1 包。
-                    with 批锁:
-                        raw_buf = 批熔断积压.pop(chat, None)
-                    recap_rows, recap_dropped = pop_mute_buffer(raw_buf, now)
-                    recap_text = format_mute_recap(recap_rows, recap_dropped)
-                    if recap_text:
-                        log("熔断静默记录（%s）：附带 %d 条，省略更早 %d 条" % (
-                            chat, len(recap_rows), recap_dropped))
                     ok_all = True
                     for i, pk in enumerate(pkgs):
                         if i > 0 and not ok_all:
@@ -5248,8 +5494,6 @@ def main():
                             break
                         pkg_rows = pk["rows"]
                         正文 = batch_text(chat, pkg_rows, hint_for(pk, mixed))
-                        if i == 0 and recap_text:
-                            正文 = recap_text + "\n" + 正文
                         最后 = pkg_rows[-1]
                         batch_senders = []
                         _seen_sid = set()
@@ -5261,7 +5505,7 @@ def main():
                                 batch_senders.append({"wxid": _sid, "name": _snm})
                         _图型列表 = [str(_pr.get("图型") or "").strip() for _pr in pkg_rows if _pr.get("图")]
                         _批图型 = "图片"
-                        for _优先 in ("视频画面拼图", "视频号封面", "视频封面", "表情包"):
+                        for _优先 in ("文档扫描页", "视频画面拼图", "视频号封面", "视频封面", "表情包"):
                             if any(_优先 in _t for _t in _图型列表):
                                 _批图型 = _优先
                                 break
@@ -5273,6 +5517,7 @@ def main():
                                         and not any(_x.get("handle") == _ref["handle"]
                                                     for _x in _批表情引用):
                                     _批表情引用.append(_ref)
+                        _包图片 = image_paths_for(pkg_rows)
                         r = http_json("/dsh-wechat-bridge/receive", {
                             "text": 正文,
                             "chat": chat,
@@ -5286,12 +5531,12 @@ def main():
                             # 桥接按批累计退避；老宿主不认识就忽略，不影响收发。
                             "batchId": batchId,
                             # 图跟发图的人走：主人包只带主人发的图，外人包只带外人发的
-                            "图片": image_paths_for(pkg_rows),
+                            "图片": _包图片,
                             "图片类型": _批图型,
                             # 宿主凭这里的 handle/path 建立「本聊天可复发表情包」表；
                             # 正文里也带了 [表情包#xxxxxxxx] 供模型直接引用。
                             "表情引用": _批表情引用,
-                        })
+                        }, timeout=60 if _包图片 else 20)
                         ok_all = ok_all and bool(r.get("ok"))
                         if not ok_all:
                             log("⚠ 批量没送进去：%s ｜ %s" % (r.get("说"), chat))
@@ -5300,6 +5545,13 @@ def main():
                         else:
                             log("外人点名：补一包（%d 条）：%s" % (len(pkg_rows), chat))
                     if mixed:
+                        _sent_row_ids = set()
+                        for _pk in pkgs:
+                            for _sr in (_pk.get("rows") or []):
+                                _sent_row_ids.add(id(_sr))
+                        _skipped_rows = [r for r in rows if id(r) not in _sent_row_ids]
+                        if _skipped_rows:
+                            _上报群友样本(chat, b.get("id") or "", _skipped_rows)
                         log("混合批：主人 %d 行进 DSH，外人 %d 行只记日记（%s）" % (
                             len(pkgs[0]["rows"]), len(rows) - len(pkgs[0]["rows"]), chat))
             except Exception:
@@ -5316,6 +5568,7 @@ def main():
             图片类型 = ""
             引用图路径 = ""
             引用图类型 = ""
+            附图列表 = []
             at_me_事件 = False
             _pat_from_id = ""
             _pat_from_name = ""
@@ -5324,9 +5577,16 @@ def main():
             视频待解析 = False
             视频meta = None
             视频文件待解析 = None
-            if _重投 and msg.get("_attach_image"):
-                引用图路径 = str(msg.get("_attach_image") or "")
-                图片类型 = str(msg.get("_attach_image_type") or "图片")
+            文档待解析 = None
+            文档引用上下文 = None
+            if _重投:
+                _a_list = msg.get("_attach_images")
+                if isinstance(_a_list, (list, tuple)) and _a_list:
+                    附图列表 = [str(x) for x in _a_list if x]
+                    图片类型 = str(msg.get("_attach_image_type") or "图片")
+                elif msg.get("_attach_image"):
+                    引用图路径 = str(msg.get("_attach_image") or "")
+                    图片类型 = str(msg.get("_attach_image_type") or "图片")
 
             # 撤回 / 拍一拍系统事件先于普通类型解析：命中后直接用自然文案。
             # 语音转写的重投消息不再走系统解析，避免正文里恰好带「拍了拍」被误判。
@@ -5391,6 +5651,8 @@ def main():
                         content = 展开B站短链(content)
                         if not _重投 and is_video_file_card(卡片):
                             视频文件待解析 = 卡片
+                        elif not _重投 and is_readable_doc_card(卡片):
+                            文档待解析 = 卡片
                         if 卡片.get("cover_url") and 卡片.get("kind") in ("finder", "link", "miniprogram"):
                             try:
                                 _is_finder = 卡片.get("kind") == "finder"
@@ -5414,6 +5676,15 @@ def main():
                         mt = re.search(r"<title>(.*?)</title>", raw, re.S)
                         body = clean_text(html.unescape(mt.group(1))) if mt else ""
                         body = 展开B站短链(body)
+                        if not _重投:
+                            _ref_doc = _提取引用文档(raw)
+                            if _ref_doc:
+                                文档待解析 = _ref_doc["card"]
+                                文档引用上下文 = {
+                                    "body": body,
+                                    "svrid": _ref_doc.get("svrid") or "",
+                                    "quote_label": 引用 or "",
+                                }
                         if 引用 is not None:
                             if 引用 in ("引用了一张图片", "引用了一个表情包"):
                                 引用图路径 = 找引用图(引用指纹, chat=username)
@@ -5552,6 +5823,14 @@ def main():
                 ).start()
                 return
 
+            if 文档待解析:
+                threading.Thread(
+                    target=_文档解析线程,
+                    args=(msg, listener, 文档待解析, 文档引用上下文),
+                    daemon=True,
+                ).start()
+                return
+
             # 主人发的纯换房指令（/新会话 /换房）：在群聊里跳过群日记、批量攒窗、频率闸与上下文拼接，直接秒送宿主
             是主人换房令 = (
                 is_group
@@ -5562,7 +5841,12 @@ def main():
 
             # 群聊记日记 —— 不管点没点名都记，这是「群里的记忆」
             if is_group and CFG["日记"] and not 是主人换房令:
-                diary_append(chat, create_time, nickname or "某人", content)
+                _diary_line = (
+                    re.sub(r"\s+", " ", content)[:350].rstrip() + "…"
+                    if (content.startswith("[文档 ") and len(content) > 350)
+                    else content
+                )
+                diary_append(chat, create_time, nickname or "某人", _diary_line)
 
             # 群里：点名 / 主人说话 / 活跃群 才进 DSH（不然每个群都在刷屏）
             at_me = at_me_事件
@@ -5574,18 +5858,20 @@ def main():
                 if chat in (CFG.get("批量群") or []):
                     _入批(chat, username, nickname or "群友", sender, content, at_me,
                           create_time, 图片待下, msg, raw, 引用图路径, 图片类型,
-                          引用图类型)
+                          引用图类型, 额外图列表=附图列表)
                     return
                 # 不再要求「点名 / 主人 / 活跃群」才进来：群里任何消息都进，
                 # 由模型自己决定插不插话。下面频率闸兜着，不会每条都回。
                 # 所有人（含主人、点名）一律吃频率闸。
                 if not 频率允许(chat):
+                    _上报群友样本(chat, username, [{"sid": sender, "谁": nickname or "", "文": content}])
                     return
                 # 过期不接：读库常有一分钟以上的延迟，等读到的时候话题早翻页了。
                 # 这种宁可沉默，也别把一分钟前的话再发一遍。
                 if create_time:
                     龄 = time.time() - create_time
                     if 龄 > CFG.get("群过期秒", 90):
+                        _上报群友样本(chat, username, [{"sid": sender, "谁": nickname or "", "文": content}])
                         log("群消息过期（%.0f 秒前的），不回：%s" % (龄, chat))
                         return
                 prefix = group_context(username, chat, CFG["群上下文条数"])
@@ -5613,7 +5899,10 @@ def main():
                         if ref:
                             表情引用.append(ref)
                             content = append_sticker_ref(content, ref["handle"])
-            # 引用的那张图如果本地还留着，一起交给宿主去看图（不用重新下载）
+            # 引用的那张图或文档渲染图如果本地还留着，一起交给宿主去看图（不用重新下载）
+            for _ap in 附图列表:
+                if _ap and _ap not in 图片路径:
+                    图片路径.append(_ap)
             if 引用图路径:
                 if not 图片类型:
                     图片类型 = 引用图类型 or "图片"
@@ -5642,7 +5931,7 @@ def main():
                 # 表情包短引用元数据：宿主据此建立「本聊天可复发表情包」表，
                 # 并校验 path 必须在 stickers 目录内（防模型拿短号越权读文件）。
                 "表情引用": 表情引用,
-            })
+            }, timeout=60 if 图片路径 else 20)
             if r.get("ok"):
                 log("→ DSH（at=%s，图=%d）：%s ｜ %s ｜ raw=%s" % (
                     at_me, len(图片路径), chat, content[:40], raw[:80]))
@@ -5826,6 +6115,40 @@ def main():
                 )
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _上报群友样本(chat, chat_id, rows):
+        """旁路补采：把因混合批拆包/过期/频控/乒乓跳过而未送进 /receive 的真人发言静默喂给 L3 人物卡。"""
+        if not rows or CFG.get("外人人物卡", True) is False:
+            return
+        _ai_set = CFG.get("AI乒乓账号") or frozenset()
+        items = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            sid = str(r.get("sid") or r.get("senderId") or "").strip()
+            snm = str(r.get("谁") or r.get("sender") or "").strip()
+            txt = str(r.get("文") or r.get("text") or "").strip()
+            if not txt or (not sid and not snm):
+                continue
+            if is_master(sid, snm):
+                continue
+            if (sid and sid.lower() in _ai_set) or (snm and snm.lower() in _ai_set):
+                continue
+            items.append({"wxid": sid, "name": snm, "text": txt[:200]})
+        if not items:
+            return
+
+        def _worker():
+            try:
+                http_json("/dsh-wechat-bridge/profile-samples", {
+                    "chat": chat,
+                    "chatId": chat_id,
+                    "items": items[:30],
+                }, timeout=4)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
         return True
 
     def _运维线程():
@@ -5987,73 +6310,6 @@ def main():
 
     log("桥接已就绪。Ctrl+C 停。")
 
-    # 桥刚连上时，给主人发一句撒娇（每天最多一次，免得每次重启都烦他）
-    # 独立守护线程 + 停止事件：defer 等待绝不阻塞主监听/轮询，进程停机时尽快退出
-    _撒娇停止 = threading.Event()
-
-    def _连上撒娇():
-        try:
-            主人们 = [str(x).strip() for x in (CFG.get("主人") or []) if str(x).strip()]
-            if not 主人们:
-                return
-            收件人 = 主人们[0].split("/")[0].strip()
-            if not 收件人:
-                return
-            标记 = os.path.join(
-                os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh"),
-                "wx-greeting.json",
-            )
-            今天 = time.strftime("%Y-%m-%d")
-            try:
-                with open(标记, encoding="utf-8") as f:
-                    上次 = (json.load(f) or {}).get("日期")
-            except Exception:
-                上次 = None
-            if 上次 == 今天:
-                return
-            if _撒娇停止.wait(20):  # 等窗口和 UIA 热起来
-                return
-            候选 = [
-                "我回来啦。今天也在。",
-                "连上了连上了，先跟你报到一下，别不理我呀。",
-                "桥接好了。你要是忙就先忙，我挂在这儿。",
-            ]
-            文案 = random.choice(候选)
-
-            def _记延后(次, 计划, 原结果):
-                log("连上撒娇遇到防打断，第 %d 次延后，%.0f 秒后补发（%s）" % (
-                    次, float(计划.get("delay") or 0.0),
-                    (原结果 or {}).get("defer_kind") or "typing"))
-
-            # 主人正在打字 / 输入法组合 / 全屏护航时 send_one 返回 defer；
-            # 这里按 3→4→5→6→8 秒渐进等待补发，最多 180 秒 / 25 次，绝不只打一行日志就放弃。
-            结果 = send_with_defer_retry(
-                lambda: send_one({"chat": 收件人, "text": 文案, "images": []}),
-                sleep_fn=_撒娇停止.wait,
-                now_fn=time.time,
-                reason="typing",
-                max_wait_sec=180,
-                max_retries=25,
-                should_stop=_撒娇停止.is_set,
-                on_defer=_记延后,
-            ) or {}
-            if bool(结果.get("ok")):
-                with open(标记, "w", encoding="utf-8") as f:
-                    json.dump({"日期": 今天, "时间": time.time()}, f, ensure_ascii=False)
-                重试 = int(结果.get("retries") or 0)
-                if 重试 > 0:
-                    log("已发连上撒娇（%s），第 %d 次重试成功" % (收件人, 重试))
-                else:
-                    log("已发连上撒娇（%s）" % 收件人)
-            elif 结果.get("stopped"):
-                log("连上撒娇在等待补发时收到停机信号，停止发送")
-            else:
-                log("连上撒娇没发出去：%s" % 结果.get("说"))
-        except Exception:  # noqa: BLE001
-            log("连上撒娇失败：%s" % traceback.format_exc(limit=2))
-
-    threading.Thread(target=_连上撒娇, daemon=True).start()
-
     try:
         while True:
             time.sleep(30)
@@ -6067,7 +6323,6 @@ def main():
     except KeyboardInterrupt:
         log("收到 Ctrl+C，退出")
     finally:
-        _撒娇停止.set()
         _自动弹子窗停止.set()
         try:
             listener.stop()

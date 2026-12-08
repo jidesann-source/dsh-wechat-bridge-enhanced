@@ -18,6 +18,9 @@ import time
 from pathlib import Path
 from unittest import mock
 
+# 隔离生产日志：跑单测时绝不向 ~/.dsh/logs/wechat-bridge.log 写入测试假数据。
+os.environ.setdefault("DSH_WECHAT_BRIDGE_LOG_FILE", "null")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 BRIDGE = os.path.abspath(os.path.join(HERE, "..", "bridge"))
 sys.path.insert(0, BRIDGE)
@@ -4776,9 +4779,8 @@ def test_bridge_sent_image_types_include_animated_emoji():
     src = open(bridge_path, "r", encoding="utf-8").read()
     assert '_SENT_IMAGE_TYPES = ("图片", "动画表情")' in src
     assert "return put_image_for_paste(path, log" in src
-    # 确认四处落库确认与引用登记均已切至 _SENT_IMAGE_TYPES
-    assert src.count("in _SENT_IMAGE_TYPES") >= 4
-    assert src.count("not in _SENT_IMAGE_TYPES") >= 1
+    # 确认全部落库确认与引用登记均已统一走 is_sent_image_message（含动画表情与 appmsg type=8）
+    assert src.count("is_sent_image_message(m)") >= 5
 
 
 def test_wx_ops_is_master_rotate_command():
@@ -5380,6 +5382,273 @@ def test_popout_auto_guard_startup_restart_and_manual_close_safety():
     assert guard.try_begin(main_pid=6000, pids=[6000, 6001], now=650.0) == (True, "wechat_restart")
     guard.finish(main_pid=6000, pids=[6000, 6001], succeeded=True, now=655.0)
     assert guard.try_begin(main_pid=6000, pids=[6000, 6001], now=900.0) == (False, "same_wechat_session")
+
+
+def test_clean_asr_hallucination_filters_prompt_and_keeps_speech():
+    assert wx_media.clean_asr_hallucination("请用简体中文转写。") == ""
+    assert wx_media.clean_asr_hallucination("以下是普通话的句子，请用简体中文转写。") == ""
+    assert wx_media.clean_asr_hallucination("以下是普通话的句子。") == ""
+    assert wx_media.clean_asr_hallucination("请用简体中文转写。今晚吃烧烤吗") == "今晚吃烧烤吗"
+    assert wx_media.clean_asr_hallucination("大酱法师快起床") == "大酱法师快起床"
+
+
+def test_should_defer_fastpath_non_wechat_cap_prevents_starvation():
+    # 非微信前台 + 无 IME：未达 20s 上限时继续避让
+    defer, _ = wx_window.should_defer_fastpath(
+        False, 0, False, fast_idle_ms=4000, wechat_idle_ms=4000,
+        defer_elapsed_sec=12.0, max_non_wechat_defer_sec=20.0,
+    )
+    assert defer is True
+
+    # 累计避让 >= 20s 且非微信前台无 IME：放行快通道纯后台写入，防止 180s 饿死丢消息
+    defer, why = wx_window.should_defer_fastpath(
+        False, 16, False, fast_idle_ms=4000, wechat_idle_ms=4000,
+        defer_elapsed_sec=21.0, max_non_wechat_defer_sec=20.0,
+    )
+    assert defer is False and why == ""
+
+    # 若 IME 正在组合选词，或前台本身就是微信：即使超过 20s 依然绝不硬闯
+    defer_ime, _ = wx_window.should_defer_fastpath(
+        True, 0, False, fast_idle_ms=4000, wechat_idle_ms=4000,
+        defer_elapsed_sec=40.0, max_non_wechat_defer_sec=20.0,
+    )
+    assert defer_ime is True
+    defer_wx, _ = wx_window.should_defer_fastpath(
+        False, 500, True, fast_idle_ms=4000, wechat_idle_ms=4000,
+        defer_elapsed_sec=40.0, max_non_wechat_defer_sec=20.0,
+    )
+    assert defer_wx is True
+
+
+def test_fetch_sticker_bytes_default_limit_accepts_over_8mb():
+    # 默认上限已放宽至 15MB：构造 9MB 伪 GIF 验证不再触发“超过大小上限”
+    gif_9mb = b"GIF89a" + (b"\x00" * (9 * 1024 * 1024))
+
+    class _Resp:
+        def __init__(self, payload):
+            self._p = payload
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self, n=-1):
+            return self._p[:n] if n >= 0 else self._p
+
+    data, why = wx_media.fetch_sticker_bytes(
+        "https://wxapp.tc.qq.com/test.gif",
+        opener=lambda req, timeout=30.0: _Resp(gif_9mb),
+    )
+    assert data is not None and len(data) == len(gif_9mb) and why == ""
+
+
+def test_convert_to_wechat_sticker_gif_dual_frame_no_white_flash():
+    """回归：满 256 色复杂彩色图与透明图转双帧 GIF，两帧间绝不能出现调色板劫持导致闪白点/白块。"""
+    from PIL import Image, ImageChops
+
+    with tempfile.TemporaryDirectory() as td:
+        # 1) 全彩复杂渐变不透明 PNG（必占满全部量化调色板槽，最容易复现旧版白块闪屏）
+        im_rgb = Image.new("RGB", (256, 256))
+        px = im_rgb.load()
+        for y in range(256):
+            for x in range(256):
+                px[x, y] = (x, y, (x * 3 + y * 5) % 256)
+        # 右下角设纯白模拟表情包常见白边，旧版会把原图深色槽覆写成纯白
+        for y in range(240, 256):
+            for x in range(240, 256):
+                px[x, y] = (255, 255, 255)
+        src_rgb = os.path.join(td, "fullcolor.png")
+        im_rgb.save(src_rgb, "PNG")
+
+        out_rgb, _tmp = wx_media.convert_to_wechat_sticker_gif(src_rgb, cache_dir=td, dual_frame=True)
+        assert out_rgb and os.path.isfile(out_rgb)
+        with Image.open(out_rgb) as g:
+            assert getattr(g, "n_frames", 1) == 2
+            g.seek(0)
+            f0 = g.convert("RGB")
+            g.seek(1)
+            f1 = g.convert("RGB")
+            diff_bytes = ImageChops.difference(f0, f1).tobytes()
+            max_diff = max(diff_bytes) if diff_bytes else 0
+            big_px = sum(1 for i in range(0, len(diff_bytes), 3) if max(diff_bytes[i], diff_bytes[i + 1], diff_bytes[i + 2]) > 2)
+            assert big_px == 0 and max_diff <= 1, f"rgb gif flash detected: big_px={big_px} max_diff={max_diff}"
+
+        # 2) 带透明通道复杂彩色 PNG（含透明垃圾 RGB 值 + 满色前景）
+        im_rgba = Image.new("RGBA", (200, 200), (0, 255, 0, 0))
+        pxa = im_rgba.load()
+        for y in range(30, 170):
+            for x in range(30, 170):
+                pxa[x, y] = ((x * 2) % 256, (y * 2) % 256, (x + y) % 256, 255)
+        src_rgba = os.path.join(td, "trans_fullcolor.png")
+        im_rgba.save(src_rgba, "PNG")
+
+        out_rgba, _tmp2 = wx_media.convert_to_wechat_sticker_gif(src_rgba, cache_dir=td, dual_frame=True)
+        assert out_rgba and os.path.isfile(out_rgba)
+        with Image.open(out_rgba) as g2:
+            assert getattr(g2, "n_frames", 1) == 2
+            g2.seek(0)
+            a0 = g2.convert("RGBA")
+            g2.seek(1)
+            a1 = g2.convert("RGBA")
+            diff_a = ImageChops.difference(a0, a1).tobytes()
+            max_da = max(diff_a) if diff_a else 0
+            big_pa = sum(1 for i in range(0, len(diff_a), 4) if max(diff_a[i], diff_a[i + 1], diff_a[i + 2], diff_a[i + 3]) > 2)
+            assert big_pa == 0 and max_da <= 1, f"rgba gif flash detected: big_pa={big_pa} max_da={max_da}"
+
+
+def test_parse_appmsg_xml_file_extracts_fileext():
+    raw = (
+        '<msg><appmsg appid="" sdkver="0"><title>合同扫描件</title>'
+        '<type>6</type><appattach><totallen>2048</totallen><fileext>PDF</fileext></appattach>'
+        '</appmsg></msg>'
+    )
+    res = wx_media.parse_appmsg_xml(raw)
+    assert res["kind"] == "file"
+    assert res["title"] == "合同扫描件"
+    assert res["summary"] == "[文件] 合同扫描件"
+    assert res.get("file_ext") == "pdf"
+
+    # 微信 4.2 接收文件首瞬间常写 <type>74</type> 占位，随后更新为 <type>6</type>
+    raw74 = (
+        '<msg><appmsg appid="" sdkver="0"><title>8.22（2）.pdf</title>'
+        '<type>74</type><appattach><totallen>58832771</totallen><fileext>pdf</fileext></appattach>'
+        '</appmsg></msg>'
+    )
+    res74 = wx_media.parse_appmsg_xml(raw74)
+    assert res74["kind"] == "file"
+    assert res74["summary"] == "[文件] 8.22（2）.pdf"
+    assert res74.get("file_ext") == "pdf"
+
+
+def test_is_sent_image_message_handles_appmsg_type8_large_gif():
+    assert wx_media.is_sent_image_message({"type": "图片"}) is True
+    assert wx_media.is_sent_image_message({"type": "动画表情"}) is True
+    big_gif = (
+        '<msg><appmsg appid="" sdkver="0"><title></title><type>8</type>'
+        '<appattach><totallen>3910494</totallen>'
+        '<emoticonmd5>beaf4fd10225b4e06e4e4cabe3bcc9c1</emoticonmd5>'
+        '<fileext>gif</fileext></appattach></appmsg></msg>'
+    )
+    assert wx_media.is_sent_image_message({"type": "文件/链接/卡片", "content": big_gif}) is True
+    pdf_card = (
+        '<msg><appmsg><title>报告.pdf</title><type>6</type>'
+        '<appattach><fileext>pdf</fileext></appattach></appmsg></msg>'
+    )
+    assert wx_media.is_sent_image_message({"type": "文件/链接/卡片", "content": pdf_card}) is False
+    assert wx_media.is_sent_image_message({"type": "文本", "content": "<emoticonmd5>abcd</emoticonmd5>"}) is False
+
+
+def test_is_input_desktop_locked_state():
+    # 非交互 Window Station（如单元测试/服务隔离区）：绝不误杀
+    assert wx_window.is_input_desktop_locked_state("", False, "", 5) is False
+    assert wx_window.is_input_desktop_locked_state("Service-0x0-3e7$", True, "Winlogon", 0) is False
+    # WinSta0 下正常 Default 桌面放行
+    assert wx_window.is_input_desktop_locked_state("WinSta0", True, "Default", 0) is False
+    assert wx_window.is_input_desktop_locked_state("winsta0", True, "default", 0) is False
+    # WinSta0 下切到 Winlogon / Screen-saver 或拒绝访问 (ERROR_ACCESS_DENIED=5) → 锁屏拦截
+    assert wx_window.is_input_desktop_locked_state("WinSta0", True, "Winlogon", 0) is True
+    assert wx_window.is_input_desktop_locked_state("WinSta0", True, "Screen-saver", 0) is True
+    assert wx_window.is_input_desktop_locked_state("WinSta0", False, "", 5) is True
+    # 其它非 5 的错误码不误判为锁屏
+    assert wx_window.is_input_desktop_locked_state("WinSta0", False, "", 2) is False
+
+
+def test_classify_main_draft_gate_separates_uia_unready_from_typing():
+    blocked, kind, _why = wx_window.classify_main_draft_gate(None)
+    assert blocked is True and kind == "uia_unready"
+
+    assert wx_window.classify_main_draft_gate("") == (False, "", "")
+    assert wx_window.classify_main_draft_gate("输入") == (False, "", "")
+    assert wx_window.classify_main_draft_gate(
+        "待发正文", pending_texts={"待发正文"}
+    ) == (False, "", "自身待发残留")
+    assert wx_window.classify_main_draft_gate(
+        "刚发出的话", is_sent_fn=lambda s: s == "刚发出的话"
+    ) == (False, "", "已发残留")
+
+    blocked, kind, why = wx_window.classify_main_draft_gate("主人写到一半的草稿")
+    assert blocked is True and kind == "typing" and "草稿" in why
+
+
+def test_fastpath_requires_matched_popout_and_main_lock_guards():
+    bridge_path = os.path.join(BRIDGE, "wechat_bridge.py")
+    src = open(bridge_path, "r", encoding="utf-8").read()
+    idx_match = src.index("_快窗, _快原因 = match_popout_window(")
+    idx_guard = src.index("if _快窗 is not None:")
+    idx_defer = src.index("should_defer_fastpath(")
+    idx_tele = src.index('_发送遥测("快通道遥测 前"')
+    assert idx_match < idx_guard < idx_defer < idx_tele
+    assert "is_desktop_locked(log)" in src
+    assert 'defer_kind": "locked"' in src
+    assert '_草稿门禁类型 == "uia_unready"' in src
+    assert "max_non_wechat_defer_sec=_非微上限" in src
+
+
+def test_send_via_popout_window_long_defer_bypass_matches_fastpath_guard():
+    """纯后台模式在非微信前台且无 IME 避让满上限时，内层门禁必须放行而不互搏。"""
+    class FakeVP:
+        def __init__(self, value=""):
+            self.Value = value
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self, value=""):
+            self.pattern = FakeVP(value)
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    def _run_case(*, fg_is_wechat, ime_active, fg_is_target=False, elapsed=20.0):
+        edit = FakeEdit("")
+        fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+
+        def _post_enter(_hwnd, ed):
+            ed.pattern.Value = ""
+            return True
+
+        with mock.patch.dict(sys.modules, {
+            "uiautomation": fake_auto,
+            "win32con": fake_win32con,
+            "win32gui": fake_win32gui,
+            "ctypes": fake_ctypes,
+        }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+            return wx_window.send_via_popout_window(
+                {"hwnd": 888, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+                "测试放行", [], "示例测试群", "",
+                allow_focus_fallback=False,
+                cfg={"副屏常驻": False},
+                split_text=lambda _t: ["测试放行"],
+                wait_text_landed=lambda _s, _t: True,
+                post_enter_fn=_post_enter,
+                ime_active_fn=lambda: (ime_active, "IME" if ime_active else ""),
+                idle_ms_fn=lambda: 10,
+                foreground_fn=lambda _h: fg_is_target,
+                fg_wechat_fn=lambda: fg_is_wechat,
+                draft_fn=lambda _e: False,
+                defer_elapsed_sec=elapsed,
+                max_non_wechat_defer_sec=20.0,
+                sleep=lambda _s: None,
+                log=lambda *_a: None,
+            )
+
+    ok_res = _run_case(fg_is_wechat=False, ime_active=False, elapsed=20.0)
+    assert ok_res["ok"] is True and not ok_res.get("defer")
+
+    # 仍在微信前台或 IME 激活或未满 20s 时，依然严格拦截
+    wx_res = _run_case(fg_is_wechat=True, ime_active=False, elapsed=30.0)
+    assert wx_res["ok"] is False and wx_res.get("defer") is True and wx_res.get("defer_kind") == "typing"
+
+    ime_res = _run_case(fg_is_wechat=False, ime_active=True, elapsed=30.0)
+    assert ime_res["ok"] is False and ime_res.get("defer") is True and ime_res.get("defer_kind") == "ime"
+
+    early_res = _run_case(fg_is_wechat=False, ime_active=False, elapsed=12.0)
+    assert early_res["ok"] is False and early_res.get("defer") is True
 
 
 if __name__ == "__main__":

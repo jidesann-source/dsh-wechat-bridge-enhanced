@@ -215,9 +215,10 @@ def _frame_info(rgba):
     }
 
 
-ANIM_SAMPLE_LIMIT = 12
-ANIM_STORYBOARD_MAX_FRAMES = 4
+ANIM_SAMPLE_LIMIT = 24
+ANIM_STORYBOARD_MAX_FRAMES = 6
 ANIM_DIFF_THRESHOLD = 10.0
+ANIM_SEQUENTIAL_DECODE_MAX = 240
 
 
 def _sample_frame_indices(n: int, limit: int = ANIM_SAMPLE_LIMIT):
@@ -235,14 +236,26 @@ def _sample_frame_indices(n: int, limit: int = ANIM_SAMPLE_LIMIT):
 
 
 def _frame_diff(rgb_a, rgb_b) -> float:
-    """两帧 RGB 图像在 48x48 灰度缩略图上的平均像素绝对差（0..255）。"""
+    """两帧 RGB 图像在 64x64 灰度缩略图上的综合像素差（0..255）。
+
+    结合全图均值差与 4x4 分块最大块差异：底部仅换字幕或局部小表情变化的 GIF
+    全图均值差很小，但局部块差异很大，能准确检出反转字幕而不会误判成静止图。
+    """
     try:
-        a = rgb_a.convert("L").resize((48, 48))
-        b = rgb_b.convert("L").resize((48, 48))
+        a = rgb_a.convert("L").resize((64, 64))
+        b = rgb_b.convert("L").resize((64, 64))
         if ImageChops is not None:
             diff = ImageChops.difference(a, b)
-            stat = ImageStat.Stat(diff)
-            return float(stat.mean[0] or 0.0)
+            global_mean = float(ImageStat.Stat(diff).mean[0] or 0.0)
+            max_block = 0.0
+            for r in range(4):
+                y0 = r * 16
+                for c in range(4):
+                    x0 = c * 16
+                    bm = float(ImageStat.Stat(diff.crop((x0, y0, x0 + 16, y0 + 16))).mean[0] or 0.0)
+                    if bm > max_block:
+                        max_block = bm
+            return max(global_mean, max_block * 0.65)
         ba = a.tobytes()
         bb = b.tobytes()
         if not ba:
@@ -253,8 +266,9 @@ def _frame_diff(rgb_a, rgb_b) -> float:
 
 
 def _pick_storyboard_frames(valid_frames, max_cells: int = ANIM_STORYBOARD_MAX_FRAMES):
-    """从按时间排序的可见候选帧里选出最具代表性的 2~4 帧拼图；变化不足返回空列表。
+    """从按时间排序的可见候选帧里选出最具代表性的 2~6 帧拼图；变化不足返回空列表。
 
+    采用「首帧 + 尾帧 + 贪心最远差异峰值帧」策略，精准抓住字幕切换与动作转折点。
     valid_frames 每项为 ``(frame_idx, rgb, info)``。
     """
     if len(valid_frames) < 2:
@@ -274,26 +288,44 @@ def _pick_storyboard_frames(valid_frames, max_cells: int = ANIM_STORYBOARD_MAX_F
     if max_diff < ANIM_DIFF_THRESHOLD:
         return []
 
-    if len(valid_frames) <= max_cells:
+    cap = max(2, int(max_cells or ANIM_STORYBOARD_MAX_FRAMES))
+    if len(valid_frames) <= cap:
         picked = list(valid_frames)
     else:
-        picked = []
-        last = len(valid_frames) - 1
-        for k in range(max_cells):
-            pos = int(round(k * last / float(max_cells - 1)))
-            cand = valid_frames[pos]
-            if not picked or cand[0] != picked[-1][0]:
-                picked.append(cand)
+        # 固定保留首尾两帧，中间位置用贪心最大最小差异（farthest-point）挑出最具转折信息的帧
+        selected_pos = [0, len(valid_frames) - 1]
+        selected_set = set(selected_pos)
+        while len(selected_pos) < cap:
+            best_pos = -1
+            best_score = -1.0
+            for pos in range(1, len(valid_frames) - 1):
+                if pos in selected_set:
+                    continue
+                cand_rgb = valid_frames[pos][1]
+                min_d = min(_frame_diff(cand_rgb, valid_frames[s][1]) for s in selected_pos)
+                if min_d > best_score:
+                    best_score = min_d
+                    best_pos = pos
+            if best_pos < 0:
+                break
+            selected_pos.append(best_pos)
+            selected_set.add(best_pos)
+        selected_pos.sort()
+        picked = [valid_frames[pos] for pos in selected_pos]
     return picked if len(picked) >= 2 else []
 
 
-def _build_storyboard_image(rgb_list, max_edge: int = 1024):
-    """把 2~4 帧 RGB 画面按时间顺序拼成网格图（2/3 帧横排，4 帧 2x2），左上角标 1..N。"""
+def _build_storyboard_image(rgb_list, max_edge: int = 1536):
+    """把 2~6 帧 RGB 画面按时间顺序拼成网格图（2/3 帧 1xN，4 帧 2x2，5/6 帧 3x2），左上角标 1..N。"""
     count = len(rgb_list)
-    cols = 2 if count == 4 else count
-    rows = 2 if count == 4 else 1
-    gap = 4
-    limit = max(256, min(int(max_edge or 1024), 1024))
+    if count <= 3:
+        cols, rows = count, 1
+    elif count == 4:
+        cols, rows = 2, 2
+    else:
+        cols, rows = 3, (count + 2) // 3
+    gap = 6
+    limit = max(256, min(int(max_edge or 1536), 1536))
 
     base_w = max(1, max(im.width for im in rgb_list))
     base_h = max(1, max(im.height for im in rgb_list))
@@ -319,14 +351,18 @@ def _build_storyboard_image(rgb_list, max_edge: int = 1024):
             tile = src_im
         canvas.paste(tile, (x0, y0))
         if draw is not None:
-            badge_w, badge_h = 18, 16
+            badge_w, badge_h = 22, 18
             draw.rectangle((x0 + 2, y0 + 2, x0 + 2 + badge_w, y0 + 2 + badge_h), fill=(24, 24, 24))
-            draw.text((x0 + 7, y0 + 4), str(idx + 1), fill=(255, 255, 255))
+            draw.text((x0 + 8, y0 + 4), str(idx + 1), fill=(255, 255, 255))
     return canvas
 
 
 def _choose_frame(im):
-    """动图全时间轴采样：返回最佳单帧 + 非空白候选列表（供智能关键帧拼图判定）。"""
+    """动图全时间轴顺序解码采样：返回最佳单帧 + 非空白候选列表（供智能关键帧拼图判定）。
+
+    对帧数 <= ANIM_SEQUENTIAL_DECODE_MAX 的动图严格从第 0 帧逐帧顺序 seek，
+    保证差分压缩 GIF（透明增量帧 / disposal）完整合成不出现缺块或残影。
+    """
     try:
         n = int(getattr(im, "n_frames", 1) or 1)
     except Exception:  # noqa: BLE001
@@ -339,11 +375,19 @@ def _choose_frame(im):
         rgba = im.convert("RGBA")
         return 0, 1, rgba, _frame_info(rgba), []
 
+    sample_indices = _sample_frame_indices(n)
+    sample_set = set(sample_indices)
+    walk_indices = range(n) if n <= ANIM_SEQUENTIAL_DECODE_MAX else sample_indices
+
     best = None
     valid_frames = []
-    for i in _sample_frame_indices(n):
+    for i in walk_indices:
         try:
             im.seek(i)
+            # 顺序解码推进每一帧的内部合成状态；仅在采样帧点执行完整转换与统计。
+            if i not in sample_set:
+                im.load()
+                continue
             rgba = im.convert("RGBA")
         except Exception:  # noqa: BLE001
             continue

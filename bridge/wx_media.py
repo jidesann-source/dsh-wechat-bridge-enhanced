@@ -45,6 +45,7 @@ __all__ = [
     "probe_video_duration",
     "extract_video_contact_sheet",
     "transcribe_local_video_audio",
+    "clean_asr_hallucination",
     "analyze_local_video",
     "RecentMessageCache",
     "parse_system_event",
@@ -63,6 +64,7 @@ __all__ = [
     "convert_to_wechat_sticker_gif",
     "prepare_image_for_paste",
     "clipboard_text_guard",
+    "is_sent_image_message",
 ]
 
 # 微信正文前经常带 wxid_xxx: 前缀，偶尔还带昵称/gh_ 前缀
@@ -231,6 +233,7 @@ def _fields_by_et(text: str) -> dict:
         "pagepath": _first_in_scope(scope, ("pagepath",)),
         "appid": _first_in_scope(scope, ("appid",)),
         "thumburl": _first_in_scope(scope, ("thumburl",)),
+        "fileext": _first_in_scope(scope, ("fileext",)),
     }
     return {k: v for k, v in fields.items() if v}
 
@@ -251,6 +254,7 @@ def _fields_by_regex(text: str) -> dict:
         "pagepath": _find_tag_text(scope, "pagepath"),
         "appid": _find_tag_text(scope, "appid"),
         "thumburl": _find_tag_text(scope, "thumburl"),
+        "fileext": _find_tag_text(scope, "fileext"),
     }
 
 
@@ -955,7 +959,7 @@ def parse_appmsg_xml(raw):
     else:
         rg = _fields_by_regex(text)
         for key in ("type", "title", "des", "url", "sourcedisplayname", "appname",
-                    "pagepath", "appid", "thumburl"):
+                    "pagepath", "appid", "thumburl", "fileext"):
             if not fields.get(key) and rg.get(key):
                 fields[key] = rg[key]
 
@@ -1038,8 +1042,14 @@ def parse_appmsg_xml(raw):
             summary += "｜" + des[:80]
         return {"kind": "chatrecord", "summary": summary, "title": title, "des": des}
 
-    if app_type == 6:
-        return {"kind": "file", "summary": "[文件] " + title, "title": title}
+    # 微信 4.2 接收文件时首瞬间常先落库 <type>74</type>（传输中占位），随后翻为 <type>6</type>；
+    # 两者均归入 kind="file"，以便桥接立刻进入等待落盘与文档解析流程。
+    if app_type in (6, 74):
+        out = {"kind": "file", "summary": "[文件] " + title, "title": title}
+        fext = _clean_fragment(fields.get("fileext")).lower().lstrip(".")
+        if fext:
+            out["file_ext"] = fext
+        return out
 
     if app_type == 57:
         # 不抢现有引用逻辑的活；调用方看到 kind=quote 就直接走原分支。
@@ -2211,8 +2221,15 @@ def is_static_meme_candidate(path, max_bytes=2 * 1024 * 1024):
         return False
 
 
-def _rgba_to_gif_frame(im):
-    """把单帧 PIL Image 转为带高质量自适应调色板的 P 模式帧，保留透明通道。"""
+def _rgba_to_gif_frame(im, reserve_slot=False):
+    """把单帧 PIL Image 转为带高质量自适应调色板的 P 模式帧，保留透明通道。
+
+    当 ``reserve_slot=True``（双帧静态 GIF 兼容模式）时，量化颜色数少留 1 个槽位：
+    - 透明图：仅用索引 ``0..253``，空出 ``254`` 专供第 2 帧微调单像素，``255`` 为透明索引；
+    - 不透明图：仅用索引 ``0..254``，空出 ``255`` 专供第 2 帧微调单像素；
+    绝不劫持原图已有像素正在使用的调色板槽，彻底杜绝第 2 帧闪白点/白块。
+    返回 ``(pal_img, trans_idx, spare_idx)``。
+    """
     from PIL import Image
 
     rgba = im.convert("RGBA")
@@ -2225,21 +2242,25 @@ def _rgba_to_gif_frame(im):
     mediancut = getattr(quant_cls, "MEDIANCUT", 0)
 
     if has_trans:
-        rgb = rgba.convert("RGB")
+        # 先把透明区域铺成干净白底（消除 PNG 透明像素隐藏 RGB 垃圾值在抖动时扩散成边缘杂点）
+        clean_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        rgb = Image.alpha_composite(clean_bg, rgba).convert("RGB")
+        n_colors = 254 if reserve_slot else 255
         try:
-            pal = rgb.quantize(colors=255, method=mediancut, dither=dither_fs)
+            pal = rgb.quantize(colors=n_colors, method=mediancut, dither=dither_fs)
         except Exception:
-            pal = rgb.convert("P", palette=getattr(getattr(Image, "Palette", Image), "ADAPTIVE", 1), colors=255)
+            pal = rgb.convert("P", palette=getattr(getattr(Image, "Palette", Image), "ADAPTIVE", 1), colors=n_colors)
         mask = Image.eval(alpha, lambda a: 255 if a < 128 else 0)
         pal.paste(255, mask)
-        return pal, 255
+        return pal, 255, (254 if reserve_slot else None)
 
     rgb = rgba.convert("RGB")
+    n_colors = 255 if reserve_slot else 256
     try:
-        pal = rgb.quantize(colors=256, method=mediancut, dither=dither_fs)
+        pal = rgb.quantize(colors=n_colors, method=mediancut, dither=dither_fs)
     except Exception:
-        pal = rgb.convert("P", palette=getattr(getattr(Image, "Palette", Image), "ADAPTIVE", 1), colors=256)
-    return pal, None
+        pal = rgb.convert("P", palette=getattr(getattr(Image, "Palette", Image), "ADAPTIVE", 1), colors=n_colors)
+    return pal, None, (255 if reserve_slot else None)
 
 
 def _prune_gif_cache(cache_dir, limit=STICKER_GIF_CACHE_LIMIT):
@@ -2306,9 +2327,9 @@ def convert_to_wechat_sticker_gif(
                     shutil.copyfile(p, tmp)
                     return tmp, tmp
 
-            # 缓存命中直接返回，避免重复编码
+            # 缓存命中直接返回，避免重复编码（d2v2 淘汰旧版调色板错位闪白块缓存）
             side = max(64, min(640, int(max_side or 320)))
-            tag = "anim" if (fmt == "WEBP" and animated) else ("d2" if dual_frame else "d1")
+            tag = "anim" if (fmt == "WEBP" and animated) else ("d2v2" if dual_frame else "d1")
             target_path = None
             is_temp = False
             if cache_dir:
@@ -2352,7 +2373,7 @@ def convert_to_wechat_sticker_gif(
                         try:
                             im.seek(idx)
                             frame_img = _fit(im.convert("RGBA"))
-                            pf, ti = _rgba_to_gif_frame(frame_img)
+                            pf, ti, _spare = _rgba_to_gif_frame(frame_img, reserve_slot=False)
                             frames.append(pf)
                             if ti is not None:
                                 trans_idx = ti
@@ -2381,47 +2402,47 @@ def convert_to_wechat_sticker_gif(
                             pass
                     im.load()
                     fitted = _fit(im)
-                    pf, trans_idx = _rgba_to_gif_frame(fitted)
+                    pf, trans_idx, spare_idx = _rgba_to_gif_frame(fitted, reserve_slot=bool(dual_frame))
                     if dual_frame:
+                        w_f, h_f = pf.size
                         pf2 = pf.copy()
-                        w_f, h_f = pf2.size
-                        if w_f > 0 and h_f > 0:
+                        if w_f > 0 and h_f > 0 and spare_idx is not None:
                             # Pillow 遇到两帧像素完全一致时会跳过写第 2 帧；
-                            # 在右下角 1 像素（或首个不透明像素）切到极近的备用调色板索引，
-                            # 肉眼完全静止无感，但确保写出实打实 n_frames == 2 的双帧 GIF。
-                            pal_data = list(pf2.getpalette() or [])
+                            # spare_idx 是量化阶段预留的 0 像素空闲槽，把仅差 1/255 亮度的颜色
+                            # 同步写进 pf 与 pf2 共用的全局调色板，仅将单个不透明像素切到 spare_idx：
+                            # 全图两帧最大 RGB 差 <= 1，绝不会劫持原图任何已有颜色槽导致闪白点/白块。
+                            pal_data = list(pf.getpalette() or [])
                             if len(pal_data) < 768:
                                 pal_data.extend([0] * (768 - len(pal_data)))
                             px_x, px_y = w_f - 1, h_f - 1
-                            orig_idx = int(pf2.getpixel((px_x, px_y)))
+                            orig_idx = int(pf.getpixel((px_x, px_y)))
                             if trans_idx is not None and orig_idx == trans_idx:
                                 # 透明图优先挑一个不透明像素微调，绝不在透明背景角落留点
                                 cx, cy = w_f // 2, h_f // 2
-                                if int(pf2.getpixel((cx, cy))) != trans_idx:
+                                if int(pf.getpixel((cx, cy))) != trans_idx:
                                     px_x, px_y = cx, cy
-                                    orig_idx = int(pf2.getpixel((cx, cy)))
+                                    orig_idx = int(pf.getpixel((cx, cy)))
                                 else:
                                     for yy in range(0, h_f, max(1, h_f // 16)):
                                         found_px = False
                                         for xx in range(0, w_f, max(1, w_f // 16)):
-                                            if int(pf2.getpixel((xx, yy))) != trans_idx:
+                                            if int(pf.getpixel((xx, yy))) != trans_idx:
                                                 px_x, px_y = xx, yy
-                                                orig_idx = int(pf2.getpixel((xx, yy)))
+                                                orig_idx = int(pf.getpixel((xx, yy)))
                                                 found_px = True
                                                 break
                                         if found_px:
                                             break
-                            alt_idx = 254 if trans_idx == 255 else 255
-                            if alt_idx == orig_idx:
-                                alt_idx = 253 if trans_idx == 255 else 254
                             r0 = pal_data[orig_idx * 3]
                             g0 = pal_data[orig_idx * 3 + 1]
                             b0 = pal_data[orig_idx * 3 + 2]
-                            pal_data[alt_idx * 3] = r0 ^ 1
-                            pal_data[alt_idx * 3 + 1] = g0
-                            pal_data[alt_idx * 3 + 2] = b0
-                            pf2.putpalette(pal_data[:768])
-                            pf2.putpixel((px_x, px_y), alt_idx)
+                            pal_data[spare_idx * 3] = r0 ^ 1
+                            pal_data[spare_idx * 3 + 1] = g0
+                            pal_data[spare_idx * 3 + 2] = b0
+                            shared_pal = pal_data[:768]
+                            pf.putpalette(shared_pal)
+                            pf2.putpalette(shared_pal)
+                            pf2.putpixel((px_x, px_y), spare_idx)
                         save_kw = {
                             "format": "GIF",
                             "save_all": True,
@@ -2429,7 +2450,7 @@ def convert_to_wechat_sticker_gif(
                             "duration": [1000, 1000],
                             "loop": 1,
                             "optimize": False,
-                            "disposal": 2 if trans_idx is not None else 0,
+                            "disposal": 1 if trans_idx is not None else 0,
                         }
                         if trans_idx is not None:
                             save_kw["transparency"] = trans_idx
@@ -2776,7 +2797,7 @@ class _StickerRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=8 * 1024 * 1024,
+def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=15 * 1024 * 1024,
                         opener=None):
     """安全下载表情包字节，返回 ``(data, reason)``。
 
@@ -3006,6 +3027,37 @@ def extract_video_contact_sheet(
     return None
 
 
+_ASR_PROMPT_HALLUCINATIONS = (
+    "以下是普通话的句子请用简体中文转写",
+    "以下是普通话的句子",
+    "请用简体中文转写",
+    "请使用简体中文转写",
+    "简体中文转写",
+    "以下是普通话句子",
+)
+
+
+def clean_asr_hallucination(text):
+    """过滤 Whisper 在 1~2 秒静音/低噪短语音上原样或截断吐出的 initial_prompt 幻觉。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    norm = re.sub(r"[\s，,。\.！!？\?；;：:、\"'“”‘’（）\(\)\[\]【】]+", "", raw)
+    if not norm:
+        return ""
+    if norm in _ASR_PROMPT_HALLUCINATIONS:
+        return ""
+    cleaned = raw
+    for pat in (
+        r"以下是普通话的?句子[，,\s]*请用?简体中文转写[。\.！!]*",
+        r"请用?简体中文转写[。\.！!]*",
+        r"以下是普通话的?句子[，,。\.！!]*",
+    ):
+        cleaned = re.sub(pat, "", cleaned).strip()
+    cleaned = re.sub(r"^[，,。\.！!？\?；;：:、\s]+|[，,；;：:、\s]+$", "", cleaned).strip()
+    return cleaned
+
+
 def transcribe_local_video_audio(
     video_path,
     work_dir,
@@ -3070,8 +3122,8 @@ def transcribe_local_video_audio(
         with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f) or {}
         lines = data.get("lines") or []
-        parts = [str(x.get("text") or "").strip() for x in lines if isinstance(x, dict)]
-        text = " ".join(p for p in parts if p).strip()
+        parts = [clean_asr_hallucination(x.get("text") or "") for x in lines if isinstance(x, dict)]
+        text = clean_asr_hallucination(" ".join(p for p in parts if p).strip())
         if not text:
             return "", "视频中无人声"
         if len(text) > 800:
@@ -3145,3 +3197,24 @@ def analyze_local_video(
         "transcript": transcript,
         "note": asr_note,
     }
+
+
+_SENT_IMAGE_MSG_TYPES = frozenset({"图片", "动画表情"})
+_RE_APPMSG_TYPE8 = re.compile(r"<appmsg\b[^>]*>.*?<type>\s*8\s*</type>", re.I | re.S)
+_RE_EMOTICON_MD5 = re.compile(r"<emoticonmd5>\s*[0-9a-fA-F]{16,64}\s*</emoticonmd5>", re.I)
+
+
+def is_sent_image_message(msg) -> bool:
+    """判断微信消息行是否为已发出的图片或表情包（含微信 4.2 大 GIF 落库成的 appmsg type=8）。"""
+    if not isinstance(msg, dict):
+        return False
+    mtype = str(msg.get("type") or "").strip()
+    if mtype in _SENT_IMAGE_MSG_TYPES:
+        return True
+    if mtype == "文件/链接/卡片":
+        raw = str(msg.get("content") or "")
+        if _RE_EMOTICON_MD5.search(raw):
+            return True
+        if _RE_APPMSG_TYPE8.search(raw):
+            return True
+    return False

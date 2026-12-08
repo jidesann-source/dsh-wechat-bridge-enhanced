@@ -268,12 +268,12 @@ def test_animated_gif_with_motion_builds_2x2_storyboard():
         r = wx_vision.prepare(p, os.path.join(d, "out"))
         assert r["ok"] is True, r
         assert r["storyboard"] is True, r
-        assert len(r["storyboard_frames"]) == 4, r
+        assert len(r["storyboard_frames"]) == 6, r
         assert r["storyboard_frames"][0] == 0 and r["storyboard_frames"][-1] == 7, r
         assert "动图拼图" in r["reason"], r
-        # 2x2 拼图宽高应接近 2 倍单格（含 4px 间距）
-        assert r["width"] >= 320 and r["height"] >= 240, r
-        assert max(r["width"], r["height"]) <= 1024, r
+        # 3x2 拼图宽高应接近 3x2 倍单格（含间距）
+        assert r["width"] >= 480 and r["height"] >= 240, r
+        assert max(r["width"], r["height"]) <= 1536, r
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -321,8 +321,31 @@ def test_animated_gif_long_timeline_captures_ending_twist():
         assert r["ok"] is True, r
         assert r["frames"] == 40, r
         assert r["storyboard"] is True, r
-        assert len(r["storyboard_frames"]) == 4, r
+        assert len(r["storyboard_frames"]) == 6, r
         assert r["storyboard_frames"][-1] == 39, r
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_animated_gif_bottom_subtitle_change_triggers_storyboard():
+    d = _tmpdir()
+    try:
+        # 模拟整图 85% 背景不动、仅底部字幕条在后半段翻转的 GIF（旧版全图均值差会被判成静止单帧）
+        frames = []
+        for i in range(10):
+            im = Image.new("RGB", (200, 200), (240, 240, 240))
+            dr = ImageDraw.Draw(im)
+            dr.rectangle((40, 20, 160, 130), fill=(80, 130, 200))
+            if i >= 5:
+                dr.rectangle((10, 165, 190, 195), fill=(15, 15, 15))
+            frames.append(im)
+        p = os.path.join(d, "subtitle_flip.gif")
+        frames[0].save(p, format="GIF", save_all=True, append_images=frames[1:],
+                       duration=100, loop=0)
+        r = wx_vision.prepare(p, os.path.join(d, "out"))
+        assert r["ok"] is True, r
+        assert r["storyboard"] is True, r
+        assert r["storyboard_frames"][0] == 0 and r["storyboard_frames"][-1] == r["frames"] - 1, r
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
