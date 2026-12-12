@@ -13,6 +13,7 @@ BRIDGE = os.path.abspath(os.path.join(HERE, "..", "bridge"))
 sys.path.insert(0, BRIDGE)
 
 from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user, is_placeholder_chat_title, pick_chat_title, resolve_mention_aliases, build_self_names  # noqa: E402
+from wx_batch import (is_master_persona_command, normalize_chat_mention_map, resolve_chat_mention_aliases)  # noqa: E402
 from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,  # noqa: E402
                      backoff_label, pacing_summary, TIER_FIXED, TIER_NORMAL,
                      TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_COOLDOWN, TIER_MENTION,
@@ -56,6 +57,53 @@ def test_build_self_names_dedup_and_no_hardcoded_product_name():
     names = build_self_names(["小助手"], "昵称", "备注")
     assert "小鲸鱼" not in names
     assert "大肥鱼" not in names
+
+
+def test_is_master_persona_command():
+    assert is_master_persona_command("/人设") is True
+    assert is_master_persona_command("／角色 列表") is True
+    assert is_master_persona_command("@小鲸鱼\u2005/persona 猫猫 全局 带群记忆") is True
+    assert is_master_persona_command("/人设 默认 全部") is True
+    # 防误触：讨论性句子或非法组合绝不直通
+    assert is_master_persona_command("/人设 怎么用 啊") is False
+    assert is_master_persona_command("/人设 全局") is False
+    assert is_master_persona_command("/人设 猫猫 全局 全部") is False
+    assert is_master_persona_command("/人设 列表 全局") is False
+    assert is_master_persona_command("猫猫，帮我看看") is False
+
+
+def test_resolve_chat_mention_aliases_isolation():
+    mm = normalize_chat_mention_map({
+        "byChat": {
+            "鲸鱼群": ["小鲸鱼", "鲸鱼"],
+            "猫猫群": ["猫猫", "咪咪"],
+            "123@chatroom": ["测试设"],
+        },
+        "defaultWords": ["默认设"],
+        "masterSwitchWords": ["小鲸鱼", "鲸鱼", "猫猫", "咪咪", "默认设"],
+    })
+    # 群友在鲸鱼群：只认全局词 + 鲸鱼群词，不认猫猫
+    got_whale = resolve_chat_mention_aliases(["全局词"], mm, chat="鲸鱼群", is_master_sender=False)
+    assert got_whale == ["全局词", "小鲸鱼", "鲸鱼"]
+    assert "猫猫" not in got_whale
+
+    # 群友在猫猫群：只认全局词 + 猫猫群词，不认小鲸鱼
+    got_cat = resolve_chat_mention_aliases(["全局词"], mm, chat="猫猫群", is_master_sender=False)
+    assert got_cat == ["全局词", "猫猫", "咪咪"]
+    assert "小鲸鱼" not in got_cat
+
+    # 按 chat_id 匹配
+    assert resolve_chat_mention_aliases([], mm, chat="改了名", chat_id="123@chatroom", is_master_sender=False) == ["测试设"]
+
+    # 未单独绑定的群：走 defaultWords
+    assert resolve_chat_mention_aliases([], mm, chat="新群", is_master_sender=False) == ["默认设"]
+
+    # 主人发消息：额外并入 masterSwitchWords，在鲸鱼群喊猫猫也能走点名快通道
+    got_master = resolve_chat_mention_aliases([], mm, chat="鲸鱼群", is_master_sender=True)
+    assert "猫猫" in got_master and "咪咪" in got_master and "小鲸鱼" in got_master
+
+    # 脏映射容错
+    assert resolve_chat_mention_aliases(["全局词"], None, chat="任意群", is_master_sender=False) == ["全局词"]
 
 
 def test_split_pure_master():

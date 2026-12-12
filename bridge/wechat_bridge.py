@@ -53,7 +53,9 @@ from wx_batch import (plan_packages, batch_text, hint_for, strip_silence, image_
                      AI_PINGPONG_LIMIT, SOLO_PINGPONG_LIMIT, AI_PINGPONG_COOL_SEC,
                      normalize_ai_accounts, check_pingpong_gate, record_pingpong_reply,
                      chat_target_matches, is_placeholder_chat_title,
-                     match_popout_window, resolve_mention_aliases, build_self_names)
+                     match_popout_window, resolve_mention_aliases, build_self_names,
+                     is_master_persona_command, normalize_chat_mention_map,
+                     resolve_chat_mention_aliases)
 from wx_media import (
     RecentMessageCache, parse_appmsg_xml, format_card_content,
     download_media_thumb, parse_video_meta, analyze_local_video,
@@ -388,6 +390,7 @@ CFG = {
     "屏蔽规则": [],
     # 群里不带 @ 直接喊这些名字也算点名；默认空 = 只认微信 @ 与本机昵称/备注。
     "点名触发词": [],
+    "人设点名映射": {"byChat": {}, "defaultWords": [], "masterSwitchWords": []},
     # 批量群节奏（2026-11-30 改成可调）；真值由 refresh_config 从配置里拉
     "批量群": [],
     "批最短秒": 30,
@@ -508,6 +511,8 @@ def refresh_config():
             ),
             # 群里不带 @ 直接喊这些名字也算点名（支持 list 或逗号分隔字符串）。
             "点名触发词": resolve_mention_aliases(src.get("点名触发词")),
+            # 宿主按聊天当前生效人设计算的专属点名映射（群友严格隔离，主人含切人设词）
+            "人设点名映射": normalize_chat_mention_map(r.get("人设点名映射")),
             # 绑定过的聊天名：这几个永远放行「会话存在」检查，改名/查库抽风都不误丢
             "绑定名": [str(b.get("聊天") or "").strip() for b in (src.get("绑定") or [])
                     if str(b.get("聊天") or "").strip()],
@@ -6105,7 +6110,7 @@ def main():
                 is_group
                 and (not 图片待下)
                 and is_master(sender, nickname)
-                and is_master_rotate_command(content)
+                and (is_master_rotate_command(content) or is_master_persona_command(content))
             )
 
             # 群聊记日记 —— 不管点没点名都记，这是「群里的记忆」
@@ -6122,7 +6127,14 @@ def main():
             if is_group and not 是主人换房令:
                 # 拍一拍以解析结果为准；自己拍别人时正文可能出现自称，不能再按别名二次命中
                 if not (系统事件 and 系统事件.get("kind") == "pat"):
-                    at_me = at_me or any(a in raw for a in ALIASES)
+                    _chat_aliases = resolve_chat_mention_aliases(
+                        ALIASES,
+                        CFG.get("人设点名映射"),
+                        chat=chat,
+                        chat_id=username,
+                        is_master_sender=is_master(sender, nickname),
+                    )
+                    at_me = at_me or any(a in raw for a in _chat_aliases)
                 # 批量群：先攒着，等这段说完再一次交给它（见 _批线程）
                 if chat in (CFG.get("批量群") or []):
                     _入批(chat, username, nickname or "群友", sender, content, at_me,

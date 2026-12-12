@@ -66,6 +66,94 @@ def resolve_mention_aliases(cfg_aliases, cli_aliases=None):
     return out
 
 
+_RE_MASTER_PERSONA_CMD = re.compile(
+    r"^(?:@[^\s/／]{1,32}[\s\u2005]+)?[/／](?:人设|角色|persona)(?:\s+(.*))?$",
+    re.IGNORECASE,
+)
+_PERSONA_CMD_GLOBAL = frozenset({"全局", "默认会话", "global"})
+_PERSONA_CMD_ALL = frozenset({"全部", "全换", "所有", "all"})
+_PERSONA_CMD_GROUP = frozenset({"带群记忆", "保留群记忆", "群记忆", "group"})
+_PERSONA_CMD_KEEP = frozenset({"保留记忆", "带记忆", "keep"})
+_PERSONA_CMD_LIST = frozenset({"列表", "查看", "list", "ls"})
+
+
+def is_master_persona_command(text):
+    """纯函数：判断一条微信原文是否为纯「/人设」主人快捷指令（供桥接秒直通宿主）。"""
+    s = str(text or "").replace("\u2005", " ").strip()
+    if not s:
+        return False
+    m = _RE_MASTER_PERSONA_CMD.match(s)
+    if not m:
+        return False
+    tail = (m.group(1) or "").strip()
+    if not tail:
+        return True
+    tokens = [t for t in tail.split() if t]
+    if len(tokens) > 4:
+        return False
+    scope = ""
+    keep_group = False
+    keep_dialog = False
+    targets = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in _PERSONA_CMD_GLOBAL:
+            if scope and scope != "default":
+                return False
+            scope = "default"
+        elif low in _PERSONA_CMD_ALL:
+            if scope and scope != "all":
+                return False
+            scope = "all"
+        elif low in _PERSONA_CMD_GROUP:
+            keep_group = True
+        elif low in _PERSONA_CMD_KEEP:
+            keep_dialog = True
+        else:
+            targets.append(tok)
+    if len(targets) != 1:
+        return False
+    if targets[0].lower() in _PERSONA_CMD_LIST and (scope or keep_group or keep_dialog):
+        return False
+    return True
+
+
+def normalize_chat_mention_map(raw):
+    """归一化宿主 /state 下发的「人设点名映射」，脏输入安全回退空结构。"""
+    if not isinstance(raw, dict):
+        return {"byChat": {}, "defaultWords": [], "masterSwitchWords": []}
+    raw_by_chat = raw.get("byChat")
+    by_chat = {}
+    if isinstance(raw_by_chat, dict):
+        for k, v in raw_by_chat.items():
+            chat_key = str(k or "").strip()
+            if chat_key:
+                by_chat[chat_key] = resolve_mention_aliases(v)
+    return {
+        "byChat": by_chat,
+        "defaultWords": resolve_mention_aliases(raw.get("defaultWords")),
+        "masterSwitchWords": resolve_mention_aliases(raw.get("masterSwitchWords")),
+    }
+
+
+def resolve_chat_mention_aliases(global_aliases, mention_map, chat="", chat_id="", is_master_sender=False):
+    """按聊天当前生效人设计算群内点名触发词；群友严格隔离，主人可额外并入切人设词走快通道。"""
+    mm = normalize_chat_mention_map(mention_map)
+    by_chat = mm["byChat"]
+    c_name = str(chat or "").strip()
+    c_id = str(chat_id or "").strip()
+    if c_name and c_name in by_chat:
+        persona_words = by_chat[c_name]
+    elif c_id and c_id in by_chat:
+        persona_words = by_chat[c_id]
+    else:
+        persona_words = mm["defaultWords"]
+    merged = resolve_mention_aliases(global_aliases, persona_words)
+    if is_master_sender and mm["masterSwitchWords"]:
+        merged = resolve_mention_aliases(merged, mm["masterSwitchWords"])
+    return merged
+
+
 def build_self_names(aliases, nick_name="", remark=""):
     """拼出本机自称：触发词 + 当前微信昵称 + 备注 + 通用的「自己」。
 

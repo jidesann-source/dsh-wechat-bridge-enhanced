@@ -165,6 +165,9 @@ const {
   parseMasterPersonaCommand,
   formatMasterPersonaListReply,
   formatMasterPersonaSwitchReply,
+  collectPersonaMentionWords,
+  buildChatMentionMap,
+  matchMasterAutoSwitchPersona,
 } = await import(模块地址)
 
 // 再拿一份命名空间：新增导出还没实现时，只有 chatId 用例失败，不会拖垮整份文件。
@@ -5207,6 +5210,97 @@ test('微信主人命令 /人设：解析、防误触、回复文案与标题生
   assert.match(clientSrc, /多工作区人设与独立记忆/)
   assert.match(clientSrc, /角色记忆桶：/)
   assert.doesNotMatch(clientSrc, /style\s*:\s*S\.btn\s*[,}]/)
+})
+
+test('人设专属点名触发词：归一化、按聊隔离映射与主人静默自动切换匹配', () => {
+  // 1) normalizePersonaList & normalizeConfig 规整 mentionWords 与 主人点名自动切人设
+  const personas = normalizePersonaList([
+    { id: 'whale', name: '小鲸鱼', aliases: ['w'], mentionWords: ['小鲸鱼', '鲸鱼', '小鲸鱼'], workspaceId: 'ws-whale' },
+    { id: 'cat', name: '猫猫', aliases: ['c'], mentionWords: '猫猫, 咪咪，哈基米', workspaceId: 'ws-cat' },
+    { id: 'cat_boss', name: '猫猫大王', mentionWords: ['猫猫大王'], workspaceId: 'ws-boss' },
+  ])
+  assert.deepEqual(personas[0].mentionWords, ['小鲸鱼', '鲸鱼'])
+  assert.deepEqual(personas[1].mentionWords, ['猫猫', '咪咪', '哈基米'])
+  assert.deepEqual(collectPersonaMentionWords(personas[1], { includeName: false }), ['猫猫', '咪咪', '哈基米'])
+
+  const defaults = { ...默认配置, 人设列表: [], 默认人设: '', 人设独立记忆: true, 主人点名自动切人设: true }
+  const cfgOn = normalizeConfig({ 人设列表: personas }, defaults)
+  assert.equal(cfgOn.主人点名自动切人设, true)
+  assert.deepEqual(cfgOn.人设列表[1].mentionWords, ['猫猫', '咪咪', '哈基米'])
+  const cfgOff = normalizeConfig({ 人设列表: personas, 主人点名自动切人设: false }, defaults)
+  assert.equal(cfgOff.主人点名自动切人设, false)
+
+  // 2) buildChatMentionMap 按绑定聊隔离词表，关闭自动切时清空 masterSwitchWords
+  const mapOn = buildChatMentionMap({
+    bindings: [
+      { 聊天: '鲸鱼群', 人设Id: 'whale' },
+      { 聊天: '猫猫群', 人设Id: 'cat' },
+      { 聊天: '无设群', 人设Id: '' },
+    ],
+    defaultPersona: personas[0],
+    personas,
+    enableMasterAutoSwitch: true,
+  })
+  assert.deepEqual(mapOn.byChat['鲸鱼群'], ['小鲸鱼', '鲸鱼'])
+  assert.deepEqual(mapOn.byChat['猫猫群'], ['猫猫', '咪咪', '哈基米'])
+  assert.deepEqual(mapOn.byChat['无设群'], [])
+  assert.deepEqual(mapOn.defaultWords, ['小鲸鱼', '鲸鱼'])
+  assert.ok(mapOn.masterSwitchWords.includes('猫猫') && mapOn.masterSwitchWords.includes('小鲸鱼') && mapOn.masterSwitchWords.includes('猫猫大王'))
+
+  const mapOff = buildChatMentionMap({
+    bindings: [{ 聊天: '猫猫群', 人设Id: 'cat' }],
+    defaultPersona: personas[0],
+    personas,
+    enableMasterAutoSwitch: false,
+  })
+  assert.deepEqual(mapOff.masterSwitchWords, [])
+
+  // 3) matchMasterAutoSwitchPersona：句首呼唤命中、最长词优先、批量多行取最新、防误切
+  const hit1 = matchMasterAutoSwitchPersona('猫猫，帮我看看这个', personas, { currentPersonaId: 'whale' })
+  assert.equal(hit1?.matched, true)
+  assert.equal(hit1?.persona.id, 'cat')
+  assert.equal(hit1?.trigger, '猫猫')
+
+  // 单喊名字 & 标点呼唤 & 带 @前缀
+  assert.equal(matchMasterAutoSwitchPersona('咪咪', personas, { currentPersonaId: 'whale' })?.persona.id, 'cat')
+  assert.equal(matchMasterAutoSwitchPersona('@小鲸鱼\u2005哈基米 出来', personas, { currentPersonaId: 'whale' })?.persona.id, 'cat')
+
+  // 最长词优先：「猫猫大王」不能被「猫猫」截胡
+  assert.equal(matchMasterAutoSwitchPersona('猫猫大王，在吗', personas, { currentPersonaId: 'whale' })?.persona.id, 'cat_boss')
+
+  // 批量群多行：主人第一句喊猫猫、第二句补话，逆序扫描仍命中猫猫
+  const batchHit = matchMasterAutoSwitchPersona(
+    '（「测试群」刚才在聊：\n[16:30] 主人：猫猫，帮我查下天气\n[16:31] 主人：顺便看看明天\n）',
+    personas,
+    { currentPersonaId: 'whale' },
+  )
+  assert.equal(batchHit?.matched, true)
+  assert.equal(batchHit?.persona.id, 'cat')
+
+  // 命中当前已在用的人设：不重复切换
+  const same = matchMasterAutoSwitchPersona('猫猫，在吗', personas, { currentPersonaId: 'cat' })
+  assert.equal(same?.matched, false)
+  assert.equal(same?.samePersona, true)
+
+  // 防误切：句中顺嘴提到、词根连写、斜杠命令、重名歧义一律返回 null
+  assert.equal(matchMasterAutoSwitchPersona('我觉得猫猫比小鲸鱼毒舌', personas, { currentPersonaId: 'whale' }), null)
+  assert.equal(matchMasterAutoSwitchPersona('猫猫头挺可爱的', personas, { currentPersonaId: 'whale' }), null)
+  assert.equal(matchMasterAutoSwitchPersona('/人设 猫猫', personas, { currentPersonaId: 'whale' }), null)
+
+  const dupPersonas = normalizePersonaList([
+    { id: 'a1', name: '角色A', mentionWords: ['宝贝'], workspaceId: 'ws-a' },
+    { id: 'b1', name: '角色B', mentionWords: ['宝贝'], workspaceId: 'ws-b' },
+  ])
+  assert.equal(matchMasterAutoSwitchPersona('宝贝，来一下', dupPersonas, { currentPersonaId: 'a1' }), null)
+
+  // 4) 静态回归：宿主静默切换接入、/state 输出映射与设置页控件
+  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.match(hostSrc, /主人点名自动切人设:\s*true/)
+  assert.match(hostSrc, /matchMasterAutoSwitchPersona/)
+  assert.match(hostSrc, /人设点名映射/)
+  assert.match(clientSrc, /主人点名自动切人设/)
+  assert.match(clientSrc, /群内点名触发词/)
 })
 
 
