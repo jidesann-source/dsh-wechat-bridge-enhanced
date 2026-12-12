@@ -156,6 +156,15 @@ const {
   formatMasterHelpReply,
   formatMasterStatusReply,
   checkAdminHttpAccess,
+  sanitizePersonaId,
+  normalizePersonaList,
+  findPersonaByQuery,
+  findPersonaByWorkspace,
+  resolvePersonaMemoryBucket,
+  buildPersonaProfileFilename,
+  parseMasterPersonaCommand,
+  formatMasterPersonaListReply,
+  formatMasterPersonaSwitchReply,
 } = await import(模块地址)
 
 // 再拿一份命名空间：新增导出还没实现时，只有 chatId 用例失败，不会拖垮整份文件。
@@ -4742,7 +4751,7 @@ test('wx_meme：外人轮安全白名单与轻推提示引导纯发图不报幕'
 })
 
 test('微信主人命令表：/? 帮助、/状态 与 /新会话统一解析且防误触（已退役切引擎命令不拦截）', () => {
-  assert.ok(Array.isArray(WECHAT_MASTER_COMMANDS) && WECHAT_MASTER_COMMANDS.length === 3)
+  assert.ok(Array.isArray(WECHAT_MASTER_COMMANDS) && WECHAT_MASTER_COMMANDS.length === 4)
 
   // /? 与全角 /？、/help、/帮助、带 @点名与群批壳
   assert.deepEqual(parseMasterCommand('/?'), { matched: true, kind: 'help', command: '?' })
@@ -5076,6 +5085,128 @@ test('2026-12-11：本轮已由工具发送时，收尾 [不回] 不得误记 [�
   assert.ok(saySilenceSec, '应存在 wx_say 沉默判分支')
   assert.match(saySilenceSec[0], /if\s*\(这轮是微信的\s*&&\s*!\(键\s*&&\s*工具已发\.has\(键\)\)\)/)
   assert.match(hostSrc, /收尾 \[已回\] 仅静默收下/)
+})
+
+test('多工作区人设：ID 净化、列表归一化、悬空默认人设清理与记忆桶路径安全', () => {
+  // 1) sanitizePersonaId 拦截保留字与路径穿越
+  assert.equal(sanitizePersonaId(' Cat-01 '), 'cat-01')
+  assert.equal(sanitizePersonaId('../evil/path'), 'evil_path')
+  assert.equal(sanitizePersonaId('default'), '')
+  assert.equal(sanitizePersonaId('__all__'), '')
+  assert.equal(sanitizePersonaId('中文无英文'), '')
+
+  // 2) normalizePersonaList 自动分配唯一 ID、过滤残缺项、去重别名
+  const list = normalizePersonaList([
+    { name: '猫猫', aliases: ['小猫', '猫猫', 'cat', 'CAT'], workspaceId: 'ws-cat', note: '黏人' },
+    { id: 'cat', name: '毒舌', aliases: '阴阳, 毒舌 , 嘴臭', workspaceId: 'ws-toxic' },
+    { id: 'cat', name: '重名ID测试', workspaceId: 'ws-cat-2' },
+    { name: '缺工作区' },
+    { workspaceId: 'ws-no-name' },
+  ])
+  assert.equal(list.length, 3)
+  assert.equal(list[0].id, 'p1')
+  assert.deepEqual(list[0].aliases, ['小猫', 'cat'])
+  assert.equal(list[1].id, 'cat')
+  assert.deepEqual(list[1].aliases, ['阴阳', '嘴臭'])
+  assert.equal(list[2].id, 'cat_2')
+
+  // 3) normalizeConfig 同步保留三键并清理悬空 默认人设
+  const defaults = { ...默认配置, 人设列表: [], 默认人设: '', 人设独立记忆: true }
+  const cfg1 = normalizeConfig({ 人设列表: list, 默认人设: 'cat', 人设独立记忆: false }, defaults)
+  assert.equal(cfg1.人设列表.length, 3)
+  assert.equal(cfg1.默认人设, 'cat')
+  assert.equal(cfg1.人设独立记忆, false)
+
+  const cfg2 = normalizeConfig({ 人设列表: list, 默认人设: 'not-exist' }, defaults)
+  assert.equal(cfg2.默认人设, '')
+  assert.equal(cfg2.人设独立记忆, true)
+
+  // 4) 查找与独立记忆桶判定
+  assert.equal(findPersonaByQuery(list, '小猫')?.id, 'p1')
+  assert.equal(findPersonaByQuery(list, 'CAT')?.id, 'cat')
+  assert.equal(findPersonaByWorkspace(list, 'ws-toxic')?.id, 'cat')
+  assert.equal(findPersonaByQuery(list, '不存在'), null)
+
+  // 默认人设复用主文件（bucketId = ''），非默认人设独立文件
+  const defBucket = resolvePersonaMemoryBucket({
+    personas: list,
+    defaultPersonaId: 'p1',
+    workspaceId: 'ws-cat',
+    isolateMemory: true,
+  })
+  assert.equal(defBucket.bucketId, '')
+  assert.equal(defBucket.isolated, false)
+
+  const isoBucket = resolvePersonaMemoryBucket({
+    personas: list,
+    defaultPersonaId: 'p1',
+    workspaceId: 'ws-toxic',
+    isolateMemory: true,
+  })
+  assert.equal(isoBucket.bucketId, 'cat')
+  assert.equal(isoBucket.isolated, true)
+
+  const offBucket = resolvePersonaMemoryBucket({
+    personas: list,
+    defaultPersonaId: 'p1',
+    workspaceId: 'ws-toxic',
+    isolateMemory: false,
+  })
+  assert.equal(offBucket.bucketId, '')
+  assert.equal(offBucket.isolated, false)
+
+  assert.equal(buildPersonaProfileFilename('', 'profiles'), 'wechat-profiles.json')
+  assert.equal(buildPersonaProfileFilename('cat', 'profiles'), 'wechat-profiles.cat.json')
+  assert.equal(buildPersonaProfileFilename('cat', 'samples'), 'wechat-profile-samples.cat.json')
+  assert.equal(buildPersonaProfileFilename('../default', 'profiles'), 'wechat-profiles.json')
+})
+
+test('微信主人命令 /人设：解析、防误触、回复文案与标题生成', () => {
+  assert.deepEqual(parseMasterCommand('/人设'), { matched: true, kind: 'persona', action: 'list', command: '人设' })
+  assert.deepEqual(parseMasterCommand('／persona 列表'), { matched: true, kind: 'persona', action: 'list', command: 'persona' })
+  assert.deepEqual(
+    parseMasterCommand('（「测试群」刚才在聊：\n[16:30] 主人：@小鲸鱼\u2005/人设 毒舌 带群记忆\n）'),
+    {
+      matched: true,
+      kind: 'persona',
+      action: 'switch',
+      target: '毒舌',
+      useDefault: false,
+      scope: 'current',
+      keepGroupMemory: true,
+      keepDialog: false,
+      command: '人设',
+    },
+  )
+  assert.equal(parseMasterPersonaCommand('/人设 默认 全部')?.useDefault, true)
+  assert.equal(parseMasterPersonaCommand('/人设 默认 全部')?.scope, 'all')
+  assert.equal(parseMasterPersonaCommand('/人设 猫猫 全局')?.scope, 'default')
+
+  // 防误触：讨论性长句或无目标修饰词一律返回 null
+  assert.equal(parseMasterCommand('/人设 怎么用 啊'), null)
+  assert.equal(parseMasterCommand('/人设 全局'), null)
+  assert.equal(parseMasterCommand('/人设 猫猫 全局 全部'), null)
+
+  // 标题与文案
+  const title = buildRotateTitle('测试群', new Date(2026, 11, 12, 15, 30).getTime(), '猫猫')
+  assert.match(title, /测试群 · 猫猫 · 12-12 15:30/)
+  const listMsg = formatMasterPersonaListReply({
+    personas: [{ id: 'p1', name: '猫猫', aliases: ['cat'], workspaceId: 'ws-1', note: '黏人' }],
+    defaultPersonaId: 'p1',
+    currentPersonaId: 'p1',
+  })
+  assert.match(listMsg, /猫猫\[当前·默认\]/)
+  assert.match(formatMasterPersonaSwitchReply({ ok: true, chat: '测试群', personaName: '猫猫', isolatedMemory: true, createdBinding: true }), /已为本聊独立建绑/)
+
+  // 静态回归：路由鉴权、三键落盘与设置页按钮接入
+  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.match(hostSrc, /'\/persona\/switch'/)
+  assert.match(hostSrc, /人设独立记忆:\s*true/)
+  assert.match(clientSrc, /\/persona\/switch/)
+  assert.match(clientSrc, /多工作区人设与独立记忆/)
+  assert.match(clientSrc, /角色记忆桶：/)
+  assert.doesNotMatch(clientSrc, /style\s*:\s*S\.btn\s*[,}]/)
 })
 
 
