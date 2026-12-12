@@ -413,13 +413,23 @@ def parse_room_ext(buf):
         while j < len(chunk):
             tag = chunk[j]
             j += 1
-            l, j = varint(chunk, j)
-            val = chunk[j:j + l]
-            j += l
-            if tag == 0x0a:
-                wxid = val.decode("utf-8", "replace")
-            elif tag == 0x12:
-                name = val.decode("utf-8", "replace")
+            wt = tag & 0x07
+            if wt == 2:
+                l, j = varint(chunk, j)
+                val = chunk[j:j + l]
+                j += l
+                if tag == 0x0a:
+                    wxid = val.decode("utf-8", "replace")
+                elif tag == 0x12:
+                    name = val.decode("utf-8", "replace")
+            elif wt == 0:
+                _, j = varint(chunk, j)
+            elif wt == 1:
+                j += 8
+            elif wt == 5:
+                j += 4
+            else:
+                break
         out.append((wxid, name))
     return out
 
@@ -820,6 +830,7 @@ def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
     has_master = False
     has_ai = False
     has_other_human = False
+    has_human_at = False
     sender_keys = set()
     non_ai_keys = set()
     for r in rows or []:
@@ -827,6 +838,9 @@ def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
             continue
         sid = str(r.get("sid") or "").strip()
         name = str(r.get("谁") or "").strip()
+        # 无真实发送者 ID 的匿名/系统/撤回占位消息绝不计作真人插话（防止误解冻 AI 乒乓停火）
+        if not sid and (not name or name == "群友"):
+            continue
         key = (sid or name).lower()
         if key:
             sender_keys.add(key)
@@ -837,6 +851,8 @@ def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
             has_ai = True
             continue
         has_other_human = True
+        if bool(r.get("at")):
+            has_human_at = True
         if key:
             non_ai_keys.add(key)
     only_ai = bool(has_ai and not has_master and not has_other_human)
@@ -847,6 +863,7 @@ def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
         "has_master": has_master,
         "has_ai": has_ai,
         "has_other_human": has_other_human,
+        "has_human_at": has_human_at,
         "only_ai": only_ai,
         "solo_key": solo_key,
         "sender_keys": frozenset(sender_keys),
@@ -856,7 +873,8 @@ def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
 def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
                         ai_limit=AI_PINGPONG_LIMIT,
                         solo_limit=SOLO_PINGPONG_LIMIT,
-                        cool_sec=AI_PINGPONG_COOL_SEC):
+                        cool_sec=AI_PINGPONG_COOL_SEC,
+                        require_human_at_release=False):
     """AI 乒乓防线闸门（纯函数，不修改入参）。
 
     返回 (blocked, reason, remaining_sec, new_state, batch_tag)：
@@ -893,6 +911,7 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
             "last_reply_at": float(state.get("last_reply_at") or 0.0),
             "muted_until": float(state.get("muted_until") or 0.0),
             "mute_kind": str(state.get("mute_kind") or ""),
+            "keep_alive": bool(state.get("keep_alive")),
         })
 
     # 1. 已在停火冷却期
@@ -901,8 +920,10 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
             return False, "expired", 0.0, _empty_pingpong_state(), batch_tag
         if info["has_master"]:
             return False, "master_release", 0.0, _empty_pingpong_state(), batch_tag
-        if cur["mute_kind"] == "ai_list" and info["has_other_human"]:
-            return False, "human_release", 0.0, _empty_pingpong_state(), batch_tag
+        if cur["mute_kind"] == "ai_list":
+            human_can_release = info["has_human_at"] if require_human_at_release else info["has_other_human"]
+            if human_can_release:
+                return False, "human_release", 0.0, _empty_pingpong_state(), batch_tag
         if cur["mute_kind"] == "solo_1v1":
             other_present = any(k != cur["solo_sid"] for k in info["sender_keys"])
             if other_present or info["has_ai"]:
@@ -921,19 +942,26 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
         cur["solo_sid"] = ""
         cur["solo_streak"] = 0
 
-    if info["only_ai"] and cur["ai_streak"] >= n_ai:
+    if info["only_ai"] and cur["ai_streak"] >= n_ai and not cur.get("keep_alive"):
         if n_cool > 0.0:
             cur["muted_until"] = now + n_cool
             cur["mute_kind"] = "ai_list"
             return True, "ai_list", n_cool, cur, batch_tag
         return True, "ai_list", 0.0, cur, batch_tag
 
-    if n_solo > 0 and info["solo_key"] and info["solo_key"] == cur["solo_sid"] and cur["solo_streak"] >= n_solo:
+    if n_solo > 0 and info["solo_key"] and info["solo_key"] == cur["solo_sid"] and cur["solo_streak"] >= n_solo and not cur.get("keep_alive"):
         if n_cool > 0.0:
             cur["muted_until"] = now + n_cool
             cur["mute_kind"] = "solo_1v1"
             return True, "solo_1v1", n_cool, cur, batch_tag
         return True, "solo_1v1", 0.0, cur, batch_tag
+
+    wrapup = False
+    if info["only_ai"] and (cur["ai_streak"] + 1) >= n_ai:
+        wrapup = True
+    elif n_solo > 0 and info["solo_key"] and info["solo_key"] == cur["solo_sid"] and (cur["solo_streak"] + 1) >= n_solo:
+        wrapup = True
+    batch_tag["wrapup"] = wrapup
 
     return False, "", 0.0, cur, batch_tag
 
@@ -941,8 +969,9 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
 def record_pingpong_reply(state, batch_tag, now,
                           ai_limit=AI_PINGPONG_LIMIT,
                           solo_limit=SOLO_PINGPONG_LIMIT,
-                          cool_sec=AI_PINGPONG_COOL_SEC):
-    """小鲸鱼真实发出一条群回复后，更新乒乓计数；满轮立即挂停火冷却。"""
+                          cool_sec=AI_PINGPONG_COOL_SEC,
+                          keep_alive=False):
+    """小鲸鱼真实发出一条群回复后，更新乒乓计数；若 keep_alive=True 则尊重模型自主续聊，不挂停火冷却。"""
     now = float(now)
     n_ai = max(0, int(ai_limit or 0))
     n_solo = max(0, int(solo_limit or 0))
@@ -959,6 +988,7 @@ def record_pingpong_reply(state, batch_tag, now,
             "last_reply_at": float(state.get("last_reply_at") or 0.0),
             "muted_until": float(state.get("muted_until") or 0.0),
             "mute_kind": str(state.get("mute_kind") or ""),
+            "keep_alive": bool(state.get("keep_alive")),
         })
 
     if batch_tag.get("only_ai"):
@@ -966,7 +996,11 @@ def record_pingpong_reply(state, batch_tag, now,
         cur["solo_sid"] = ""
         cur["solo_streak"] = 0
         cur["last_reply_at"] = now
-        if cur["ai_streak"] >= n_ai and n_cool > 0.0:
+        cur["keep_alive"] = bool(keep_alive)
+        if keep_alive:
+            cur["muted_until"] = 0.0
+            cur["mute_kind"] = ""
+        elif cur["ai_streak"] >= n_ai and n_cool > 0.0:
             cur["muted_until"] = now + n_cool
             cur["mute_kind"] = "ai_list"
         return cur
@@ -980,7 +1014,11 @@ def record_pingpong_reply(state, batch_tag, now,
             cur["solo_sid"] = solo_key
             cur["solo_streak"] = 1
         cur["last_reply_at"] = now
-        if n_solo > 0 and cur["solo_streak"] >= n_solo and n_cool > 0.0:
+        cur["keep_alive"] = bool(keep_alive)
+        if keep_alive:
+            cur["muted_until"] = 0.0
+            cur["mute_kind"] = ""
+        elif n_solo > 0 and cur["solo_streak"] >= n_solo and n_cool > 0.0:
             cur["muted_until"] = now + n_cool
             cur["mute_kind"] = "solo_1v1"
         return cur

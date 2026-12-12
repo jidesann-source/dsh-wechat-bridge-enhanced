@@ -22,10 +22,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 
 # Pillow 延迟导入：桥接启动阶段不装/没装 Pillow 时也不影响其它功能。
 try:  # pragma: no cover - 由调用方兜底
     from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageStat
+    Image.MAX_IMAGE_PIXELS = 40_000_000
 except Exception:  # noqa: BLE001
     Image = None
     ImageChops = None
@@ -393,13 +395,19 @@ def _choose_frame(im):
             continue
         info = _frame_info(rgba)
         if not info["blank"]:
-            valid_frames.append((i, _composite(rgba), info))
+            thumb_rgb = _composite(rgba)
+            if max(thumb_rgb.size) > 720:
+                thumb_rgb.thumbnail((720, 720), Image.LANCZOS)
+            valid_frames.append((i, thumb_rgb, info))
         # 有内容优先；同样有内容时取不透明面积更大的那帧（淡入动画会越来越实）。
         score = (0 if info["blank"] else 1000) + info["opaque"] * 100 + info["span"] / 255.0
         if best is None or score > best[0]:
             best = (score, i, rgba, info)
     if best is None:
-        im.seek(0)
+        try:
+            im.seek(0)
+        except Exception:  # noqa: BLE001
+            pass
         rgba = im.convert("RGBA")
         return 0, n, rgba, _frame_info(rgba), []
     return best[1], n, best[2], best[3], valid_frames
@@ -425,8 +433,18 @@ def _save_jpeg(rgb, out_path, max_edge=2048, max_bytes=4 * 1024 * 1024):
             im.thumbnail((int(im.width * 0.8), int(im.height * 0.8)), Image.LANCZOS)
         else:
             break
-    with open(out_path, "wb") as f:
-        f.write(data)
+    tmp_path = "%s.%d.%s.tmp" % (out_path, os.getpid(), uuid.uuid4().hex[:12])
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            if os.path.isfile(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return len(data), im.size
 
 
@@ -438,8 +456,9 @@ def image_info(path: str) -> dict:
     if Image is None:
         return {"ok": False, "blank": False, "error": "没有 Pillow"}
     try:
-        fmt = sniff_file(p) or (Image.open(p).format or "").lower()
+        sniffed = sniff_file(p)
         with Image.open(p) as im:
+            fmt = sniffed or (im.format or "").lower()
             im.draft("RGB", (96, 96))
             rgba = im.convert("RGBA")
             if max(rgba.size) > 96:
@@ -490,6 +509,8 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
         frames = [p]
         try:
             im = _pil_open(p)
+            if im is not None:
+                owned.append(im)
         except Exception:
             im = None
         if im is None:
@@ -543,8 +564,11 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
             result["blank"] = False
         else:
             rgb = _composite(rgba)
+        h = hashlib.sha1()
         with open(p, "rb") as src_f:
-            src_hash = hashlib.sha1(src_f.read()).hexdigest()[:12]
+            for chunk in iter(lambda: src_f.read(65536), b""):
+                h.update(chunk)
+        src_hash = h.hexdigest()[:12]
         out_path = os.path.join(
             os.path.abspath(out_dir), "vision_%s.jpg" % src_hash,
         )

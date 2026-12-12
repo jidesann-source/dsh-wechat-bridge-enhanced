@@ -1395,6 +1395,72 @@ def test_sanitize_normal_position_fixes_offscreen_and_virtual():
         assert len(updated) == 2
 
 
+def test_pingpong_ignores_anonymous_system_rows():
+    """撤回/无 wxid 的匿名系统占位行不得伪装成真人插话误解冻 AI 乒乓。"""
+    state = {"ai_streak": 2, "muted_until": 2000.0, "mute_kind": "ai_list", "last_reply_at": 1700.0}
+    rows = [{"sid": "", "谁": "群友", "文": "撤回了一条消息", "at": False}]
+    blocked, reason, rem, _, _ = check_pingpong_gate(
+        state, rows, 1800.0, ai_accounts=["wxid_ai1"],
+    )
+    assert blocked is True and reason == "ai_list" and rem > 0
+
+
+def test_parse_room_ext_skips_unknown_wire_types():
+    """未知 protobuf wire type（如 varint / 64-bit / 32-bit）不得导致后续群名片偏移错位。"""
+    # inner: field 10 (varint 42 -> tag 0x50 0x2a), field 1 (wxid_u1), field 2 (群名片甲)
+    inner = b"\x50\x2a" + b"\x0a\x07wxid_u1" + b"\x12\x09" + "群名片".encode("utf-8")
+    outer = b"\x0a" + bytes([len(inner)]) + inner
+    assert parse_room_ext(outer) == [("wxid_u1", "群名片")]
+
+
+def test_ai_pingpong_wrapup_and_strict_human_at_release():
+    """第 N 轮附带 wrapup 收尾提示；严格模式下路人无 @ 不解冻 AI 冷却，真人 @ 或主人解冻。"""
+    ai_set = frozenset({"wxid_ai1"})
+    is_master = lambda sid, name: sid == "wxid_master"
+    r_ai = {"t": 1000.0, "谁": "丢了只猫", "文": "接龙", "at": False, "sid": "wxid_ai1"}
+    r_human_no_at = {"t": 1010.0, "谁": "路人", "文": "哈哈", "at": False, "sid": "wxid_h1"}
+    r_human_at = {"t": 1020.0, "谁": "路人", "文": "@小鲸鱼 来玩", "at": True, "sid": "wxid_h1"}
+
+    # 第 1 轮：不提示收尾
+    blk, _, _, st, tag1 = check_pingpong_gate(None, [r_ai], 1000.0, ai_set, is_master, ai_limit=2, cool_sec=300, require_human_at_release=True)
+    assert blk is False and tag1["wrapup"] is False
+    st = record_pingpong_reply(st, tag1, 1002.0, ai_limit=2, cool_sec=300)
+
+    # 第 2 轮（满轮前一拍）：提示自然收尾，回复后进入停火
+    blk, _, _, st, tag2 = check_pingpong_gate(st, [r_ai], 1005.0, ai_set, is_master, ai_limit=2, cool_sec=300, require_human_at_release=True)
+    assert blk is False and tag2["wrapup"] is True
+    st = record_pingpong_reply(st, tag2, 1007.0, ai_limit=2, cool_sec=300)
+    assert st["muted_until"] > 1007.0
+
+    # 停火期内路人无 @ 发表情/闲聊不解冻；真人 @ 小鲸鱼才解冻
+    blk_h, reason_h, _, _, _ = check_pingpong_gate(st, [r_human_no_at], 1010.0, ai_set, is_master, ai_limit=2, cool_sec=300, require_human_at_release=True)
+    assert blk_h is True and reason_h == "ai_list"
+    blk_at, reason_at, _, _, _ = check_pingpong_gate(st, [r_human_at], 1020.0, ai_set, is_master, ai_limit=2, cool_sec=300, require_human_at_release=True)
+    assert blk_at is False and reason_at == "human_release"
+
+
+def test_ai_pingpong_keep_alive_no_cap():
+    """模型附带 keep_alive=True 时不设上限且不熄火；不附时才进入停火冷却。"""
+    ai_set = frozenset({"wxid_ai1"})
+    is_master = lambda sid, name: sid == "wxid_master"
+    r_ai = {"t": 1000.0, "谁": "丢了只猫", "文": "再来", "at": False, "sid": "wxid_ai1"}
+
+    st = None
+    for i in range(6):
+        blk, _, _, st, tag = check_pingpong_gate(st, [r_ai], 1000.0 + i * 10, ai_set, is_master, ai_limit=2, cool_sec=300)
+        assert blk is False
+        assert tag["wrapup"] is (i >= 1)
+        st = record_pingpong_reply(st, tag, 1002.0 + i * 10, ai_limit=2, cool_sec=300, keep_alive=True)
+        assert st["muted_until"] == 0.0
+        assert st["ai_streak"] == i + 1
+
+    # 下一轮模型决定收尾（keep_alive=False）：正常挂停火
+    blk, _, _, st, tag = check_pingpong_gate(st, [r_ai], 1060.0, ai_set, is_master, ai_limit=2, cool_sec=300)
+    assert blk is False and tag["wrapup"] is True
+    st = record_pingpong_reply(st, tag, 1062.0, ai_limit=2, cool_sec=300, keep_alive=False)
+    assert st["muted_until"] > 1062.0 and st["mute_kind"] == "ai_list"
+
+
 if __name__ == "__main__":
     import traceback
     fails = 0

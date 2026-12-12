@@ -193,6 +193,7 @@ _USER32_PRIV = None
 _KERNEL32_PRIV = None
 _IMM32_PRIV = None
 _DWMAPI_PRIV = None
+_WIN32_ENUM_LOCK = threading.Lock()
 
 
 def _priv_user32():
@@ -578,68 +579,69 @@ def detect_ime_active(log=None):
         try:
             hits = []
             proc_cache = {}
-            user32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(
-                wt.BOOL, wt.HWND, wt.LPARAM), wt.LPARAM]
-            user32.IsWindowVisible.argtypes = [wt.HWND]
-            user32.IsIconic.argtypes = [wt.HWND]
-            user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-            user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
-            try:
-                dwmapi = _priv_dwmapi()
-                dwmapi.DwmGetWindowAttribute.argtypes = [
-                    wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD,
-                ]
-                dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
-            except Exception:
-                dwmapi = None
-
-            def _enum_proc(hwnd, _lparam):
+            with _WIN32_ENUM_LOCK:
+                user32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(
+                    wt.BOOL, wt.HWND, wt.LPARAM), wt.LPARAM]
+                user32.IsWindowVisible.argtypes = [wt.HWND]
+                user32.IsIconic.argtypes = [wt.HWND]
+                user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+                user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
                 try:
-                    if not user32.IsWindowVisible(hwnd):
-                        return True
-                    # 最小化窗口不可能是正在显示的候选窗
+                    dwmapi = _priv_dwmapi()
+                    dwmapi.DwmGetWindowAttribute.argtypes = [
+                        wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+                    ]
+                    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+                except Exception:
+                    dwmapi = None
+
+                def _enum_proc(hwnd, _lparam):
                     try:
-                        if user32.IsIconic(hwnd):
+                        if not user32.IsWindowVisible(hwnd):
                             return True
-                    except Exception:
-                        pass
-                    # Win11 的 TextInputHost 会留下 cloak 的隐身 CoreWindow
-                    if dwmapi is not None:
+                        # 最小化窗口不可能是正在显示的候选窗
                         try:
-                            cloaked = ctypes.c_int(0)
-                            ret = dwmapi.DwmGetWindowAttribute(
-                                hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked),
-                                ctypes.sizeof(cloaked))
-                            if ret == 0 and int(cloaked.value or 0) != 0:
+                            if user32.IsIconic(hwnd):
                                 return True
                         except Exception:
                             pass
-                    rect = wt.RECT()
-                    user32.GetWindowRect(hwnd, ctypes.byref(rect))
-                    width = int(rect.right) - int(rect.left)
-                    height = int(rect.bottom) - int(rect.top)
-                    # 屏外 / 坐标异常 / 退化矩形直接跳过
-                    if int(rect.left) <= -10000 or int(rect.top) <= -10000:
+                        # Win11 的 TextInputHost 会留下 cloak 的隐身 CoreWindow
+                        if dwmapi is not None:
+                            try:
+                                cloaked = ctypes.c_int(0)
+                                ret = dwmapi.DwmGetWindowAttribute(
+                                    hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked),
+                                    ctypes.sizeof(cloaked))
+                                if ret == 0 and int(cloaked.value or 0) != 0:
+                                    return True
+                            except Exception:
+                                pass
+                        rect = wt.RECT()
+                        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                        width = int(rect.right) - int(rect.left)
+                        height = int(rect.bottom) - int(rect.top)
+                        # 屏外 / 坐标异常 / 退化矩形直接跳过
+                        if int(rect.left) <= -10000 or int(rect.top) <= -10000:
+                            return True
+                        if width <= 0 or height <= 0:
+                            return True
+                        cls_buf = ctypes.create_unicode_buffer(256)
+                        user32.GetClassNameW(hwnd, cls_buf, 256)
+                        pid = _window_pid(hwnd)
+                        if pid not in proc_cache:
+                            proc_cache[pid] = _process_name_of_pid(pid) if pid else ""
+                        proc_name = proc_cache.get(pid, "")
+                        if is_ime_candidate_window(
+                                cls_buf.value, proc_name,
+                                (rect.left, rect.top, rect.right, rect.bottom), True):
+                            hits.append("%s/%s" % (proc_name or "?", cls_buf.value or "?"))
+                            return False
+                    except Exception:
                         return True
-                    if width <= 0 or height <= 0:
-                        return True
-                    cls_buf = ctypes.create_unicode_buffer(256)
-                    user32.GetClassNameW(hwnd, cls_buf, 256)
-                    pid = _window_pid(hwnd)
-                    if pid not in proc_cache:
-                        proc_cache[pid] = _process_name_of_pid(pid) if pid else ""
-                    proc_name = proc_cache.get(pid, "")
-                    if is_ime_candidate_window(
-                            cls_buf.value, proc_name,
-                            (rect.left, rect.top, rect.right, rect.bottom), True):
-                        hits.append("%s/%s" % (proc_name or "?", cls_buf.value or "?"))
-                        return False
-                except Exception:
                     return True
-                return True
 
-            callback = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)(_enum_proc)
-            user32.EnumWindows(callback, 0)
+                callback = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)(_enum_proc)
+                user32.EnumWindows(callback, 0)
             if hits:
                 return _cached((True, "IME 候选/组字窗：" + hits[0]))
         except Exception:
@@ -1202,17 +1204,18 @@ def list_active_monitors():
                 pass
             return True
 
-        callback_type = ctypes.WINFUNCTYPE(
-            wt.BOOL, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.POINTER(wt.RECT), wt.LPARAM)
-        user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        user32.GetMonitorInfoW.restype = wt.BOOL
-        user32.EnumDisplayMonitors.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, callback_type, wt.LPARAM,
-        ]
-        user32.EnumDisplayMonitors.restype = wt.BOOL
-        user32.EnumDisplayMonitors(
-            None, None, callback_type(_enum_proc), 0)
+        with _WIN32_ENUM_LOCK:
+            callback_type = ctypes.WINFUNCTYPE(
+                wt.BOOL, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.POINTER(wt.RECT), wt.LPARAM)
+            user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            user32.GetMonitorInfoW.restype = wt.BOOL
+            user32.EnumDisplayMonitors.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, callback_type, wt.LPARAM,
+            ]
+            user32.EnumDisplayMonitors.restype = wt.BOOL
+            user32.EnumDisplayMonitors(
+                None, None, callback_type(_enum_proc), 0)
     except Exception:
         return monitors
     monitors.sort(key=lambda m: (
@@ -2060,7 +2063,7 @@ def is_desktop_locked(log=None):
         import ctypes
         import ctypes.wintypes as wt
 
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32 = _priv_user32()
         uoi_name = 2
         desktop_readobjects = 0x0001
 
@@ -2760,6 +2763,15 @@ def set_clipboard_text(text):
     return False
 
 
+def _open_clipboard_retry(user32, retries=3, delay=0.03):
+    for i in range(max(1, int(retries))):
+        if user32.OpenClipboard(None):
+            return True
+        if i + 1 < retries:
+            time.sleep(delay)
+    return False
+
+
 def put_image_dib(path, log=None):
     """把图片转成 CF_DIB 位图放进剪贴板（主窗/独立子窗共用）。"""
     log = log or _noop
@@ -2772,10 +2784,10 @@ def put_image_dib(path, log=None):
         log("⚠ 没有 Pillow，发不了图：", repr(exc))
         return False
     try:
-        image = Image.open(path)
-        if getattr(image, "is_animated", False):
-            image.seek(0)
-        image = image.convert("RGB")
+        with Image.open(path) as raw_im:
+            if getattr(raw_im, "is_animated", False):
+                raw_im.seek(0)
+            image = raw_im.convert("RGB")
         image.thumbnail((1280, 1280))
     except Exception as exc:
         log("⚠ 图片打不开：", repr(exc))
@@ -2795,20 +2807,30 @@ def put_image_dib(path, log=None):
     kernel32.GlobalLock.restype = ctypes.c_void_p
     kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
     kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
     user32.SetClipboardData.restype = ctypes.c_void_p
     user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
     user32.OpenClipboard.argtypes = [ctypes.c_void_p]
     try:
-        if not user32.OpenClipboard(None):
+        if not _open_clipboard_retry(user32):
             log("⚠ 剪贴板打不开")
             return False
         try:
             user32.EmptyClipboard()
             handle = kernel32.GlobalAlloc(0x0002 | 0x0040, len(dib))
+            if not handle:
+                log("⚠ GlobalAlloc 分配图片剪贴板内存失败")
+                return False
             pointer = kernel32.GlobalLock(handle)
+            if not pointer:
+                kernel32.GlobalFree(handle)
+                log("⚠ GlobalLock 锁定图片剪贴板内存失败")
+                return False
             ctypes.memmove(pointer, dib, len(dib))
             kernel32.GlobalUnlock(handle)
             if not user32.SetClipboardData(8, handle):
+                kernel32.GlobalFree(handle)
                 log("⚠ 写剪贴板失败")
                 return False
         finally:
@@ -2873,7 +2895,7 @@ def put_file_hdrop(path, log=None):
         cf_drop_effect = 0
 
     try:
-        if not user32.OpenClipboard(None):
+        if not _open_clipboard_retry(user32):
             log("⚠ CF_HDROP 剪贴板打不开")
             return False
         try:
@@ -3277,7 +3299,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                            write_mentions_fn=None,
                            defer_elapsed_sec=0.0,
                            max_non_wechat_defer_sec=None,
-                           fg_wechat_fn=None):
+                           fg_wechat_fn=None,
+                           cancel_check=None):
     """直接给独立聊天子窗发文字/图，不切主窗会话。
 
     返回 ``{"ok", "说", "文字已发", "图已发"}``。文字走
@@ -3305,6 +3328,14 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     log = log or _noop
     cfg = cfg if isinstance(cfg, dict) else {}
     sleep = sleep or time.sleep
+
+    def _cancelled():
+        if cancel_check is None:
+            return False
+        try:
+            return bool(cancel_check())
+        except Exception:
+            return False
     ime_check = ime_active_fn or detect_ime_active
     idle_check = idle_ms_fn or get_idle_ms
     fg_check = foreground_fn or foreground_is_popout
@@ -3337,6 +3368,14 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     log = log or _noop
     cfg = cfg if isinstance(cfg, dict) else {}
     sleep = sleep or time.sleep
+
+    def _cancelled():
+        if cancel_check is None:
+            return False
+        try:
+            return bool(cancel_check())
+        except Exception:
+            return False
     if split_text is None:
         split_text = lambda value: [str(value)] if str(value or "").strip() else []
     if wait_text_landed is None:
@@ -3368,7 +3407,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     if post_enter_fn is None:
         post_enter_fn = post_enter_background
 
-    result = {"ok": False, "说": "", "文字已发": 0, "图已发": 0, "need_focus": False}
+    result = {"ok": False, "说": "", "文字已发": 0, "图已发": 0, "sent_images": [], "need_focus": False}
     if not allow_focus_fallback and images:
         result["need_focus"] = True
         result["说"] = "含图片发送需要焦点，需等主人停手"
@@ -3445,11 +3484,28 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         except Exception:
             pass
 
+    text_completed = False
+
+    def _cancel_result():
+        out = {
+            "ok": False,
+            "cancelled": True,
+            "说": "发送超时取消",
+            "文字已发": int(result.get("文字已发") or 0),
+            "图已发": int(result.get("图已发") or 0),
+            "sent_images": list(result.get("sent_images") or []),
+        }
+        if text_completed:
+            out["text_sent"] = True
+        return out
+
     def _set_defer(kind, why):
         result["ok"] = False
         result["defer"] = True
         result["defer_kind"] = kind
         result["说"] = why
+        if text_completed:
+            result["text_sent"] = True
         log("⏸ 独立子窗写入门禁命中（%s）：%s" % (kind, why))
 
     # 本次调用里已经写入输入框的待发段原文（精确比对，绝不删空白误判）。
@@ -3552,7 +3608,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             current = read_control_value(edit_ctrl)
         except Exception:
             current = None
-        if current is None or current != expected:
+        if current is None or _norm(current) != _norm(expected):
             return False
         try:
             cleared = clear_popout_input(
@@ -3740,6 +3796,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             result["说"] = "找不到 chat_input_field"
             return result
         edit_ctrl_ref[0] = edit
+        if _cancelled():
+            return _cancel_result()
         # 上一轮登记过自身残留、但输入框现在已经空了（主人清掉 / 微信吃掉）：
         # 这条记录就不再有效，免得下一轮误伤。
         try:
@@ -3775,6 +3833,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             return result
 
         def _send_segment(seg, seg_mentions=None):
+            if _cancelled():
+                return False
             def _confirm_after_enter(timeout, text_was_in_box=True):
                 """回车后确认：查库命中，或输入框已被微信吃掉（清空）都算发成功。
 
@@ -3825,6 +3885,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     bg_at_sent = False
                     try:
                         if post_enter_fn(hwnd, edit):
+                            _mark_local_action()
                             sleep(0.25)
                             _restore_foreground_now()
                             if _confirm_after_enter(1.8, text_was_in_box=True):
@@ -3838,7 +3899,14 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     if bg_at_sent:
                         return True
                     _bg_clear_edit_box(hwnd, edit, sleep=sleep)
-                # 降级：保留提醒人名字，转下方常规 ValuePattern 发送
+                    if already_sent(seg, 15) or segment_sent(seg):
+                        log("✨ 独立子窗纯后台真 @ 查库已确认（免降级双发）")
+                        return True
+                # 降级：先复检门禁（防耗时窗口内主人刚切回微信/拉起输入法），再保留提醒人名字走 ValuePattern
+                guarded_fallback = _background_guard(edit, not allow_focus_fallback)
+                if guarded_fallback:
+                    _set_defer(*guarded_fallback)
+                    return False
                 seg = compose_mentions_fallback_text(seg_mentions, seg)
 
             # 1) UIA ValuePattern：不碰剪贴板、不动鼠标
@@ -3873,6 +3941,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 bg_sent = False
                 try:
                     if post_enter_fn(hwnd, edit):
+                        _mark_local_action()
                         sleep(0.25)
                         # SetValue/PostMessage 可能让微信自己把子窗顶到前台：
                         # 立刻还焦点，不等查库确认（最长 1.5 秒，主人会在这段时间里被抢字）。
@@ -4002,6 +4071,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         if text:
             pending_mentions = mention_specs
             for segment in split_text(text):
+                if _cancelled():
+                    return _cancel_result()
                 if not segment:
                     continue
                 if segment_sent(segment) or already_sent(segment, 25):
@@ -4011,6 +4082,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     pending_mentions = []
                     continue
                 if not _send_segment(segment, seg_mentions=pending_mentions):
+                    if _cancelled():
+                        return _cancel_result()
                     if not result.get("defer"):
                         result["说"] = "文字没发出去"
                     return result
@@ -4018,12 +4091,20 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 mark_sent(segment)
                 on_text_sent(segment)
                 result["文字已发"] += 1
+                if _cancelled():
+                    text_completed = True
+                    return _cancel_result()
                 sleep(0.25)
+            text_completed = True
 
         attempted_images = 0
         for path in images:
+            if _cancelled():
+                return _cancel_result()
             attempted_images += 1
             local = localize_image(path)
+            if _cancelled():
+                return _cancel_result()
             if local and local != path:
                 temp_images.append(local)
             if not local:
@@ -4034,6 +4115,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 continue
             if prepared:
                 prepared_images.append(prepared)
+            if _cancelled():
+                return _cancel_result()
             # 每张图粘贴前都过写入门禁：主人草稿/输入法组合时绝不把草稿和图片一起发出去；
             # 仅纯后台模式（allow_focus_fallback=False）额外拦截“目标窗在前台”
             guarded = _background_guard(edit, not allow_focus_fallback)
@@ -4043,14 +4126,20 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             before = last_image_ts()
             try:
                 with clipboard_guard():
+                    if _cancelled():
+                        return _cancel_result()
                     if not put_image_dib_fn(local):
                         result["说"] = "图放剪贴板失败"
                         return result
                     sleep(0.1)
+                    if _cancelled():
+                        return _cancel_result()
                     # 发图必须真实聚焦子窗：聚焦前重新过 IME/idle 联合门禁，
                     # 主人刚开始打字就延后，绝不把焦点抢进子窗。
                     if not _focus_guard("发图聚焦"):
                         return result
+                    if _cancelled():
+                        return _cancel_result()
                     try:
                         edit.SetFocus()
                     except Exception:
@@ -4058,6 +4147,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     _send_keys_local(edit, "{Ctrl}v")
                     sleep(0.8)
                     _restore_foreground_now()
+                    if _cancelled():
+                        return _cancel_result()
                     try:
                         _cur_img = read_control_value(edit)
                     except Exception:
@@ -4068,6 +4159,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     if _cur_img is not None and draft_has_content_ignoring_image(_cur_img):
                         _set_defer("typing", "发图后输入框出现文字（可能主人补字），延后发送")
                         return result
+                    if _cancelled():
+                        return _cancel_result()
                     if not _focus_guard("发图回车"):
                         return result
                     _send_keys_local(edit, "{Enter}")
@@ -4077,9 +4170,12 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 result["说"] = "图发送异常"
                 return result
             finally:
-                _restore_foreground_now()
+                if not _cancelled():
+                    _restore_foreground_now()
             landed = False
             for _ in range(16):
+                if _cancelled():
+                    return _cancel_result()
                 if has_new_image(before):
                     landed = True
                     break
@@ -4088,6 +4184,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 result["说"] = "图没落库"
                 return result
             result["图已发"] += 1
+            result["sent_images"].append(path)
             log("🖼 独立子窗已发图：%s" % os.path.basename(local))
             on_image_sent(local)
             sleep(0.25)

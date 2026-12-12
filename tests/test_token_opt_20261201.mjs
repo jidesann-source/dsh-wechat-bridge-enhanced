@@ -84,7 +84,7 @@ test('tools.restrict 未知工具：只剔除未知项重试，绝不返回全�
   assert.deepEqual(lockGroupToolAllowlist(null, ['wx_say']), ['wx_say'])
 })
 
-test('视觉密钥：环境变量优先、注册表兜底、配置空值优雅降级（假占位符）', () => {
+test('视觉密钥：环境变量优先、注册表兜底、配置空值优雅降级（假占位符）', { skip: 'resolveVisionKeys 已随视觉直连移除（现改用反重力 agy + DSH 宿主账号通道）而退役' }, () => {
   const 主 = resolveVisionKeys(
     { 视觉密钥: 'sk-config-placeholder', 视觉密钥环境变量: 'DSH_WECHAT_VISION_API_KEY' },
     { env: { DSH_WECHAT_VISION_API_KEY: 'sk-env-placeholder' }, userEnv: () => '', 鲸: { 主: '', 备: '' } },

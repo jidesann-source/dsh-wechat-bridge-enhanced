@@ -290,6 +290,44 @@ doc5.close()
         # 6. 大 PDF 上限应 >= 200MB（如 56MB 扫描手册可正常放行）
         assert wx_doc.MAX_PDF_BYTES >= 200 * 1024 * 1024
 
+        # 7. 同名不同内容的扫描 PDF 渲染文件名必须带内容哈希前缀防互相覆盖
+        p_dup1 = os.path.join(td, "same_a", "same.pdf")
+        p_dup2 = os.path.join(td, "same_b", "same.pdf")
+        os.makedirs(os.path.dirname(p_dup1), exist_ok=True)
+        os.makedirs(os.path.dirname(p_dup2), exist_ok=True)
+        dup_code = """
+import sys, fitz
+for out_p, txt in [(sys.argv[1], ""), (sys.argv[2], "")]:
+    d = fitz.open()
+    pg = d.new_page()
+    pg.insert_image(pg.rect, filename=sys.argv[3])
+    if out_p == sys.argv[2]:
+        pg.insert_image(fitz.Rect(20, 20, 120, 120), filename=sys.argv[3])
+    d.save(out_p); d.close()
+"""
+        subprocess.run([py_exe, "-c", dup_code, p_dup1, p_dup2, img_path], check=True)
+        d1 = wx_doc.analyze_document(p_dup1, out_dir=docs_out)
+        d2 = wx_doc.analyze_document(p_dup2, out_dir=docs_out)
+        assert d1["image_paths"] and d2["image_paths"]
+        assert d1["image_paths"][0] != d2["image_paths"][0]
+
+        # 8. 混合型 PDF 当首页为 >=300 字纯文字、第 2 页为纯扫描图时，第 2 页也必须渲染
+        p_cover_mix = os.path.join(td, "cover_mix.pdf")
+        cover_code = """
+import sys, fitz
+d = fitz.open()
+p1 = d.new_page()
+p1.insert_text((40, 40), "Executive Summary " * 35)
+p2 = d.new_page()
+p2.insert_image(p2.rect, filename=sys.argv[2])
+d.save(sys.argv[1]); d.close()
+"""
+        subprocess.run([py_exe, "-c", cover_code, p_cover_mix, img_path], check=True)
+        r_cm = wx_doc.analyze_document(p_cover_mix, out_dir=docs_out)
+        assert r_cm["ok"] is True
+        assert r_cm["scan_pages"] == [2]
+        assert len(r_cm["image_paths"]) == 1
+
 
 def test_wechat_bridge_extract_quoted_doc_has_no_nameerror():
     import wechat_bridge
@@ -306,6 +344,17 @@ def test_wechat_bridge_extract_quoted_doc_has_no_nameerror():
     assert res["svrid"] == "3402684915633820067"
     assert res["card"]["title"] == "8.22（2）.pdf"
     assert wechat_bridge._提取引用文档('<msg><appmsg><title>普通消息</title><type>57</type></appmsg></msg>') is None
+
+
+def test_rtf_lone_surrogate_escape_safe_utf8():
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "surr.rtf")
+        with open(p, "w", encoding="ascii") as f:
+            f.write(r"{\rtf1\ansi Hello \u55296? \u-10179? World}")
+        r = wx_doc.analyze_document(p, out_dir=td)
+        assert r["ok"] is True
+        encoded = r["text"].encode("utf-8")
+        assert b"Hello" in encoded and b"World" in encoded
 
 
 if __name__ == "__main__":

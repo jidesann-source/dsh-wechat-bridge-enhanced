@@ -99,11 +99,17 @@ const {
   shouldAutoRotateSession,
   buildRotateTitle,
   buildRotateHandoff,
+  sanitizeLoneSurrogates,
+  safeSliceText,
+  safeSliceTailText,
   parseMasterRotateCommand,
   formatMasterRotateReply,
   classifyTurnError,
   resolveSessionModelFallback,
   GROUP_SLIM_TOOLS,
+  shouldSlimGroupTools,
+  resolveFallbackBoundChat,
+  extractContinueChatDirective,
   resolveGroupToolAllowlist,
   extractSpeakerSamples,
   shouldSummarizeProfile,
@@ -149,6 +155,7 @@ const {
   parseMasterCommand,
   formatMasterHelpReply,
   formatMasterStatusReply,
+  checkAdminHttpAccess,
 } = await import(模块地址)
 
 // 再拿一份命名空间：新增导出还没实现时，只有 chatId 用例失败，不会拖垮整份文件。
@@ -1825,6 +1832,79 @@ test('buildRotateTitle & buildRotateHandoff：生成可读标题与精简交接�
   assert.doesNotMatch(cleanHandoff, /主人在这批里说了话|攒着发你的|刚才在聊/)
 })
 
+/** 返回 true 表示字符串里存在没有配对的 UTF-16 高位/低位代理。 */
+const 有孤立代理 = (s) => {
+  const t = String(s == null ? '' : s)
+  for (let i = 0; i < t.length; i += 1) {
+    const c = t.charCodeAt(i)
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const n = i + 1 < t.length ? t.charCodeAt(i + 1) : 0
+      if (!(n >= 0xdc00 && n <= 0xdfff)) return true
+      i += 1
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
+test('sanitizeLoneSurrogates：保留完整 emoji，精准剥离孤立高/低位代理', () => {
+  assert.equal(sanitizeLoneSurrogates(null), '')
+  assert.equal(sanitizeLoneSurrogates(undefined), '')
+  // 完整代理对（🆚 U+1F19A / 😀 U+1F600）原样保留
+  assert.equal(sanitizeLoneSurrogates('A🆚B😀C'), 'A🆚B😀C')
+  assert.equal(有孤立代理(sanitizeLoneSurrogates('A🆚B😀C')), false)
+  // 孤立高位 / 低位代理被剥离
+  assert.equal(sanitizeLoneSurrogates('前\ud83c后'), '前后')
+  assert.equal(sanitizeLoneSurrogates('前\udf00后'), '前后')
+  assert.equal(sanitizeLoneSurrogates('\ud83c\udf00'), '\ud83c\udf00')
+  // 孤立高位紧挨完整对：只留完整对
+  assert.equal(sanitizeLoneSurrogates('\ud83c\ud83c\udf00'), '\ud83c\udf00')
+  assert.equal(sanitizeLoneSurrogates('a\ud800\udc00b'), 'a\ud800\udc00b')
+})
+
+test('safeSliceText / safeSliceTailText：边界落在 emoji 代理对中间时不产生孤立代理', () => {
+  // 截断点 max=140 恰好落在 🆚 的高位代理上（索引 139），须退 1 格
+  const headText = '填'.repeat(139) + '🆚' + '尾巴'
+  const cut = safeSliceText(headText, 140)
+  assert.equal(cut.length, 139)
+  assert.equal(有孤立代理(cut), false)
+  // 尾部截取：起点恰好落在低位代理上，须后移 1 格
+  const tailText = 'abc🆚de'
+  const tail = safeSliceTailText(tailText, 3)
+  assert.equal(tail, 'de')
+  assert.equal(有孤立代理(tail), false)
+  // 起点落在 emoji 高位代理上时保留完整 emoji
+  const tail2 = safeSliceTailText(tailText, 4)
+  assert.equal(tail2, '🆚de')
+  assert.equal(有孤立代理(tail2), false)
+  // 输入里的孤立代理先被清洗，再截断
+  assert.equal(safeSliceText('\ud83cabc', 10), 'abc')
+  assert.equal(safeSliceTailText('abc\udf00', 2), 'bc')
+  assert.equal(safeSliceText('🆚🆚🆚', 0), '')
+})
+
+test('buildRotateHandoff & readGroupMemoryExcerpt：emoji 截断边界不产生孤立代理', () => {
+  // 交接正文清洗限长 140，长文本让高位代理正好卡在 140 码元边界
+  const handoff = buildRotateHandoff(
+    [
+      { who: '主人A', text: '填'.repeat(139) + '🆚' + '尾'.repeat(20), reply: '好' },
+    ],
+    '示例群A',
+    true,
+    200,
+  )
+  assert.equal(有孤立代理(handoff), false)
+
+  // 尾部截断：微调 emoji 后的尾串长度，确保起点会落到 emoji 低位代理上
+  for (const tailLen of [0, 1, 2, 3]) {
+    const md = '## 2026-11-30\n- ' + 'a' + '😀'.repeat(80) + 'z'.repeat(tailLen)
+    const excerpt = 宿主逻辑.readGroupMemoryExcerpt(md, 5, 120)
+    assert.ok(excerpt.length > 0)
+    assert.equal(有孤立代理(excerpt), false)
+  }
+})
+
 test('resolveSessionModelFallback：按优先级挑第一个完整选择，空值 / 残缺 / 空白一律跳过', () => {
   assert.equal(resolveSessionModelFallback(null), null)
   assert.equal(resolveSessionModelFallback(undefined), null)
@@ -1967,6 +2047,48 @@ test('classifyTurnError：准确识别 402 余额不足 / 429 限流 / 401 鉴�
 
   const e401 = classifyTurnError({ data: { reason: { kind: 'error', error: { message: '401 invalid api key' } } } })
   assert.equal(e401.code, 'auth_error')
+})
+
+test('extractContinueChatDirective：剥离 [继续聊]/【继续聊】并保留干净正文', () => {
+  assert.deepEqual(extractContinueChatDirective('你才是见风倒 [继续聊]'), {
+    text: '你才是见风倒',
+    continueChat: true,
+  })
+  assert.deepEqual(extractContinueChatDirective('行吧【 继续聊 】'), {
+    text: '行吧',
+    continueChat: true,
+  })
+  assert.deepEqual(extractContinueChatDirective('[继续聊]'), {
+    text: '',
+    continueChat: true,
+  })
+  assert.deepEqual(extractContinueChatDirective('正常收尾聊天'), {
+    text: '正常收尾聊天',
+    continueChat: false,
+  })
+})
+
+test('resolveFallbackBoundChat：仅 GUI user 轮且会话唯一绑定一个微信聊天时兜底返回，多绑/未绑/非 user 轮均拦截', () => {
+  const cfg = {
+    绑定: [
+      { 会话: 'session-a', 聊天: '哈基龙粉丝群' },
+      { 会话: 'session-shared', 聊天: '群1' },
+      { 会话: 'session-shared', 聊天: '群2' },
+    ],
+  }
+  assert.equal(resolveFallbackBoundChat(cfg, 'session-a', 'user'), '哈基龙粉丝群')
+  assert.equal(resolveFallbackBoundChat(cfg, 'session-shared', 'user'), '')
+  assert.equal(resolveFallbackBoundChat(cfg, 'session-unbound', 'user'), '')
+  assert.equal(resolveFallbackBoundChat(cfg, 'session-a', 'speak-up'), '')
+  assert.equal(resolveFallbackBoundChat(cfg, 'session-a', ''), '')
+})
+
+test('shouldSlimGroupTools：群聊仅对非主人轮精简，主人轮与私聊自动恢复完整工具集', () => {
+  assert.equal(shouldSlimGroupTools({ enabled: true, isGroup: true, isMasterTurn: false }), true)
+  assert.equal(shouldSlimGroupTools({ enabled: true, isGroup: true, isMasterTurn: true }), false)
+  assert.equal(shouldSlimGroupTools({ enabled: true, isGroup: false, isMasterTurn: false }), false)
+  assert.equal(shouldSlimGroupTools({ enabled: false, isGroup: true, isMasterTurn: false }), false)
+  assert.equal(shouldSlimGroupTools(), false)
 })
 
 test('resolveGroupToolAllowlist：群聊精简工具面按已注册交集过滤，不塞不存在工具、不误留重工具', () => {
@@ -4800,6 +4922,162 @@ test('searchMemeCatalog：支持多关键词搜图与冷却沉底，pickMemeNudg
   const stolenCount = nudged.filter((x) => x.stolen).length
   assert.ok(stolenCount <= 1, `偷图不应霸屏，实际占了 ${stolenCount} 席`)
 })
+
+test('暗记全角括号与长理由剥离 + 静态回归校验（传参/样式/安全导出键）', async () => {
+  const longReason = '因为对方连续故意刷屏挑衅还拿老梗不停刷屏反复追问根本停不下来导致群里体验变差非常影响聊天氛围真的有点无语了'
+  const moodRes = extractMoodDirectives(`好好好 ［记仇：${longReason}］`)
+  assert.equal(moodRes.text, '好好好')
+  assert.equal(moodRes.directives.length, 1)
+  assert.equal(moodRes.directives[0].action, 'annoyed')
+
+  const nickRes = extractNicknameDirectives('收到啦 ［记外号：Dazeicang -> 老钓鱼佬］')
+  assert.equal(nickRes.text, '收到啦')
+  assert.deepEqual(nickRes.directives, [{ action: 'set', target: 'Dazeicang', nickname: '老钓鱼佬' }])
+
+  const { readFileSync } = await import('node:fs')
+  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const opsSrc = readFileSync(new URL('../lib/host_ops.js', import.meta.url), 'utf8')
+
+  assert.doesNotMatch(hostSrc, /isChatOutboundBlocked\(\s*(?:item\.chat|目标聊)\s*,/)
+  assert.doesNotMatch(hostSrc, /表达式开\s*\(/)
+  assert.doesNotMatch(clientSrc, /S\.btnSm/)
+  for (const k of ['偷图模式', '热图自动偷阈值', '偷图每日上限', '静态梗图可偷', '表情包转GIF发送', '表情包GIF双帧兼容', '启动自动弹子窗']) {
+    assert.ok(opsSrc.includes(`'${k}'`), `SAFE_CONFIG_KEYS 应包含 ${k}`)
+  }
+})
+
+test('第2批深度加固：原子写盘备份恢复、markAttempted、提醒ID防碰撞、仅文本辅助模型看图兜底', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { atomicWriteJsonSync, readJsonWithBackup } = await import(new URL('../lib/host_ops.js', import.meta.url).href)
+  const { resolveHostLlmSelection } = await import(new URL('../lib/host_llm.js', import.meta.url).href)
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-atomic-'))
+  try {
+    const cfgFile = path.join(dir, 'cfg.json')
+    atomicWriteJsonSync(cfgFile, { a: 1 }, { backup: true })
+    atomicWriteJsonSync(cfgFile, { a: 2 }, { backup: true })
+    // 故意写坏主文件，应能从 .bak（{a: 1}）自动恢复
+    fs.writeFileSync(cfgFile, '{broken-json', 'utf8')
+    const rec = readJsonWithBackup(cfgFile)
+    assert.equal(rec.ok, true)
+    assert.equal(rec.recoveredFromBackup, true)
+    assert.deepEqual(rec.data, { a: 1 })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+
+  // markAttempted: false 时热点命中的同时保留 autoAttempted = false
+  let st = null
+  const r1 = recordStickerHeat(st, { md5: 'a'.repeat(32), chat: '群A', sender: 'u1', nowMs: 1000 }, { threshold: 2, markAttempted: false })
+  st = r1.store
+  const r2 = recordStickerHeat(st, { md5: 'a'.repeat(32), chat: '群A', sender: 'u2', nowMs: 2000 }, { threshold: 2, markAttempted: false })
+  assert.equal(r2.hot, true)
+  assert.equal(Boolean(r2.store.heat[r2.heatKey].autoAttempted), false)
+
+  // fallbackOnUnsupported: true 时仅文本辅助模型自动回落到支持图的 flash 模型
+  const fakeCtx = {
+    agentDefaultModel: { currentSelection: () => ({ provider: 'p', model: 'text-only' }) },
+    get(name) {
+      if (name !== 'llm') return undefined
+      return {
+        listProviders: () => [{ id: 'p', name: 'P' }],
+        listModels: async () => [
+          { id: 'text-only', name: 'T', inputModalities: ['text'] },
+          { id: 'vision-flash', name: 'V', inputModalities: ['text', 'image'] },
+        ],
+        resolveModelInfo: async (_p, m) => ({ inputModalities: m === 'vision-flash' ? ['text', 'image'] : ['text'] }),
+        resolveCallConfig: async (c) => c,
+        prepareCall: async () => ({ stream: async function* () {} }),
+      }
+    },
+  }
+  const selStrict = await resolveHostLlmSelection(fakeCtx, { 宿主辅助模型: 'p::text-only' }, { requireImage: true })
+  assert.equal(selStrict.ok, false)
+  const selFallback = await resolveHostLlmSelection(fakeCtx, { 宿主辅助模型: 'p::text-only' }, { requireImage: true, fallbackOnUnsupported: true })
+  assert.deepEqual(selFallback, { ok: true, provider: 'p', model: 'vision-flash' })
+
+  // 外人轮 wx_say 禁止跨聊发信，且 host.js 提醒心跳过滤不写错字段名 收到于
+  assert.equal(isAllowedForeignTool('wx_say', { text: '偷发', chat: '主人' }, { currentChat: '大群' }).allowed, false)
+  assert.equal(isAllowedForeignTool('wx_say', { text: '回复', chat: '大群' }, { currentChat: '大群' }).allowed, true)
+  const hostSrc2 = fs.readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(hostSrc2, /桥接心跳\.收到于/)
+  assert.match(hostSrc2, /桥接心跳\.收到时间/)
+})
+
+test('深审 P0/P1 加固：HTTP 同源/CSRF 防线、外人同聊一致性、禁止跨群绑定[0]兜底、设置页全数字框统一夹限', async () => {
+  // 1) checkAdminHttpAccess：同源 UI 放行，跨站 / 跨端口 / null Origin / simple-request / GET 写请求全拦
+  assert.equal(
+    checkAdminHttpAccess(
+      {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:18080',
+          origin: 'http://127.0.0.1:18080',
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+      },
+      { token: 'secret-tok', allowGet: false },
+    ).ok,
+    true,
+  )
+
+  for (const badReq of [
+    { method: 'GET', headers: { host: '127.0.0.1:18080', 'sec-fetch-site': 'cross-site' } },
+    { method: 'POST', headers: { host: '127.0.0.1:18080', origin: 'https://evil.example', 'sec-fetch-site': 'cross-site', 'content-type': 'application/json' } },
+    { method: 'POST', headers: { host: '127.0.0.1:18080', origin: 'http://127.0.0.1:3000', 'sec-fetch-site': 'same-site', 'content-type': 'application/json' } },
+    { method: 'POST', headers: { host: '127.0.0.1:18080', origin: 'null', 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' } },
+    { method: 'POST', headers: { host: '127.0.0.1:18080', origin: 'http://127.0.0.1:18080', 'sec-fetch-site': 'same-origin', 'content-type': 'text/plain' } },
+    { method: 'POST', headers: { host: '127.0.0.1:18080', referer: 'http://127.0.0.1:3000/csrf.html', 'content-type': 'application/json' } },
+  ]) {
+    const r = checkAdminHttpAccess(badReq, { token: '', allowGet: false })
+    assert.equal(r.ok, false, `应拦截异常写请求: ${JSON.stringify(badReq)}`)
+    assert.ok(r.status === 403 || r.status === 405)
+  }
+
+  // 非浏览器脚本：开启令牌时未带令牌拦截，带正确令牌放行；未开令牌仍拒表单 MIME
+  assert.equal(checkAdminHttpAccess({ method: 'POST', headers: { host: '127.0.0.1:18080', 'content-type': 'application/json' } }, { token: 't1', providedToken: '' }).ok, false)
+  assert.equal(checkAdminHttpAccess({ method: 'POST', headers: { host: '127.0.0.1:18080', 'content-type': 'application/json' } }, { token: 't1', providedToken: 't1' }).ok, true)
+  assert.equal(checkAdminHttpAccess({ method: 'POST', headers: { host: '127.0.0.1:18080', 'content-type': 'application/x-www-form-urlencoded' } }, { token: '' }).ok, false)
+
+  // 管理读接口：同源或地址栏 none 放行，cross-site 拦截
+  assert.equal(checkAdminHttpAccess({ method: 'GET', headers: { host: '127.0.0.1:18080', 'sec-fetch-site': 'same-origin' } }, { allowGet: true }).ok, true)
+  assert.equal(checkAdminHttpAccess({ method: 'GET', headers: { host: '127.0.0.1:18080', 'sec-fetch-site': 'none' } }, { allowGet: true }).ok, true)
+  assert.equal(checkAdminHttpAccess({ method: 'GET', headers: { host: '127.0.0.1:18080', 'sec-fetch-site': 'cross-site' } }, { allowGet: true }).ok, false)
+
+  // 2) 外人轮 wx_meme / wx_sticker 与 wx_say 一致：允许传当前聊天，仅拦跨聊指定
+  assert.equal(isAllowedForeignTool('wx_meme', { meme: '笑死', chat: '大群' }, { currentChat: '大群' }).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_meme', { meme: '笑死', chat: '主人' }, { currentChat: '大群' }).allowed, false)
+  assert.equal(isAllowedForeignTool('wx_sticker', { handle: 'a1b2c3d4', chat: '大群' }, { currentChat: '大群' }).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_sticker', { handle: 'a1b2c3d4', chat: '主人' }, { currentChat: '大群' }).allowed, false)
+
+  // 3) 静态回归：turn/end 不再回退 配置.绑定[0]、/outbox/ack 和 /profile-samples 验令牌、当前聊不做二次外号改写、client.js 无裸 || 0 数字框
+  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.match(hostSrc, /checkAdminHttpAccess/)
+  assert.doesNotMatch(hostSrc, /const\s+回给0?\s*=\s*回给表\.get\(键\)\s*\|\|\s*\(\(配置\.绑定/)
+  assert.match(hostSrc, /if\s*\(\s*聊天\s*&&\s*\(!当前聊\s*\|\|\s*聊天\s*!==\s*当前聊\)\s*\)/)
+  const ackSec = hostSrc.match(/`\$\{路由前缀\}\/outbox\/ack`[\s\S]{0,240}/)
+  assert.ok(ackSec && ackSec[0].includes('查令牌(req, 来)'), '/outbox/ack 必须校验令牌')
+  const sampleSec = hostSrc.match(/`\$\{路由前缀\}\/profile-samples`[\s\S]{0,200}/)
+  assert.ok(sampleSec && sampleSec[0].includes('查令牌(req, 来)'), '/profile-samples 必须校验令牌')
+  assert.doesNotMatch(clientSrc, /Number\(e\.target\.value\)\s*\|\|\s*0/)
+})
+
+test('2026-12-11：本轮已由工具发送时，收尾 [不回] 不得误记 [不回] 或推送沉默反馈', () => {
+  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const msgSilenceSec = hostSrc.match(/if\s*\(沉默\.silent\)\s*\{[\s\S]{0,420}/)
+  assert.ok(msgSilenceSec, '应存在 if (沉默.silent) 分支')
+  assert.match(msgSilenceSec[0], /else\s+if\s*\(含工具调用\(d\.message\)\s*\|\|\s*工具已发\.has\(键\)\)/)
+  const saySilenceSec = hostSrc.match(/if\s*\(沉默判\.silent\s*&&\s*!原meme\)\s*\{[\s\S]{0,260}/)
+  assert.ok(saySilenceSec, '应存在 wx_say 沉默判分支')
+  assert.match(saySilenceSec[0], /if\s*\(这轮是微信的\s*&&\s*!\(键\s*&&\s*工具已发\.has\(键\)\)\)/)
+  assert.match(hostSrc, /收尾 \[已回\] 仅静默收下/)
+})
+
 
 
 

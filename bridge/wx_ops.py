@@ -20,6 +20,7 @@ import time
 
 __all__ = [
     "cleanup_old_files",
+    "cleanup_temp_files",
     "calc_typing_delay",
     "calc_reply_pacing_delay",
     "calc_defer_retry",
@@ -77,7 +78,7 @@ def _as_dirs(dirs):
         return [dirs]
 
 
-def _is_protected(name, extra_skip=None):
+def _is_protected(name, extra_skip=None, extra_prefixes=None):
     base = os.path.basename(str(name or "")).strip()
     low = base.casefold()
     if low in _PROTECTED_NAMES:
@@ -87,16 +88,26 @@ def _is_protected(name, extra_skip=None):
             return True
     if extra_skip and low in extra_skip:
         return True
+    if extra_prefixes and any(low.startswith(p) for p in extra_prefixes):
+        return True
     return False
 
 
-def cleanup_old_files(dirs, max_age_days=7, now=None, dry_run=False, skip_names=None):
+def cleanup_old_files(
+    dirs,
+    max_age_days=7,
+    now=None,
+    dry_run=False,
+    skip_names=None,
+    skip_prefixes=None,
+    skip_dirs=None,
+):
     """清理目录里超过 max_age_days 天的普通文件。
 
     安全护栏：
       - 只处理普通文件（不跟符号链接，不删目录）
       - .db / .db-wal / .db-shm / .db-journal / listener_watermark.json / .stamp
-        等微信实时文件永远跳过；skip_names 可追加文件名（basename，忽略大小写）
+        等微信实时文件永远跳过；skip_names / skip_prefixes / skip_dirs 可追加豁免
       - max_age_days <= 0 时直接返回空统计，一个文件都不碰
 
     返回 `{"scanned": n, "deleted": m, "freed_bytes": b, "errors": e}`。
@@ -122,6 +133,16 @@ def cleanup_old_files(dirs, max_age_days=7, now=None, dry_run=False, skip_names=
                 extra_skip.add(os.path.basename(name).casefold())
     except TypeError:
         pass
+    extra_prefixes = tuple(
+        str(p).strip().casefold()
+        for p in ([skip_prefixes] if isinstance(skip_prefixes, (str, bytes)) else (skip_prefixes or ()))
+        if str(p or "").strip()
+    )
+    skip_dir_set = set(
+        str(d).strip().casefold()
+        for d in ([skip_dirs] if isinstance(skip_dirs, (str, bytes)) else (skip_dirs or ()))
+        if str(d or "").strip()
+    )
 
     seen_dirs = set()
     for folder in _as_dirs(dirs):
@@ -147,7 +168,12 @@ def cleanup_old_files(dirs, max_age_days=7, now=None, dry_run=False, skip_names=
 
         try:
             walker = os.walk(folder, followlinks=False, onerror=_onerror)
-            for root, _subdirs, files in walker:
+            for root, subdirs, files in walker:
+                if skip_dir_set:
+                    subdirs[:] = [d for d in subdirs if d.casefold() not in skip_dir_set]
+                    rel_parts = {p.casefold() for p in os.path.relpath(root, folder).split(os.sep) if p and p != "."}
+                    if rel_parts & skip_dir_set:
+                        continue
                 for name in files:
                     full = os.path.join(root, name)
                     stats["scanned"] += 1
@@ -157,7 +183,7 @@ def cleanup_old_files(dirs, max_age_days=7, now=None, dry_run=False, skip_names=
                             continue
                         if not os.path.isfile(full):
                             continue
-                        if _is_protected(name, extra_skip):
+                        if _is_protected(name, extra_skip, extra_prefixes):
                             continue
                         st = os.stat(full, follow_symlinks=False)
                     except OSError:
@@ -181,6 +207,54 @@ def cleanup_old_files(dirs, max_age_days=7, now=None, dry_run=False, skip_names=
                     stats["freed_bytes"] += max(0, size)
         except Exception:
             # 单个目录出错不影响其它目录
+            stats["errors"] += 1
+    return stats
+
+
+def cleanup_temp_files(
+    temp_dir=None,
+    prefixes=("wxbridge_", "wxvision_", "dsh-vision-", "dsh-agy-vision-"),
+    max_age_sec=3600.0,
+    now=None,
+):
+    """清理系统临时目录中超过 max_age_sec 秒的孤立微信桥临时文件/目录。"""
+    import tempfile
+
+    stats = _empty_stats()
+    base = str(temp_dir or tempfile.gettempdir() or "").strip()
+    if not base or not os.path.isdir(base):
+        return stats
+    ts_now = _to_timestamp(now)
+    cutoff = ts_now - max(60.0, float(max_age_sec or 3600.0))
+    pref_tuple = tuple(str(p).casefold() for p in (prefixes or ()) if str(p))
+    if not pref_tuple:
+        return stats
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        stats["errors"] += 1
+        return stats
+    for name in entries:
+        low = name.casefold()
+        if not low.startswith(pref_tuple):
+            continue
+        full = os.path.join(base, name)
+        stats["scanned"] += 1
+        try:
+            if os.path.islink(full):
+                continue
+            st = os.stat(full, follow_symlinks=False)
+            if float(st.st_mtime) >= cutoff:
+                continue
+            if os.path.isfile(full):
+                size = int(getattr(st, "st_size", 0) or 0)
+                os.unlink(full)
+                stats["deleted"] += 1
+                stats["freed_bytes"] += max(0, size)
+            elif os.path.isdir(full):
+                shutil.rmtree(full, ignore_errors=False)
+                stats["deleted"] += 1
+        except OSError:
             stats["errors"] += 1
     return stats
 

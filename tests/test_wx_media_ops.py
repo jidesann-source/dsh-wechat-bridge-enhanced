@@ -4931,7 +4931,7 @@ def test_keepalive_parks_popouts_even_when_main_window_hidden():
     fn_src = src[start:end]
     # park_popout_windows 必须在检测主窗 `可见` 之前执行
     assert fn_src.index("park_popout_windows(CFG, log)") < fn_src.index("if 可见:")
-    assert "time.sleep(30)" in fn_src
+    assert "time.sleep(30)" in fn_src or "_stop_event.wait(30)" in fn_src
 
 
 def test_wx_window_pure_bg_mention_matching_and_fallback():
@@ -5649,6 +5649,493 @@ def test_send_via_popout_window_long_defer_bypass_matches_fastpath_guard():
 
     early_res = _run_case(fg_is_wechat=False, ime_active=False, elapsed=12.0)
     assert early_res["ok"] is False and early_res.get("defer") is True
+
+
+def test_put_image_dib_handles_alloc_and_lock_failures_without_crash():
+    """GlobalAlloc / GlobalLock 失败或 SetClipboardData 失败时绝不崩并释放内存。"""
+    import ctypes as real_ctypes
+    from PIL import Image
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        bmp_path = tf.name
+    Image.new("RGB", (4, 4), (10, 20, 30)).save(bmp_path, format="PNG")
+    try:
+        for mode in ("alloc_fail", "lock_fail", "set_fail"):
+            freed = []
+
+            class FakeUser32:
+                def OpenClipboard(self, _h):
+                    return 1
+
+                def EmptyClipboard(self):
+                    return 1
+
+                def CloseClipboard(self):
+                    return 1
+
+                def SetClipboardData(self, _fmt, _h):
+                    return 0 if mode == "set_fail" else 1
+
+                class _Fn:
+                    argtypes = None
+                    restype = None
+
+                SetClipboardData_obj = None
+
+            u32 = FakeUser32()
+            u32.OpenClipboard = type("F", (), {"__call__": lambda _s, _h: 1, "argtypes": None, "restype": None})()
+            u32.SetClipboardData = type("F", (), {
+                "__call__": lambda _s, _f, _h: 0 if mode == "set_fail" else 1,
+                "argtypes": None, "restype": None,
+            })()
+
+            class FakeKernel32:
+                GlobalAlloc = type("F", (), {
+                    "__call__": lambda _s, _fl, _sz: 0 if mode == "alloc_fail" else 1234,
+                    "argtypes": None, "restype": None,
+                })()
+                GlobalLock = type("F", (), {
+                    "__call__": lambda _s, _h: 0 if mode == "lock_fail" else 5678,
+                    "argtypes": None, "restype": None,
+                })()
+                GlobalUnlock = type("F", (), {
+                    "__call__": lambda _s, _h: 1, "argtypes": None, "restype": None,
+                })()
+                GlobalFree = type("F", (), {
+                    "__call__": lambda _s, h: freed.append(h) or 0, "argtypes": None, "restype": None,
+                })()
+
+            with mock.patch.object(wx_window, "_priv_user32", lambda: u32), \
+                    mock.patch.object(wx_window, "_priv_kernel32", lambda: FakeKernel32()), \
+                    mock.patch.object(real_ctypes, "memmove", lambda *_a: None):
+                ok = wx_window.put_image_dib(bmp_path, log=lambda *_a: None)
+            assert ok is False
+            if mode in ("lock_fail", "set_fail"):
+                assert freed == [1234]
+            else:
+                assert freed == []
+    finally:
+        try:
+            os.unlink(bmp_path)
+        except OSError:
+            pass
+
+
+def test_send_via_popout_window_at_confirm_timeout_checks_already_sent_and_rechecks_guard():
+    """纯后台真 @ 超时查库已发时不双发；真正降级前必复检门禁防耗时窗口强写。"""
+    class FakeVP:
+        def __init__(self, value=""):
+            self.Value = value
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self, value=""):
+            self.pattern = FakeVP(value)
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    # 场景 A：真 @ 发送后 UIA 确认超时，但 already_sent 查库已有 → 直接算成功，不调用 SetValue 降级双发
+    edit_a = FakeEdit("临时框")
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit_a)
+    set_vals_a = []
+    orig_set_a = edit_a.pattern.SetValue
+    edit_a.pattern.SetValue = lambda v: (set_vals_a.append(v), orig_set_a(v))[1]
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res_a = wx_window.send_via_popout_window(
+            {"hwnd": 889, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+            "该喝水了", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            mentions=[["继德"]],
+            write_mentions_fn=lambda *_a, **_k: True,
+            post_enter_fn=lambda *_a, **_k: True,
+            split_text=lambda _t: ["该喝水了"],
+            wait_text_landed=lambda _s, _t: False,
+            already_sent=lambda _s, _w=15: True,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 5000,
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+        )
+    assert res_a["ok"] is True
+    assert set_vals_a == []
+
+    # 场景 B：真 @ 写失败欲降级前，主人刚好开始打字 → 降级门禁必须拦截 defer=True，不写 SetValue
+    edit_b = FakeEdit("")
+    fake_auto2, fake_win32con2, fake_win32gui2, fake_ctypes2 = _popout_test_fakes(edit_b)
+    idle_seq = iter([5000, 100])
+    set_vals_b = []
+    orig_set_b = edit_b.pattern.SetValue
+    edit_b.pattern.SetValue = lambda v: (set_vals_b.append(v), orig_set_b(v))[1]
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto2,
+        "win32con": fake_win32con2,
+        "win32gui": fake_win32gui2,
+        "ctypes": fake_ctypes2,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+        res_b = wx_window.send_via_popout_window(
+            {"hwnd": 890, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+            "该喝水了", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            mentions=[["继德"]],
+            write_mentions_fn=lambda *_a, **_k: False,
+            split_text=lambda _t: ["该喝水了"],
+            wait_text_landed=lambda _s, _t: True,
+            already_sent=lambda _s, _w=15: False,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: next(idle_seq, 100),
+            foreground_fn=lambda _h: False,
+            draft_fn=lambda _e: False,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+        )
+    assert res_b["ok"] is False and res_b.get("defer") is True
+    assert set_vals_b == []
+
+
+def test_cleanup_old_files_exempts_protected_dirs_and_temp_cleanup():
+    """7 天清理不误删 ref_* / stickers / gif-stickers；临时目录清理只清超期前缀项。"""
+    now = 1_800_000_000.0
+    old_mtime = now - 20 * 86400.0
+    with tempfile.TemporaryDirectory() as root:
+        img_dir = os.path.join(root, "images")
+        stk_dir = os.path.join(root, "stickers")
+        gif_dir = os.path.join(root, "gif-stickers")
+        os.makedirs(img_dir)
+        os.makedirs(stk_dir)
+        os.makedirs(gif_dir)
+
+        ref_file = os.path.join(img_dir, "ref_abc123.jpg")
+        normal_old = os.path.join(img_dir, "normal_old.jpg")
+        stk_file = os.path.join(stk_dir, "keep.gif")
+        gif_file = os.path.join(gif_dir, "keep_d2v2.gif")
+        for p in (ref_file, normal_old, stk_file, gif_file):
+            open(p, "wb").write(b"1234")
+            os.utime(p, (old_mtime, old_mtime))
+
+        st = wx_ops.cleanup_old_files(
+            [root], max_age_days=7, now=now,
+            skip_prefixes=("ref_",), skip_dirs=("stickers", "gif-stickers"),
+        )
+        assert st["deleted"] == 1
+        assert not os.path.exists(normal_old)
+        assert os.path.exists(ref_file)
+        assert os.path.exists(stk_file)
+        assert os.path.exists(gif_file)
+
+        # cleanup_temp_files 测试
+        tmp = os.path.join(root, "tmp")
+        os.makedirs(tmp)
+        old_tmp = os.path.join(tmp, "wxbridge_old.jpg")
+        fresh_tmp = os.path.join(tmp, "wxbridge_new.jpg")
+        other_tmp = os.path.join(tmp, "unrelated.jpg")
+        for p in (old_tmp, fresh_tmp, other_tmp):
+            open(p, "wb").write(b"x")
+        os.utime(old_tmp, (now - 7200, now - 7200))
+        os.utime(other_tmp, (now - 7200, now - 7200))
+        os.utime(fresh_tmp, (now - 60, now - 60))
+        ts = wx_ops.cleanup_temp_files(temp_dir=tmp, max_age_sec=3600, now=now)
+        assert ts["deleted"] == 1
+        assert not os.path.exists(old_tmp)
+        assert os.path.exists(fresh_tmp) and os.path.exists(other_tmp)
+
+
+def test_wechat_bridge_static_regression_fixes():
+    """静态回归：无未定义 k32、有可替换 send_lock_box、跳过沉默不误记发言、_记发言保留乒乓标签、清空框守前台。"""
+    import re
+    bridge_path = os.path.join(BRIDGE, "wechat_bridge.py")
+    src = open(bridge_path, "r", encoding="utf-8").read()
+    assert "k32.keybd_event" not in src
+    assert "send_lock_box" in src
+    assert not re.search(r"(?m)^\s*with\s+send_lock\b", src)
+    assert '"skipped_silence": True' in src
+    assert 'not res.get("skipped_silence")' in src
+    assert src.count("def _上报群友样本(") == 1
+    assert "def _记发言(" in src
+    # _记发言 绝不能在 if batchId and batchId in 批已发言 之前 pop 批乒乓标签
+    m_fn = re.search(r"def _记发言\(.*?(?=\n    def |\n\n    def )", src, re.S)
+    assert m_fn is not None
+    fn_body = m_fn.group(0)
+    idx_dup = fn_body.index("if batchId and batchId in 批已发言:")
+    idx_real_pop = fn_body.rindex("批乒乓标签.pop(batchId, None)")
+    assert idx_real_pop > idx_dup
+    assert "_可动键盘(允许自身=True)" in src
+    assert "if sender and me and sender != me:" in src
+    assert 'sent_images"] = list(已发原图路径)' in src
+    assert "媒体下载器[" not in src
+    assert "_发送尝试" not in src
+    assert '媒体["下载器"] = None' in src
+
+
+def test_popout_text_then_image_defer_sets_text_sent():
+    """文+图走独立子窗且发完文字后在图片前触发 defer，必须带回 text_sent=True 防主窗重发。"""
+    import tempfile
+    import types
+    from unittest import mock
+
+    class FakeVP:
+        def __init__(self, v=""):
+            self.Value = v
+
+        def SetValue(self, v):
+            self.Value = v
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP("")
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def Exists(self, *_a):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, ed):
+            self._ed = ed
+
+        def EditControl(self, AutomationId=None):
+            return self._ed if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+        def IsWindow(self, _h):
+            return True
+
+    edit = FakeEdit()
+    root = FakeRoot(edit)
+    ime_calls = {"n": 0}
+
+    def _ime_fn():
+        ime_calls["n"] += 1
+        # 文字发送期间无输入法；进入图片发送时模拟主人开启输入法
+        return (ime_calls["n"] >= 3, "模拟输入法活跃")
+
+    with tempfile.TemporaryDirectory() as td:
+        img_p = _write(os.path.join(td, "pic.png"), b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+        with mock.patch.dict(sys.modules, {
+            "uiautomation": types.SimpleNamespace(ControlFromHandle=lambda _h: root),
+            "win32con": types.SimpleNamespace(SW_SHOWNOACTIVATE=4),
+            "win32gui": types.SimpleNamespace(
+                IsWindow=lambda _h: True, IsIconic=lambda _h: False,
+                IsWindowVisible=lambda _h: True, GetWindowText=lambda _h: "示例测试群",
+                ShowWindow=lambda *_a: None),
+            "ctypes": types.SimpleNamespace(windll=types.SimpleNamespace(user32=FakeUser32())),
+        }):
+            res = wx_window.send_via_popout_window(
+                {"hwnd": 777, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+                "测试先发文字", [img_p], "示例测试群", "",
+                cfg={"副屏常驻": False},
+                split_text=lambda _t: ["测试先发文字"],
+                wait_text_landed=lambda _s, _to: True,
+                sleep=lambda _s: None,
+                log=lambda *_a: None,
+                ime_active_fn=_ime_fn,
+                idle_ms_fn=lambda: 5000,
+                foreground_fn=lambda _h: False,
+                draft_fn=lambda _e: False,
+                post_enter_fn=lambda _h, ed: (setattr(ed.pattern, "Value", "") or True),
+                localize_image=lambda p: p,
+                prepare_image=lambda p: (p, None),
+            )
+    assert res["defer"] is True
+    assert res["文字已发"] == 1
+    assert res["图已发"] == 0
+    assert res.get("text_sent") is True
+
+
+def test_cleanup_temp_files_covers_wxvision_and_thumb_blocks_redirect():
+    with tempfile.TemporaryDirectory() as td:
+        now = 2_000_000_000.0
+        old_v = os.path.join(td, "wxvision_ab12")
+        os.makedirs(old_v)
+        os.utime(old_v, (now - 7200, now - 7200))
+        res = wx_ops.cleanup_temp_files(temp_dir=td, max_age_sec=3600, now=now)
+        assert res["deleted"] == 1 and not os.path.exists(old_v)
+
+    assert wx_media._is_allowed_thumb_url("https://127.0.0.1/a.jpg") is False
+    assert wx_media._is_allowed_thumb_url("https://shp.qpic.cn:8443/a.jpg") is False
+
+
+def test_send_via_popout_window_aborts_immediately_on_cancel_check():
+    """超时取消后，send_via_popout_window 必须立刻中止剩余分段与图片粘贴，绝不继续抢键盘/剪贴板。"""
+    import tempfile
+    import types
+    from unittest import mock
+
+    class FakeVP:
+        def __init__(self, v=""):
+            self.Value = v
+
+        def SetValue(self, v):
+            self.Value = v
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self):
+            self.pattern = FakeVP("")
+            self.keys = []
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def SendKeys(self, keys, waitTime=0.05):
+            self.keys.append(keys)
+
+        def SetFocus(self):
+            pass
+
+        def Exists(self, *_a):
+            return True
+
+    class FakeRoot:
+        ClassName = "mmui::ChatSingleWindow"
+        AutomationId = "ChatSingleWindow-1"
+        Name = "示例测试群"
+
+        def __init__(self, ed):
+            self._ed = ed
+
+        def EditControl(self, AutomationId=None):
+            return self._ed if AutomationId == "chat_input_field" else None
+
+        def GetChildren(self):
+            return []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+        def IsWindow(self, _h):
+            return True
+
+    edit = FakeEdit()
+    root = FakeRoot(edit)
+    sent_segs = []
+    img_calls = []
+    cancelled = {"flag": False}
+
+    def _on_text(seg):
+        sent_segs.append(seg)
+        # 模拟发完第 1 段时发送线程正好超时被取消
+        cancelled["flag"] = True
+
+    with tempfile.TemporaryDirectory() as td:
+        img_p = _write(os.path.join(td, "pic.png"), b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+        with mock.patch.dict(sys.modules, {
+            "uiautomation": types.SimpleNamespace(ControlFromHandle=lambda _h: root),
+            "win32con": types.SimpleNamespace(SW_SHOWNOACTIVATE=4),
+            "win32gui": types.SimpleNamespace(
+                IsWindow=lambda _h: True, IsIconic=lambda _h: False,
+                IsWindowVisible=lambda _h: True, GetWindowText=lambda _h: "示例测试群",
+                ShowWindow=lambda *_a: None),
+            "ctypes": types.SimpleNamespace(windll=types.SimpleNamespace(user32=FakeUser32())),
+        }):
+            res = wx_window.send_via_popout_window(
+                {"hwnd": 777, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+                "第一段\n第二段", [img_p], "示例测试群", "",
+                cfg={"副屏常驻": False},
+                split_text=lambda _t: ["第一段", "第二段"],
+                wait_text_landed=lambda _s, _to: True,
+                on_text_sent=_on_text,
+                sleep=lambda _s: None,
+                log=lambda *_a: None,
+                ime_active_fn=lambda: (False, ""),
+                idle_ms_fn=lambda: 5000,
+                foreground_fn=lambda _h: False,
+                draft_fn=lambda _e: False,
+                post_enter_fn=lambda _h, ed: (setattr(ed.pattern, "Value", "") or True),
+                put_image_dib_fn=lambda _p: (img_calls.append(_p) or True),
+                localize_image=lambda p: p,
+                prepare_image=lambda p: (p, None),
+                cancel_check=lambda: cancelled["flag"],
+            )
+    assert res["ok"] is False
+    assert res["cancelled"] is True
+    assert sent_segs == ["第一段"]
+    assert img_calls == []
+
+
+def test_wechat_bridge_deep_audit_regressions():
+    """深审回归：超时取消透传与全阶段拦截、部分子窗@回退不重发、微信退出重启强重建 DB、wx_vision UUID 临时名。"""
+    bridge_src = open(os.path.join(BRIDGE, "wechat_bridge.py"), "r", encoding="utf-8").read()
+    vision_src = open(os.path.join(BRIDGE, "wx_vision.py"), "r", encoding="utf-8").read()
+    assert bridge_src.count("cancel_check=_cancelled") == 2
+    assert 'if _cancelled() or (独立结果 or {}).get("cancelled"):' in bridge_src
+    assert 'if _cancelled() or (_快结果 or {}).get("cancelled"):' in bridge_src
+    assert "if not _cancelled():" in bridge_src
+    assert "text = \"\\n\".join(未发段)" in bridge_src
+    assert '_上次在线pids["saw_empty"]' in bridge_src
+    assert "uuid.uuid4().hex" in vision_src
+    assert "id(data)" not in vision_src
+
+
+def test_parse_appmsg_xml_transfer_and_redpacket_strip_upgrade_url():
+    transfer_xml = (
+        '<msg><appmsg appid="" sdkver="0"><title>微信转账</title><type>2000</type>'
+        '<url>https://support.weixin.qq.com/cgi-bin/mmsupport-bin/readtemplate?t=page/common_page__upgrade&amp;text=text001</url>'
+        '<wcpayinfo><paysubtype>1</paysubtype><feedesc>￥0.01</feedesc><pay_memo>版权费</pay_memo></wcpayinfo>'
+        '</appmsg></msg>'
+    )
+    card = wx_media.parse_appmsg_xml(transfer_xml)
+    assert card["kind"] == "transfer"
+    formatted = wx_media.format_card_content(card)
+    assert formatted == "[微信转账] ￥0.01｜备注：版权费"
+    assert "support.weixin.qq.com" not in formatted
+    assert "链接：" not in formatted
+
+    redpacket_xml = (
+        '<msg><appmsg appid="" sdkver="0"><title>微信红包</title><type>2001</type>'
+        '<url>https://support.weixin.qq.com/cgi-bin/mmsupport-bin/readtemplate?t=page/common_page__upgrade</url>'
+        '<wcpayinfo><sendertitle>恭喜发财，大吉大利</sendertitle></wcpayinfo>'
+        '</appmsg></msg>'
+    )
+    rp_card = wx_media.parse_appmsg_xml(redpacket_xml)
+    assert rp_card["kind"] == "redpacket"
+    rp_formatted = wx_media.format_card_content(rp_card)
+    assert rp_formatted == "[微信红包] 恭喜发财，大吉大利"
+    assert "support.weixin.qq.com" not in rp_formatted
+
+
+def test_batch_thumb_image_skips_prewarm_and_upgrades_before_send():
+    bridge_src = open(os.path.join(BRIDGE, "wechat_bridge.py"), "r", encoding="utf-8").read()
+    assert "def _保存图片(msg, username, wait_retry=True):" in bridge_src
+    assert "缩略待升级" in bridge_src
+    assert "_跳过预热图" in bridge_src
+    assert "_保存图片(_up[\"msg\"], _up[\"username\"], wait_retry=False)" in bridge_src
+    assert "图片出池前已升级为高清图" in bridge_src
 
 
 if __name__ == "__main__":

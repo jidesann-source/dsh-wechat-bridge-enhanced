@@ -1062,6 +1062,35 @@ def parse_appmsg_xml(raw):
             "source": source,
         }
 
+    if app_type in (2000, 2001) or re.search(r"<wcpayinfo\b", text, re.I):
+        def _pay_tag(tag_name):
+            m = re.search(rf"<{tag_name}\b[^>]*>(.*?)</{tag_name}>", text, re.I | re.S)
+            return _clean_fragment(m.group(1)) if m else ""
+
+        feedesc = _pay_tag("feedesc")
+        pay_memo = _pay_tag("pay_memo")
+        paysubtype = _pay_tag("paysubtype")
+        sendertitle = _pay_tag("sendertitle")
+        if app_type == 2001 or "红包" in title or bool(sendertitle):
+            label = sendertitle or des or title
+            return {"kind": "redpacket", "summary": "[微信红包] " + label, "title": title}
+        status_map = {"3": "已收钱", "4": "已退回", "5": "已过期", "8": "群收款"}
+        status_txt = status_map.get(paysubtype, "")
+        summary = "[微信转账]"
+        if feedesc:
+            summary += " " + feedesc
+        if status_txt:
+            summary += f"（{status_txt}）"
+        if pay_memo:
+            summary += "｜备注：" + pay_memo[:60]
+        return {
+            "kind": "transfer",
+            "summary": summary,
+            "title": title,
+            "amount": feedesc,
+            "memo": pay_memo,
+        }
+
     return {
         "kind": "card", "summary": "[卡片] " + title, "title": title,
         "url": url, "pagepath": pagepath, "appid": appid,
@@ -1939,9 +1968,27 @@ def _parse_stt_response(resp):
     return None, "接口返回格式不认识"
 
 
+def _ffmpeg_exe(explicit=""):
+    """探测可用 ffmpeg 可执行路径：优先显式传参 -> PATH -> imageio_ffmpeg 兜底。"""
+    exp = str(explicit or "").strip()
+    if exp and (os.path.isfile(exp) or shutil.which(exp)):
+        return exp
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        fb = imageio_ffmpeg.get_ffmpeg_exe()
+        if fb and os.path.isfile(fb):
+            return fb
+    except Exception:
+        pass
+    return exp or ""
+
+
 def _convert_to_wav(path: str):
     """ffmpeg 转临时 wav；没有 ffmpeg / 失败返回 None。调用方负责清理。"""
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = _ffmpeg_exe()
     if not ffmpeg:
         return None
     fd, tmp = tempfile.mkstemp(suffix=".wav", prefix="wxbridge_stt_")
@@ -2003,10 +2050,11 @@ def transcribe_local_voice(
     if not path or not os.path.isfile(path):
         return None, "音频文件不存在"
     wd = work_dir or os.path.dirname(os.path.abspath(path))
-    py = asr_python or _DEFAULT_ASR_PYTHON
-    md = asr_model or _DEFAULT_ASR_MODEL
-    sc = asr_script or _DEFAULT_ASR_SCRIPT
-    ff = ffmpeg_bin or shutil.which("ffmpeg") or "ffmpeg"
+    d_py, d_md, d_sc = _resolve_default_asr_paths()
+    py = asr_python or d_py
+    md = asr_model or d_md
+    sc = asr_script or d_sc
+    ff = _ffmpeg_exe(ffmpeg_bin) or "ffmpeg"
     text, note = transcribe_local_video_audio(
         path,
         wd,
@@ -2264,16 +2312,25 @@ def _rgba_to_gif_frame(im, reserve_slot=False):
 
 
 def _prune_gif_cache(cache_dir, limit=STICKER_GIF_CACHE_LIMIT):
-    """控制 GIF 缓存目录文件数量，超出上限时淘汰最旧的条目。"""
+    """控制 GIF 缓存目录文件数量，超出上限时淘汰最旧的条目并清掉超时孤立 .tmp。"""
     try:
         entries = []
+        now_ts = time.time()
         for fn in os.listdir(cache_dir):
-            if not fn.lower().endswith(".gif"):
-                continue
             fp = os.path.join(cache_dir, fn)
+            low = fn.lower()
+            if low.endswith(".tmp"):
+                try:
+                    if now_ts - os.path.getmtime(fp) > 1800:
+                        os.unlink(fp)
+                except OSError:
+                    pass
+                continue
+            if not low.endswith(".gif"):
+                continue
             try:
                 st = os.stat(fp)
-                entries.append((st.st_mtime, fp))
+                entries.append((max(st.st_atime, st.st_mtime), fp))
             except OSError:
                 pass
         if len(entries) <= int(limit):
@@ -2342,6 +2399,10 @@ def convert_to_wechat_sticker_gif(
                     digest = h.hexdigest()[:16]
                     target_path = os.path.join(cache_dir, f"{digest}_{tag}_{side}.gif")
                     if os.path.isfile(target_path) and 0 < os.path.getsize(target_path) <= limit:
+                        try:
+                            os.utime(target_path, (time.time(), os.path.getmtime(target_path)))
+                        except OSError:
+                            pass
                         return target_path, None
                 except Exception:
                     target_path = None
@@ -2719,7 +2780,7 @@ _DEFAULT_ASR_PYTHON, _DEFAULT_ASR_MODEL, _DEFAULT_ASR_SCRIPT = _resolve_default_
 
 
 def _is_allowed_thumb_url(raw_url: str) -> bool:
-    u = str(raw_url or "").strip()
+    u = html.unescape(str(raw_url or "")).strip()
     if not u:
         return False
     try:
@@ -2730,8 +2791,20 @@ def _is_allowed_thumb_url(raw_url: str) -> bool:
         return False
     if parsed.username or parsed.password:
         return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 80, 443):
+        return False
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
         return False
     if host in _THUMB_ALLOWED_EXACT:
         return True
@@ -2786,15 +2859,22 @@ def is_allowed_sticker_url(raw_url):
     return any(host.endswith(suf) for suf in _STICKER_ALLOWED_SUFFIXES)
 
 
-class _StickerRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """表情包下载的重定向也必须落在同一份白名单内，防开放重定向 SSRF。"""
+class _PolicyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """重定向逐跳校验器，防开放重定向 SSRF。"""
+
+    def __init__(self, validator=is_allowed_sticker_url):
+        super().__init__()
+        self._validator = validator
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not is_allowed_sticker_url(newurl):
+        if not self._validator(newurl):
             raise urllib.error.HTTPError(
                 req.full_url, code,
-                "redirect blocked by sticker URL policy", headers, fp)
+                "redirect blocked by URL policy", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_StickerRedirectHandler = _PolicyRedirectHandler
 
 
 def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=15 * 1024 * 1024,
@@ -2866,8 +2946,12 @@ def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024, 
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
             },
         )
-        fn = opener if callable(opener) else urllib.request.urlopen
-        with fn(req, timeout=float(timeout)) as resp:
+        if callable(opener):
+            response = opener(req, timeout=float(timeout))
+        else:
+            response = urllib.request.build_opener(
+                _PolicyRedirectHandler(_is_allowed_thumb_url)).open(req, timeout=float(timeout))
+        with response as resp:
             data = resp.read(int(max_bytes) + 1)
         if not data or len(data) > int(max_bytes):
             return None
@@ -2876,8 +2960,18 @@ def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024, 
             return None
         digest = hashlib.sha256(u.encode("utf-8", "ignore")).hexdigest()[:16]
         out = os.path.join(save_dir, f"finder_{digest}{ext}")
-        with open(out, "wb") as f:
-            f.write(data)
+        tmp_out = f"{out}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            with open(tmp_out, "wb") as f:
+                f.write(data)
+            os.replace(tmp_out, out)
+        except Exception:
+            try:
+                if os.path.isfile(tmp_out):
+                    os.unlink(tmp_out)
+            except OSError:
+                pass
+            raise
         return out
     except Exception:
         return None
@@ -3164,7 +3258,12 @@ def analyze_local_video(
     if size <= 0 or size > int(max_file_bytes):
         return {"ok": False, "duration_sec": 0.0, "sheet_path": None, "transcript": "", "note": "视频过大或为空"}
 
-    ff = ffmpeg_bin or shutil.which("ffmpeg") or "ffmpeg"
+    ff = _ffmpeg_exe(ffmpeg_bin) or "ffmpeg"
+    if not asr_python or not asr_model or not asr_script:
+        d_py, d_md, d_sc = _resolve_default_asr_paths()
+        asr_python = asr_python or d_py
+        asr_model = asr_model or d_md
+        asr_script = asr_script or d_sc
     os.makedirs(save_dir, exist_ok=True)
     dur = probe_video_duration(video_path, ffmpeg_bin=ff, runner=runner)
 

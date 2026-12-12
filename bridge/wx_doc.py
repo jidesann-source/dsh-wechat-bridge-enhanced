@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import html as _html
 import importlib.util
 import io
@@ -29,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -484,7 +486,13 @@ def _extract_rtf(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     s = raw.decode("latin-1", errors="ignore")
     s = re.sub(r"\\par\b|\\line\b", "\n", s)
     s = re.sub(r"\\tab\b", "\t", s)
-    s = re.sub(r"\\u(-?\d+)\??", lambda m: chr(int(m.group(1)) & 0xFFFF), s)
+    def _rtf_unicode(m):
+        cp = int(m.group(1)) & 0xFFFF
+        if 0xD800 <= cp <= 0xDFFF:
+            return "\ufffd"
+        return chr(cp)
+
+    s = re.sub(r"\\u(-?\d+)\??", _rtf_unicode, s)
 
     def _hex_sub(match):
         hx = bytes.fromhex(match.group(0).replace("\\'", ""))
@@ -610,6 +618,21 @@ def _import_pymupdf():
             return None
 
 
+def _file_sha1_head(path: str, length: int = 8) -> str:
+    """计算文件内容 SHA1 前缀，用于扫描版 PDF 页图去重隔离，避免同名文档互相覆盖。"""
+    try:
+        h = hashlib.sha1()
+        with open(path, "rb") as fp:
+            while True:
+                buf = fp.read(65536)
+                if not buf:
+                    break
+                h.update(buf)
+        return h.hexdigest()[:max(4, int(length or 8))]
+    except Exception:
+        return ""
+
+
 def _resolve_pdf_python() -> str:
     """找一个装有 pymupdf 的本机 Python（用于嵌入式桥接环境无 fitz 时的子进程兜底）。"""
     dsh_home = os.path.join(os.path.expanduser("~"), ".dsh")
@@ -627,16 +650,25 @@ def _resolve_pdf_python() -> str:
             continue
         if cur and os.path.abspath(p).lower() == cur.lower():
             continue
-        # 若该 venv/python 目录附近存在 site-packages/pymupdf 或 fitz，优先命中
-        root = os.path.dirname(os.path.dirname(p))
-        sp_pymupdf = os.path.join(root, "Lib", "site-packages", "pymupdf")
-        sp_fitz = os.path.join(root, "Lib", "site-packages", "fitz")
-        if os.path.isdir(sp_pymupdf) or os.path.isdir(sp_fitz) or p == os.environ.get("DSH_PDF_PYTHON"):
+        # 兼容 venv\Scripts\python.exe（两级父目录）与系统直装版 python.exe（同级目录）
+        roots = [os.path.dirname(p), os.path.dirname(os.path.dirname(p))]
+        found = any(
+            os.path.isdir(os.path.join(r, "Lib", "site-packages", pkg))
+            for r in roots
+            for pkg in ("pymupdf", "fitz")
+        )
+        if found or p == os.environ.get("DSH_PDF_PYTHON"):
             return p
     return ""
 
 
-def _render_pdf_scan_sheets(doc, page_indices: list[int], out_dir: str, stem: str) -> list[str]:
+def _render_pdf_scan_sheets(
+    doc,
+    page_indices: list[int],
+    out_dir: str,
+    stem: str,
+    tag_hash: str = "",
+) -> list[str]:
     """将待识字的 PDF 页面渲染为高清图（单页直出，多页最多 4 页拼成一张 2×2 拼图，带 P1/P2 角标）。"""
     if not page_indices or Image is None:
         return []
@@ -652,22 +684,50 @@ def _render_pdf_scan_sheets(doc, page_indices: list[int], out_dir: str, stem: st
         page = doc[idx]
         rect = page.rect
         pw = max(1.0, float(rect.width))
+        ph = max(1.0, float(rect.height))
         scale = max(1.0, min(2.6, target_w / pw))
+        # 防超长长图页渲染分配数百 MB pixmap（按单页最高 4.2M 像素封顶）
+        est_pixels = (pw * scale) * (ph * scale)
+        if est_pixels > 4_200_000:
+            scale = max(0.35, (4_200_000 / max(1.0, pw * ph)) ** 0.5)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-        im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        try:
+            im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        finally:
+            pix = None
         rendered.append((idx + 1, im))
 
     if not rendered:
         return []
 
-    safe_stem = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "_", str(stem or "doc"))[:40] or "doc"
+    safe_stem = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "_", str(stem or "doc"))[:32] or "doc"
+    prefix = f"{safe_stem}_{tag_hash}" if tag_hash else safe_stem
     out_paths = []
+
+    def _save_atomic_jpg(img_obj, dst_path, quality=88):
+        tmp_path = f"{dst_path}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            img_obj.save(tmp_path, format="JPEG", quality=quality, optimize=True)
+            os.replace(tmp_path, dst_path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     if len(rendered) == 1:
         pno, im = rendered[0]
-        im.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
-        out_path = os.path.join(out_dir, f"{safe_stem}_p{pno}.jpg")
-        im.save(out_path, format="JPEG", quality=90, optimize=True)
+        try:
+            im.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+            out_path = os.path.join(out_dir, f"{prefix}_p{pno}.jpg")
+            _save_atomic_jpg(im, out_path, quality=90)
+        finally:
+            try:
+                im.close()
+            except Exception:
+                pass
         return [out_path]
 
     # 每 4 页拼成 1 张 2×2 高清网格（最多 2 张图覆盖 8 页，既清晰又符合 vision.js 限额）
@@ -707,8 +767,19 @@ def _render_pdf_scan_sheets(doc, page_indices: list[int], out_dir: str, stem: st
 
         p_start = group[0][0]
         p_end = group[-1][0]
-        out_path = os.path.join(out_dir, f"{safe_stem}_p{p_start}-{p_end}.jpg")
-        canvas.save(out_path, format="JPEG", quality=88, optimize=True)
+        out_path = os.path.join(out_dir, f"{prefix}_p{p_start}-{p_end}.jpg")
+        try:
+            _save_atomic_jpg(canvas, out_path, quality=88)
+        finally:
+            try:
+                canvas.close()
+            except Exception:
+                pass
+            for _, g_im in group:
+                try:
+                    g_im.close()
+                except Exception:
+                    pass
         out_paths.append(out_path)
 
     return out_paths
@@ -763,7 +834,7 @@ def _extract_pdf_inproc(
                 page_texts.append(f"[第 {idx + 1} 页]\n{cleaned_t}")
             if non_ws >= 25:
                 rich_text_pages += 1
-            if idx < max_scan_pages:
+            if len(scan_candidates) < max_scan_pages:
                 has_visual = bool(page.get_images()) or len(page.get_drawings() or []) >= 4
                 if non_ws < 40 and (has_visual or non_ws == 0):
                     scan_candidates.append(idx)
@@ -775,15 +846,16 @@ def _extract_pdf_inproc(
             # 整份基本无文本层（纯扫描版 / PPT 导出的图片 PDF）
             need_vision = True
             render_indices = list(range(min(page_count, max_scan_pages)))
-        elif scan_candidates and (non_ws_total < 300 or 0 in scan_candidates):
-            # 混合型 PDF（含无文字的扫描页/附图页）
+        elif scan_candidates:
+            # 混合型 PDF（含无文字的扫描页/附图页，无论是否位于首页都应渲染送看图）
             need_vision = True
             render_indices = scan_candidates[:max_scan_pages]
 
         image_paths = []
         if need_vision and render_indices and out_dir:
             stem = os.path.splitext(os.path.basename(path))[0]
-            image_paths = _render_pdf_scan_sheets(doc, render_indices, out_dir, stem)
+            tag_hash = _file_sha1_head(path, 8)
+            image_paths = _render_pdf_scan_sheets(doc, render_indices, out_dir, stem, tag_hash=tag_hash)
 
         snippet, truncated, total = _truncate_text("\n\n".join(page_texts), max_chars)
         return {
