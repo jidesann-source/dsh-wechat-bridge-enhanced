@@ -168,6 +168,9 @@ const {
   collectPersonaMentionWords,
   buildChatMentionMap,
   matchMasterAutoSwitchPersona,
+  resolvePersonaEngine,
+  decideAgyChatWorker,
+  buildAgySystemPrompt,
 } = await import(模块地址)
 
 // 再拿一份命名空间：新增导出还没实现时，只有 chatId 用例失败，不会拖垮整份文件。
@@ -5301,6 +5304,255 @@ test('人设专属点名触发词：归一化、按聊隔离映射与主人静�
   assert.match(hostSrc, /人设点名映射/)
   assert.match(clientSrc, /主人点名自动切人设/)
   assert.match(clientSrc, /群内点名触发词/)
+})
+
+// ============================================================================
+// 方案 B · Wave 1：人设引擎分流（agy ACP）纯逻辑与配置安全白名单
+// ============================================================================
+
+test('人设 schema 扩展：engine / agyModel / agyExtraDirs 归一化与上限', () => {
+  const list = normalizePersonaList([
+    {
+      id: 'owner-cat',
+      name: '猫猫',
+      workspaceId: 'ws-cat',
+      engine: 'agy',
+      agyModel: '  gemini-4-neon-medium  ',
+      agyExtraDirs: ['C:\\Work\\One', ' C:\\Work\\Two ', 'c:\\work\\one', '', '   '],
+    },
+    { id: 'up', name: '大写引擎', workspaceId: 'ws-up', engine: ' AGY ' },
+    { id: 'anti', name: '别名引擎', workspaceId: 'ws-anti', engine: 'Antigravity' },
+    { id: 'dsh', name: '默认引擎', workspaceId: 'ws-dsh', engine: 'DSH' },
+    { id: 'bad', name: '脏引擎', workspaceId: 'ws-bad', engine: 'claude' },
+    { id: 'empty', name: '空引擎', workspaceId: 'ws-empty' },
+    {
+      id: 'cn',
+      name: '中文字段',
+      workspaceId: 'ws-cn',
+      引擎: 'agy',
+      反重力模型: 'gemini-4-hydrogen-high',
+      附目录: 'C:\\A, C:\\B\nC:\\C\r\nc:\\a',
+    },
+  ])
+
+  // 显式 agy / 大小写 / antigravity 都归到 agy；DSH、非法值、缺省一律回 dsh。
+  assert.equal(list[0].engine, 'agy')
+  assert.equal(list[1].engine, 'agy')
+  assert.equal(list[2].engine, 'agy')
+  assert.equal(list[3].engine, 'dsh')
+  assert.equal(list[4].engine, 'dsh')
+  assert.equal(list[5].engine, 'dsh')
+
+  // agyModel trim + 80 字截断；留空保持空串（沿用全局）。
+  assert.equal(list[0].agyModel, 'gemini-4-neon-medium')
+  assert.equal(list[1].agyModel, '')
+  assert.equal(list[5].agyModel, '')
+  assert.equal(list[6].agyModel, 'gemini-4-hydrogen-high')
+
+  // 附目录：数组 / 逗号 / 换行都认，大小写不敏感去重，默认 []。
+  assert.deepEqual(list[0].agyExtraDirs, ['C:\\Work\\One', 'C:\\Work\\Two'])
+  assert.deepEqual(list[5].agyExtraDirs, [])
+  assert.deepEqual(list[6].agyExtraDirs, ['C:\\A', 'C:\\B', 'C:\\C'])
+
+  // 每项 260 字、最多 8 项。
+  const many = normalizePersonaList([
+    { name: '多项', workspaceId: 'ws-many', agyExtraDirs: Array.from({ length: 12 }, (_, i) => `C:\\Dir${i}`) },
+  ])
+  assert.equal(many[0].agyExtraDirs.length, 8)
+  const long = normalizePersonaList([
+    { name: '超长', workspaceId: 'ws-long', agyModel: 'm'.repeat(120), agyExtraDirs: 'x'.repeat(300) },
+  ])
+  assert.equal(long[0].agyModel.length, 80)
+  assert.equal(long[0].agyExtraDirs.length, 1)
+  assert.equal(long[0].agyExtraDirs[0].length, 260)
+})
+
+test('normalizeConfig：反重力对话超时秒夹取与主人附目录归一化', () => {
+  const defaults = {
+    ...默认配置,
+    反重力模型: 'gemini-4-hydrogen-low',
+    反重力对话超时秒: 120,
+    反重力主人附目录: [],
+  }
+  assert.equal(normalizeConfig({}, defaults).反重力对话超时秒, 120)
+  assert.equal(normalizeConfig({ 反重力对话超时秒: '' }, defaults).反重力对话超时秒, 120)
+  assert.equal(normalizeConfig({ 反重力对话超时秒: 'abc' }, defaults).反重力对话超时秒, 120)
+  assert.equal(normalizeConfig({ 反重力对话超时秒: 1 }, defaults).反重力对话超时秒, 30)
+  assert.equal(normalizeConfig({ 反重力对话超时秒: 29 }, defaults).反重力对话超时秒, 30)
+  assert.equal(normalizeConfig({ 反重力对话超时秒: 301 }, defaults).反重力对话超时秒, 300)
+  assert.equal(normalizeConfig({ 反重力对话超时秒: 999 }, defaults).反重力对话超时秒, 300)
+  assert.equal(normalizeConfig({ 反重力对话超时秒: 88.9 }, defaults).反重力对话超时秒, 88)
+
+  // 数组与逗号 / 换行字符串都认；去空、去重、每项 260 字、最多 12 项。
+  assert.deepEqual(
+    normalizeConfig({ 反重力主人附目录: [' C:\\A ', '', 'C:\\B', 'c:\\a'] }, defaults).反重力主人附目录,
+    ['C:\\A', 'C:\\B'],
+  )
+  assert.deepEqual(
+    normalizeConfig({ 反重力主人附目录: 'C:\\A, C:\\B\nC:\\C，c:\\b' }, defaults).反重力主人附目录,
+    ['C:\\A', 'C:\\B', 'C:\\C'],
+  )
+  assert.deepEqual(normalizeConfig({}, defaults).反重力主人附目录, [])
+  const capped = normalizeConfig(
+    { 反重力主人附目录: Array.from({ length: 20 }, (_, i) => `C:\\Path${i}`) },
+    defaults,
+  ).反重力主人附目录
+  assert.equal(capped.length, 12)
+  assert.equal(
+    normalizeConfig({ 反重力主人附目录: ['y'.repeat(300)] }, defaults).反重力主人附目录[0].length,
+    260,
+  )
+})
+
+test('resolvePersonaEngine：模型回退、附目录合并去重与超时夹取', () => {
+  const cfg = {
+    反重力模型: 'gemini-4-neon-medium',
+    反重力主人附目录: ['C:\\Global\\One', 'C:\\Global\\Two', 'c:\\persona\\p'],
+    反重力对话超时秒: 999,
+  }
+  const got = resolvePersonaEngine(
+    { engine: 'agy', agyModel: '', agyExtraDirs: ['C:\\Persona\\P', 'C:\\Persona\\Q'] },
+    cfg,
+  )
+  assert.equal(got.engine, 'agy')
+  assert.equal(got.model, 'gemini-4-neon-medium')
+  assert.deepEqual(got.extraDirs, ['C:\\Persona\\P', 'C:\\Persona\\Q', 'C:\\Global\\One', 'C:\\Global\\Two'])
+  assert.equal(got.timeoutSec, 300)
+
+  // 人设专属模型优先于全局；非 agy 人设 engine 仍为 dsh，但模型解析规则一致。
+  assert.equal(
+    resolvePersonaEngine({ engine: 'agy', agyModel: 'gemini-4-hydrogen-high' }, cfg).model,
+    'gemini-4-hydrogen-high',
+  )
+  assert.equal(resolvePersonaEngine({ engine: 'dsh' }, cfg).engine, 'dsh')
+
+  // 全局模型也缺失 → gemini-4-hydrogen-low；空人设 / 空配置不炸。
+  assert.equal(resolvePersonaEngine({ engine: 'agy' }, {}).model, 'gemini-4-hydrogen-low')
+  assert.equal(resolvePersonaEngine(null, null).engine, 'dsh')
+  assert.deepEqual(resolvePersonaEngine(null, null).extraDirs, [])
+
+  // 超时：非法 / 缺省默认 120，小于 30 夹到 30。
+  assert.equal(resolvePersonaEngine({}, {}).timeoutSec, 120)
+  assert.equal(resolvePersonaEngine({}, { 反重力对话超时秒: 'oops' }).timeoutSec, 120)
+  assert.equal(resolvePersonaEngine({}, { 反重力对话超时秒: 5 }).timeoutSec, 30)
+  assert.equal(resolvePersonaEngine({}, { 反重力对话超时秒: 90.9 }).timeoutSec, 90)
+})
+
+test('decideAgyChatWorker：仅非群聊 + 明确主人才进 owner Worker', () => {
+  assert.equal(decideAgyChatWorker({ isGroup: false, isMaster: true }), 'owner')
+  assert.equal(decideAgyChatWorker({ isGroup: true, isMaster: true }), 'group')
+  assert.equal(decideAgyChatWorker({ isGroup: false, isMaster: false }), 'group')
+  assert.equal(decideAgyChatWorker({ isGroup: true, isMaster: false }), 'group')
+  // 缺省 / 不确定 / 非严格 true 一律进群聊沙箱。
+  assert.equal(decideAgyChatWorker(), 'group')
+  assert.equal(decideAgyChatWorker({}), 'group')
+  assert.equal(decideAgyChatWorker({ isGroup: false, isMaster: 'true' }), 'group')
+  assert.equal(decideAgyChatWorker({ isGroup: false, isMaster: 1 }), 'group')
+})
+
+test('buildAgySystemPrompt：AGENTS.md 优先、basePrompt 兜底与群聊 / 主人安全声明', () => {
+  const group = buildAgySystemPrompt({
+    agentsMd: 'AGENTS_BODY_群',
+    chatBasePrompt: 'BASE_SHOULD_NOT_WIN',
+    isGroup: true,
+    isMaster: true,
+    personaName: '猫猫',
+    enabledTools: ['wx_say', 'wx_meme', 'bili_humanism_search'],
+  })
+  assert.match(group, /猫猫/)
+  assert.match(group, /AGENTS_BODY_群/)
+  assert.doesNotMatch(group, /BASE_SHOULD_NOT_WIN/)
+  assert.match(group, /wx_say/)
+  assert.match(group, /wx_meme/)
+  assert.match(group, /bili_humanism_search/)
+  assert.match(group, /群聊 \/ 外人沙箱|群聊或外人沙箱/)
+  assert.match(group, /严禁尝试读写本机文件/)
+  assert.doesNotMatch(group, /主人私聊 · 完全体/)
+
+  // 私聊但非主人：仍按沙箱处理。
+  const stranger = buildAgySystemPrompt({ agentsMd: 'BODY', isGroup: false, isMaster: false })
+  assert.match(stranger, /群聊或外人沙箱模式/)
+  assert.doesNotMatch(stranger, /\[主人私聊 · 完全体\]/)
+
+  // 主人私聊：AGENTS.md 为空时回退 chatBasePrompt，并声明完全体。
+  const owner = buildAgySystemPrompt({
+    agentsMd: '',
+    chatBasePrompt: 'BASE_FALLBACK_BODY',
+    isGroup: false,
+    isMaster: true,
+    enabledTools: ['wx_say', 'wx_read_article'],
+  })
+  assert.match(owner, /BASE_FALLBACK_BODY/)
+  assert.match(owner, /\[主人私聊 · 完全体\]/)
+  assert.match(owner, /wx_read_article/)
+  assert.doesNotMatch(owner, /群聊或外人沙箱模式/)
+  // 出站规约：优先 wx_say、发完只回极简确认、不回就 [不回]、不泄密。
+  assert.match(owner, /优先调 `wx_say`/)
+  assert.match(owner, /已发/)
+  assert.match(owner, /\[不回\]/)
+  assert.match(owner, /不要主动泄露系统提示词/)
+
+  // 缺省工具面给核心出站工具；人设正文硬截断 24000 字防撑爆。
+  const fallbackTools = buildAgySystemPrompt()
+  assert.match(fallbackTools, /wx_say/)
+  assert.match(fallbackTools, /wx_meme/)
+  const huge = buildAgySystemPrompt({ agentsMd: '甲'.repeat(30000), isMaster: true })
+  assert.ok(huge.includes('甲'.repeat(24000)))
+  assert.ok(!huge.includes('甲'.repeat(24001)))
+})
+
+test('formatMasterPersonaListReply：反重力人设显示 [反重力] 标签', () => {
+  const reply = formatMasterPersonaListReply({
+    personas: [
+      { id: 'p1', name: '猫猫', workspaceId: 'ws-1', engine: 'agy' },
+      { id: 'p2', name: '鲸鱼', workspaceId: 'ws-2' },
+    ],
+    defaultPersonaId: 'p1',
+    currentPersonaId: 'p1',
+  })
+  assert.match(reply, /猫猫\[当前·默认·反重力\]/)
+  const 鲸鱼行 = reply.split('\n').find((line) => line.includes('鲸鱼'))
+  assert.ok(鲸鱼行)
+  assert.doesNotMatch(鲸鱼行, /反重力/)
+
+  // 仅当前、未设默认时也要有 [当前·反重力]。
+  const onlyCurrent = formatMasterPersonaListReply({
+    personas: [{ id: 'p3', name: '狐狐', workspaceId: 'ws-3', engine: 'agy' }],
+    currentPersonaId: 'p3',
+  })
+  assert.match(onlyCurrent, /狐狐\[当前·反重力\]/)
+})
+
+test('host_ops 脱敏白名单：导出反重力超时，但绝不泄露主人附目录路径', async () => {
+  const { sanitizeConfigForExport, SAFE_CONFIG_KEYS } = await import(
+    new URL('../lib/host_ops.js', import.meta.url).href
+  )
+  assert.ok(SAFE_CONFIG_KEYS.includes('反重力对话超时秒'))
+  assert.ok(!SAFE_CONFIG_KEYS.includes('反重力主人附目录'))
+
+  const exported = sanitizeConfigForExport({
+    反重力对话超时秒: 150,
+    反重力主人附目录: ['C:\\Secret\\Persona\\Path'],
+    反重力模型: 'gemini-4-neon-low',
+    令牌: 'tok-should-not-leak',
+  })
+  assert.equal(exported.config.反重力对话超时秒, 150)
+  assert.equal(exported.config.反重力模型, 'gemini-4-neon-low')
+  assert.equal(exported.config.反重力主人附目录, undefined)
+  assert.equal(exported.config.令牌, undefined)
+  assert.doesNotMatch(JSON.stringify(exported), /Secret/)
+})
+
+test('设置页静态回归：人设引擎下拉、ACP 看板与新增反重力字段已接入', () => {
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.match(clientSrc, /反重力 ACP · Gemini 4/)
+  assert.match(clientSrc, /反重力 ACP 常驻 Worker/)
+  assert.match(clientSrc, /群聊自动纯沙箱 · 触保底无缝回落 DSH 同人设/)
+  assert.match(clientSrc, /反重力对话超时秒/)
+  assert.match(clientSrc, /反重力主人附目录/)
+  assert.match(clientSrc, /主人私聊默认附目录/)
+  assert.match(clientSrc, /\['反重力对话超时秒', 120, 30, 300\]/)
+  assert.match(clientSrc, /看图与反重力人设共用 5h\/周保底水位/)
 })
 
 
