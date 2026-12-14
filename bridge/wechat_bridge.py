@@ -43,7 +43,8 @@ import urllib.request
 # 放进 sys.path —— 不自己加的话 `import wx_batch` 会 ModuleNotFoundError（14:27 踩过，
 # 桥接起来一秒就退 code=1）。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from wx_batch import (plan_packages, batch_text, hint_for, strip_silence, image_paths_for,
+from wx_batch import (plan_packages, batch_text, hint_for, detect_account_mention,
+                     strip_silence, image_paths_for,
                      clean_text, translate_at_names, parse_room_ext, build_name_map,
                      merge_room_names, prune_room_names, name_map_from_table, at_names,
                      resolve_takeover, batch_pacing, backoff_after, backoff_label,
@@ -4746,6 +4747,19 @@ def main():
         except Exception as e:
             log("首轮前情兜底失败（不影响收取）：%r" % (e,))
             return ""
+    def _本机账号信息():
+        """返回 (本机微信昵称, 可用于判断 @ 的本机账号名列表)。"""
+        try:
+            info = db.get_self_info() or {}
+        except Exception:
+            info = {}
+        self_nick = str(info.get("nick_name") or info.get("remark") or "").strip()
+        account_names = [
+            x for x in (info.get("nick_name"), info.get("remark"))
+            if str(x or "").strip()
+        ]
+        return self_nick, account_names
+
     def 本机自称():
         """当前生效的触发词 + 本机微信资料里的昵称/备注，全部安全去重。"""
         info = {}
@@ -5649,7 +5663,7 @@ def main():
             CFG.get("批过期秒") or 120,   # 攒了两分钟还没人接着说，丢掉别回
         )
 
-    def _入批(chat, username, 谁, 谁id, 文, at_me, ct, 图片待下, msg, raw, 引用图="", 图片类型="", 引用图类型="", 额外图列表=None):
+    def _入批(chat, username, 谁, 谁id, 文, at_me, ct, 图片待下, msg, raw, 引用图="", 图片类型="", 引用图类型="", 额外图列表=None, account_at=False):
         图 = []
         表情引用 = []
         if 图片待下:
@@ -5700,6 +5714,7 @@ def main():
             # 混合批把整批的图塞进主人包，群友甲的表情包就被当成主人发的（20:03 踩到）。
             b["rows"].append({
                 "t": ct or now, "谁": 谁, "文": 文, "at": at_me,
+                "account_at": bool(account_at),
                 "sid": 谁id, "图": 图, "图型": 图片类型 if 图 else "",
                 "表情引用": 表情引用,
                 **({"缩略待升级": 缩略待升级} if 图片待下 and 缩略待升级 else {}),
@@ -6009,7 +6024,7 @@ def main():
                             log("主人包没送进去，外人那包也不发：%s" % chat)
                             break
                         pkg_rows = pk["rows"]
-                        _hint = hint_for(pk, mixed)
+                        _hint = hint_for(pk, mixed, self_nick=_本机账号信息()[0])
                         if pp_tag.get("wrapup") and not pk.get("owner"):
                             _wrap_tip = "（已和群里 AI/同一人连续互聊多轮：觉得该收了就自然收尾或回 [不回]；正吵在兴头上还想接话，就在回复末尾附 [继续聊]（系统会自动剥离不发出），本轮不熄火。）"
                             _hint = (_hint + " " + _wrap_tip).strip() if _hint else _wrap_tip
@@ -6047,6 +6062,7 @@ def main():
                             "senderId": 最后["sid"],
                             "batchSenders": batch_senders,
                             "atMe": pk["at_me"],
+                            "selfNick": _本机账号信息()[0],
                             "startupGapContext": _gap_context_for_receive(
                                 b.get("id") or "", chat, True, True),
                             # 2026-11-30：宿主用这个 id 把「[不回] / 实际发言」反馈回来，
@@ -6380,6 +6396,14 @@ def main():
 
             # 群里：点名 / 主人说话 / 活跃群 才进 DSH（不然每个群都在刷屏）
             at_me = at_me_事件
+            self_nick, account_names = _本机账号信息()
+            account_at_me = bool(
+                (系统事件 and 系统事件.get("kind") == "pat" and at_me_事件)
+                or detect_account_mention(content, account_names)
+                or detect_account_mention(raw, account_names)
+            )
+            if account_at_me and not 是主人换房令:
+                at_me = True
             if is_group and not 是主人换房令:
                 # 拍一拍以解析结果为准；自己拍别人时正文可能出现自称，不能再按别名二次命中
                 if not (系统事件 and 系统事件.get("kind") == "pat"):
@@ -6395,7 +6419,7 @@ def main():
                 if chat in (CFG.get("批量群") or []):
                     _入批(chat, username, nickname or "群友", sender, content, at_me,
                           create_time, 图片待下, msg, raw, 引用图路径, 图片类型,
-                          引用图类型, 额外图列表=附图列表)
+                          引用图类型, 额外图列表=附图列表, account_at=account_at_me)
                     return
                 # 不再要求「点名 / 主人 / 活跃群」才进来：群里任何消息都进，
                 # 由模型自己决定插不插话。下面频率闸兜着，不会每条都回。
@@ -6412,11 +6436,15 @@ def main():
                         log("群消息过期（%.0f 秒前的），不回：%s" % (龄, chat))
                         return
                 prefix = group_context(username, chat, CFG["群上下文条数"])
-                hint = (
-                    "（这条点名了你，必须回。）"
-                    if at_me
-                    else "（没点你名：想插话就自然接话，短说或连发几句都行，别写长篇大论；不想接就只回 [不回]。）"
-                )
+                if at_me and account_at_me and self_nick:
+                    hint = (
+                        "（有人点你名了：对方直接 @了／拍了拍当前微信号「%s」，"
+                        "是在叫此刻值班的你，必须回，别当成在喊别人。）" % self_nick
+                    )
+                elif at_me:
+                    hint = "（这条点名了你，必须回。）"
+                else:
+                    hint = "（没点你名：想插话就自然接话，短说或连发几句都行，别写长篇大论；不想接就只回 [不回]。）"
                 content = (prefix or "") + hint + content
 
             # 图片 / 表情包：统一落盘传路径交给宿主（vision.js + DSH 账号通道）看图
@@ -6463,6 +6491,7 @@ def main():
                 "sender": nickname or ("群里的人" if is_group else "对方"),
                 "senderId": sender,
                 "atMe": True if not is_group else at_me,
+                "selfNick": _本机账号信息()[0],
                 "startupGapContext": _gap_context_for_receive(
                     username, chat, is_group, chat in (CFG.get("批量群") or [])),
                 "图片": 图片路径,

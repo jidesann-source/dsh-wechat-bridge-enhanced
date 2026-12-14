@@ -414,9 +414,33 @@ def batch_text(chat, rows, hint):
     return "（「%s」刚才在聊：\n%s\n）\n%s" % (chat, "\n".join(lines), hint)
 
 
-def hint_for(pkg, mixed):
+def detect_account_mention(text, account_names=None, pat_at_me=False):
+    """判断文本是否直接点名/拍到了当前本机微信号（昵称或备注名）。"""
+    if pat_at_me:
+        return True
+    t = str(text or "").strip()
+    if not t:
+        return False
+    names = []
+    for name in (account_names or []):
+        s = str(name or "").strip()
+        if s and s not in names:
+            names.append(s)
+    for name in sorted(names, key=len, reverse=True):
+        if ("@" + name) in t:
+            return True
+    return False
+
+
+def hint_for(pkg, mixed, self_nick=""):
     """这一包的提示句：点名最优先，其次「混合批里的主人包」。"""
     if pkg.get("at_me"):
+        nick = str(self_nick or "").strip()
+        if pkg.get("account_at_me") and nick:
+            return (
+                "（有人点你名了：对方直接 @了／拍了拍当前微信号「%s」，"
+                "是在叫此刻值班的你，必须回，别当成在喊别人。）" % nick
+            )
         return HINT_MENTION
     if mixed and pkg.get("owner"):
         return HINT_MIXED_OWNER
@@ -435,12 +459,27 @@ def plan_packages(rows, is_master):
         return []
     owner, other = split_by_owner(rows, is_master)
     if not owner:
-        return [{"rows": other, "owner": False, "at_me": any(r.get("at") for r in other)}]
+        return [{
+            "rows": other, "owner": False,
+            "at_me": any(r.get("at") for r in other),
+            "account_at_me": any(bool(r.get("account_at")) for r in other),
+        }]
     if not other:
-        return [{"rows": owner, "owner": True, "at_me": any(r.get("at") for r in owner)}]
-    pkgs = [{"rows": owner, "owner": True, "at_me": any(r.get("at") for r in owner)}]
+        return [{
+            "rows": owner, "owner": True,
+            "at_me": any(r.get("at") for r in owner),
+            "account_at_me": any(bool(r.get("account_at")) for r in owner),
+        }]
+    pkgs = [{
+        "rows": owner, "owner": True,
+        "at_me": any(r.get("at") for r in owner),
+        "account_at_me": any(bool(r.get("account_at")) for r in owner),
+    }]
     if any(r.get("at") for r in other):
-        pkgs.append({"rows": other, "owner": False, "at_me": True})
+        pkgs.append({
+            "rows": other, "owner": False, "at_me": True,
+            "account_at_me": any(bool(r.get("account_at")) for r in other),
+        })
     return pkgs
 
 

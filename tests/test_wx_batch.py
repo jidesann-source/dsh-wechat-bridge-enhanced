@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BRIDGE = os.path.abspath(os.path.join(HERE, "..", "bridge"))
 sys.path.insert(0, BRIDGE)
 
-from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user, is_placeholder_chat_title, pick_chat_title, resolve_mention_aliases, build_self_names  # noqa: E402
+from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user, is_placeholder_chat_title, pick_chat_title, resolve_mention_aliases, build_self_names, detect_account_mention  # noqa: E402
 from wx_batch import (is_master_persona_command, normalize_chat_mention_map, resolve_chat_mention_aliases)  # noqa: E402
 from wx_batch import (load_bridge_cursor, save_bridge_cursor, summarize_db_row_for_context,  # noqa: E402
                       format_startup_gap_context, diary_tail_has_entry)
@@ -181,6 +181,38 @@ def test_hint_plain_allows_several_messages():
     assert "最多一句" not in HINT_PLAIN
     assert "短说或连发几句" in HINT_PLAIN
     assert "不写长篇大论" in HINT_PLAIN
+
+
+def test_detect_account_mention_variants():
+    assert detect_account_mention("@鱼干拌白饭 在吗", ["鱼干拌白饭", "鱼干"]) is True
+    assert detect_account_mention("  @鱼干拌白饭你好  ", ["鱼干拌白饭"]) is True
+    assert detect_account_mention("随便说句话", ["鱼干拌白饭"], pat_at_me=True) is True
+    assert detect_account_mention("@鱼干拌白饭", []) is False
+    assert detect_account_mention("普通消息", ["鱼干拌白饭"]) is False
+    assert detect_account_mention("@鱼干拌白饭", ["", "  "]) is False
+    assert detect_account_mention("普通消息", [""], pat_at_me=False) is False
+
+
+def test_plan_packages_and_hint_for_account_mention():
+    nick = "鱼干拌白饭"
+    account_row = dict(ROW_CAT, 文="@鱼干拌白饭 你说呢", at=True, account_at=True)
+    pk = plan_packages([ROW_MASTER, account_row], is_master)
+    assert len(pk) == 2
+    assert pk[1]["at_me"] is True and pk[1]["account_at_me"] is True
+    assert pk[0]["account_at_me"] is False
+    hint = hint_for(pk[1], True, self_nick=nick)
+    assert hint.startswith("（有人点你名了")
+    assert "鱼干拌白饭" in hint
+    # 旧 row 不含 account_at 时向后兼容为 False
+    old_pk = plan_packages([ROW_CAT_AT], is_master)
+    assert old_pk[0]["account_at_me"] is False
+    # 普通点名走旧提示
+    plain_pk = {"rows": [ROW_CAT_AT], "owner": False, "at_me": True, "account_at_me": False}
+    assert hint_for(plain_pk, True, self_nick=nick) == "（有人点你名了，必须回。）"
+    # 二参数兼容，且账号点名但没传 self_nick 时回落旧提示
+    assert hint_for(plain_pk, True) == "（有人点你名了，必须回。）"
+    account_pk = {"rows": [account_row], "owner": False, "at_me": True, "account_at_me": True}
+    assert hint_for(account_pk, True) == "（有人点你名了，必须回。）"
 
 
 def test_silence_only_marker():

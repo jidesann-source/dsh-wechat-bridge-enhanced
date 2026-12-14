@@ -5613,6 +5613,24 @@ test('buildAgySystemPrompt：AGENTS.md 优先、basePrompt 兜底与群聊 / 主
   assert.ok(!huge.includes('甲'.repeat(24001)))
 })
 
+test('buildAgySystemPrompt：传 selfWechatName 时追加共用微信号说明，不传保持原样', () => {
+  const withNick = buildAgySystemPrompt({
+    agentsMd: 'BODY',
+    isGroup: true,
+    isMaster: false,
+    selfWechatName: '鱼干拌白饭',
+  })
+  assert.match(withNick, /当前共用微信号对外昵称为「鱼干拌白饭」/)
+  assert.match(withNick, /群里 @鱼干拌白饭 或拍一拍「鱼干拌白饭」都是在叫此刻在线的你/)
+  const withoutNick = buildAgySystemPrompt({
+    agentsMd: 'BODY',
+    isGroup: true,
+    isMaster: false,
+  })
+  assert.doesNotMatch(withoutNick, /当前共用微信号对外昵称/)
+  assert.doesNotMatch(withoutNick, /鱼干拌白饭/)
+})
+
 test('formatMasterPersonaListReply：反重力人设显示 [反重力] 标签', () => {
   const reply = formatMasterPersonaListReply({
     personas: [
