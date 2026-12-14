@@ -36,6 +36,7 @@ const {
   isStickerPathAllowed,
   buildStickerLearnMeta,
   inferMemeTagFromText,
+  parseRefinedStickerMeta,
   sanitizeMemeText,
   shouldAllowStickerLearn,
   parseMultiImageDescriptions,
@@ -5988,6 +5989,13 @@ test('refineStolenCaption / inferMemeTagFromText：剥除无字废话前缀并�
   assert.equal(inferMemeTagFromText('被绑电脑前崩溃大哭'), 'sad')
   assert.equal(buildStickerLearnMeta({ caption: '橘猫在爆炸现场回头呆住' }).tag, 'surprised')
   assert.equal(buildStickerLearnMeta({ caption: '小猫大笑', tag: 'custom-tag' }).tag, 'custom-tag')
+
+  const parsed = parseRefinedStickerMeta('```json\n{"tag":"surprised","caption":"粉毛呆滞流口水","keywords":"震惊 呆滞 流口水"}\n```')
+  assert.deepEqual(parsed, { tag: 'surprised', caption: '粉毛呆滞流口水', keywords: '震惊 呆滞 流口水' })
+  const invalidTag = parseRefinedStickerMeta('{"tag":"bad_unknown","caption":"被绑电脑前崩溃大哭","keywords":""}', { fallbackTag: 'wechat' })
+  assert.equal(invalidTag.tag, 'sad')
+  assert.equal(invalidTag.caption, '被绑电脑前崩溃大哭')
+  assert.equal(parseRefinedStickerMeta('not json'), null)
 })
 
 
