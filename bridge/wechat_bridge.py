@@ -4858,9 +4858,18 @@ def main():
             if wait_retry and (not p or "_thumb" in os.path.basename(p)):
                 time.sleep(1.5)
                 p2 = _取一次()
-                if p2 and "_thumb" not in os.path.basename(p2):
-                    log("图片重试后拿到非缩略图档：%s" % os.path.basename(p2))
+                if p2 and (not p or "_thumb" not in os.path.basename(p2)):
+                    if "_thumb" not in os.path.basename(p2):
+                        log("图片重试后拿到非缩略图档：%s" % os.path.basename(p2))
+                    else:
+                        log("图片重试后拿到缩略图档：%s" % os.path.basename(p2))
                     p = p2
+                if not p:
+                    time.sleep(1.5)
+                    p3 = _取一次()
+                    if p3:
+                        log("图片二次重试落盘：%s" % os.path.basename(p3))
+                        p = p3
             if p and os.path.isfile(p) and os.path.getsize(p) > 0:
                 # 微信 4.x 普通图片很多是 wxgf（HEVC）容器，wechatauto 只解首帧。
                 # 实测本机 99 张 ffmpeg 转出的 jpg 里 24 张是纯白（首帧/透明层丢失），
@@ -5439,7 +5448,7 @@ def main():
             if p:
                 图 = [p]
                 if 图片待下 == "图片" and "_thumb" in os.path.basename(p):
-                    缩略待升级 = {"msg": msg, "username": username, "thumb": p}
+                    缩略待升级 = {"msg": msg, "username": username, "thumb": p, "kind": 图片类型 or "图片"}
                 if 图片待下 == "表情包":
                     ref = _表情引用条目(p, raw, kind="sticker")
                     if ref:
@@ -5450,6 +5459,10 @@ def main():
                     if ref:
                         表情引用.append(ref)
                         文 = append_sticker_ref(文, ref["handle"])
+            elif 图片待下 == "图片":
+                # 微信图片落盘慢于入库时，记下待补捞信息，攒批出池前再尝试捞一次原图/缩略图。
+                缩略待升级 = {"msg": msg, "username": username, "thumb": "", "kind": 图片类型 or "图片"}
+                log("图片入批时未就绪，已登记出池前补捞（%s）" % chat)
         for _ep in (额外图列表 or []):
             if _ep and _ep not in 图:
                 图.append(_ep)
@@ -5733,6 +5746,46 @@ def main():
                                 批点名.add(batchId)
                     # 每批都打：命中档位、退避状态、生效的最短/静默/最长秒数
                     log("批量节奏（%s）：%s" % (chat, pacing_summary(节奏)))
+                    # 出池前统一再捞一次入批时未就绪或只有缩略图的普通图片（放在 plan_packages / batch_text 之前）。
+                    for _pr in rows:
+                        _up = _pr.get("缩略待升级")
+                        if not (isinstance(_up, dict) and _up.get("msg") and _up.get("username")):
+                            continue
+                        try:
+                            _p_hd = _保存图片(_up["msg"], _up["username"], wait_retry=False)
+                        except Exception:
+                            _p_hd = None
+                        if not _p_hd:
+                            continue
+                        _old_t = str(_up.get("thumb") or "")
+                        _is_thumb = "_thumb" in os.path.basename(_p_hd)
+                        if not _old_t:
+                            _cur_imgs = list(_pr.get("图") or [])
+                            if _p_hd not in _cur_imgs:
+                                _cur_imgs.insert(0, _p_hd)
+                            _pr["图"] = _cur_imgs
+                            if not _pr.get("图型"):
+                                _pr["图型"] = str(_up.get("kind") or "图片")
+                            if CFG.get("静态梗图可偷", True) and is_static_meme_candidate(_p_hd):
+                                ref = _表情引用条目(_p_hd, _up["msg"].get("content") or "", kind="image")
+                                if ref:
+                                    _refs = list(_pr.get("表情引用") or [])
+                                    if not any(isinstance(_x, dict) and _x.get("handle") == ref["handle"] for _x in _refs):
+                                        _refs.append(ref)
+                                    _pr["表情引用"] = _refs
+                                    _pr["文"] = append_sticker_ref(_pr.get("文") or "", ref["handle"])
+                            if not _is_thumb:
+                                _pr.pop("缩略待升级", None)
+                                log("图片出池前补捞成功：%s" % os.path.basename(_p_hd))
+                            else:
+                                log("图片出池前补捞到缩略图：%s" % os.path.basename(_p_hd))
+                        elif not _is_thumb:
+                            _pr["图"] = [(_p_hd if _x == _old_t else _x) for _x in (_pr.get("图") or [])]
+                            for _ref in (_pr.get("表情引用") or []):
+                                if isinstance(_ref, dict) and _ref.get("path") == _old_t:
+                                    _ref["path"] = _p_hd
+                            _pr.pop("缩略待升级", None)
+                            log("图片出池前已升级为高清图：%s" % os.path.basename(_p_hd))
                     pkgs = plan_packages(rows, is_master)
                     if not pkgs:
                         continue
@@ -5763,21 +5816,6 @@ def main():
                             if any(_优先 in _t for _t in _图型列表):
                                 _批图型 = _优先
                                 break
-                        for _pr in pkg_rows:
-                            _up = _pr.get("缩略待升级")
-                            if isinstance(_up, dict) and _up.get("msg") and _up.get("username"):
-                                try:
-                                    _p_hd = _保存图片(_up["msg"], _up["username"], wait_retry=False)
-                                except Exception:
-                                    _p_hd = None
-                                if _p_hd and "_thumb" not in os.path.basename(_p_hd):
-                                    _old_t = _up.get("thumb")
-                                    _pr["图"] = [(_p_hd if _x == _old_t else _x) for _x in (_pr.get("图") or [])]
-                                    for _ref in (_pr.get("表情引用") or []):
-                                        if isinstance(_ref, dict) and _ref.get("path") == _old_t:
-                                            _ref["path"] = _p_hd
-                                    _pr.pop("缩略待升级", None)
-                                    log("图片出池前已升级为高清图：%s" % os.path.basename(_p_hd))
                         _批表情引用 = []
                         for _pr in pkg_rows:
                             for _ref in (_pr.get("表情引用") or []):
