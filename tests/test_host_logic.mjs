@@ -27,6 +27,9 @@ const {
   dedupeMemeCatalogEntries,
   searchMemeCatalog,
   filterEnabledMemes,
+  collectAllReferencedMemePackIds,
+  filterMemesForPersona,
+  filterStolenItemsForPersona,
   extractStickerRefs,
   normalizeStickerHandle,
   buildStickerRefHint,
@@ -43,6 +46,7 @@ const {
   upsertStolenSticker,
   bumpStolenUseCount,
   removeStolenSticker,
+  resolveStolenMemeUrl,
   summarizeStolenStickers,
   pickMemeNudgeCandidates,
   buildMemeNudgeHint,
@@ -5553,6 +5557,424 @@ test('设置页静态回归：人设引擎下拉、ACP 看板与新增反重力�
   assert.match(clientSrc, /主人私聊默认附目录/)
   assert.match(clientSrc, /\['反重力对话超时秒', 120, 30, 300\]/)
   assert.match(clientSrc, /看图与反重力人设共用 5h\/周保底水位/)
+})
+
+// ---------- 方案 B：不同人设表情包分开 + 偷图归属隔离 ----------
+
+test('normalizePersonaList：解析 memePackIds（数组 / 逗号换行串）与 stealPreference', () => {
+  const list = normalizePersonaList([
+    {
+      id: 'p1',
+      name: '基米奈',
+      workspaceId: 'ws-1',
+      表情包图库: ['cat-pack', 'cat-pack', '  ', 'meme-user'],
+      偷图偏好: '  只偷猫猫、沙雕、吐槽梗图  ',
+    },
+    {
+      id: 'p2',
+      name: '小鲸鱼',
+      workspaceId: 'ws-2',
+      memePackIds: 'whale-pack, fish-pack\nwhale-pack',
+      stealPreference: '只偷' + '鱼'.repeat(100),
+    },
+    {
+      id: 'p3',
+      name: '大肥鱼',
+      workspaceId: 'ws-3',
+      memePackIds: Array.from({ length: 30 }, (_, i) => `pack-${i}`),
+    },
+  ])
+  assert.equal(list.length, 3)
+  assert.deepEqual(list[0].memePackIds, ['cat-pack', 'meme-user'])
+  assert.equal(list[0].stealPreference, '只偷猫猫、沙雕、吐槽梗图')
+  assert.deepEqual(list[1].memePackIds, ['whale-pack', 'fish-pack'])
+  assert.equal(list[1].stealPreference.length, 80)
+  assert.equal(list[2].memePackIds.length, 24)
+  assert.deepEqual(list[2].stealPreference, '')
+  // 原有字段全部保留
+  for (const key of ['id', 'name', 'aliases', 'mentionWords', 'workspaceId', 'note', 'engine', 'agyModel', 'agyExtraDirs']) {
+    assert.ok(Object.prototype.hasOwnProperty.call(list[0], key), `缺少字段 ${key}`)
+  }
+})
+
+test('collectAllReferencedMemePackIds：全局空返回 null，否则并上所有人设专属包', () => {
+  assert.equal(collectAllReferencedMemePackIds(null, [{ memePackIds: ['a'] }]), null)
+  assert.equal(collectAllReferencedMemePackIds([], [{ memePackIds: ['a'] }]), null)
+  const merged = collectAllReferencedMemePackIds(
+    ['global-a', 'global-b'],
+    [{ memePackIds: ['global-b', 'p1-pack'] }, { memePackIds: ['p2-pack'] }],
+  )
+  assert.deepEqual(merged, ['global-a', 'global-b', 'p1-pack', 'p2-pack'])
+})
+
+test('filterMemesForPersona：人设专属包隔离、空配置回退全局、跨包同图保留各自 caption、偷图按归属隔离', () => {
+  const raw = [
+    { packId: 'pack-a', path: 'pack-a/cat.png', caption: '猫猫A', hash: 'same-hash', keywords: '猫' },
+    { packId: 'pack-b', path: 'pack-b/cat.png', caption: '鲸鱼B', hash: 'same-hash', keywords: '鱼' },
+    { packId: 'pack-a', path: 'pack-a/only-a.png', caption: 'A独有', hash: 'hash-a' },
+    { packId: 'pack-b', path: 'pack-b/only-b.png', caption: 'B独有', hash: 'hash-b' },
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/manual.png', url: '/dsh-memes/dsh-meme-user/manual.png', caption: '主人手传', hash: 'hash-manual' },
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/stolen1.png', url: '/dsh-memes/dsh-meme-user/stolen1.png', caption: 'P1偷的', hash: 'hash-s1' },
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/stolen2.png', url: '/dsh-memes/dsh-meme-user/stolen2.png', caption: 'P2偷的', hash: 'hash-s2' },
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/both.png', url: '/dsh-memes/dsh-meme-user/both.png', caption: '共有', hash: 'hash-both' },
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/legacy.png', url: '/dsh-memes/dsh-meme-user/legacy.png', caption: '历史无归属', hash: 'hash-legacy' },
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/url-stolen.png', url: '/dsh-memes/dsh-meme-user/url-stolen.png', caption: 'URL命中', hash: 'hash-url' },
+  ]
+  const stolenItems = [
+    { md5: 's1', memePath: 'dsh-meme-user/stolen1.png', relPath: 'stolen1.png', personaId: 'p1', personaIds: ['p1'], caption: 'P1偷的' },
+    { md5: 's2', memePath: 'dsh-meme-user/stolen2.png', relPath: 'stolen2.png', personaIds: ['p2'], caption: 'P2偷的' },
+    { md5: 'both', memePath: 'dsh-meme-user/both.png', relPath: 'both.png', personaId: 'p1', personaIds: ['p1', 'p2'], caption: '共有' },
+    { md5: 'legacy', memePath: 'dsh-meme-user/legacy.png', relPath: 'legacy.png', personaId: '', personaIds: [], caption: '历史无归属' },
+    { md5: 'url', url: '/dsh-memes/dsh-meme-user/url-stolen.png', personaId: 'p1', personaIds: ['p1'], caption: 'URL命中' },
+  ]
+  const p1 = { id: 'p1', name: '基米奈', memePackIds: ['pack-a', 'dsh-meme-user'] }
+  const p2 = { id: 'p2', name: '小鲸鱼', memePackIds: ['pack-b', 'dsh-meme-user'] }
+  const pEmpty = { id: 'p3', name: '默认者', memePackIds: [] }
+
+  const p1Cat = filterMemesForPersona(raw, {
+    persona: p1,
+    defaultPersonaId: 'p1',
+    globalEnabledPackIds: ['pack-a'],
+    stolenItems,
+  })
+  const p1Caps = p1Cat.map((x) => x.caption)
+  assert.ok(p1Caps.includes('猫猫A'))
+  assert.ok(!p1Caps.includes('鲸鱼B'))
+  assert.ok(p1Caps.includes('A独有'))
+  assert.ok(!p1Caps.includes('B独有'))
+  assert.ok(p1Caps.includes('主人手传'))
+  assert.ok(p1Caps.includes('P1偷的'))
+  assert.ok(!p1Caps.includes('P2偷的'))
+  assert.ok(p1Caps.includes('共有'))
+  assert.ok(p1Caps.includes('历史无归属'))
+  assert.ok(p1Caps.includes('URL命中'))
+  const p1Merged = p1Cat.find((x) => x.hash === 'same-hash')
+  assert.equal(p1Merged.caption, '猫猫A')
+
+  const p2Cat = filterMemesForPersona(raw, {
+    persona: p2,
+    defaultPersonaId: 'p1',
+    globalEnabledPackIds: ['pack-a'],
+    stolenItems,
+  })
+  const p2Caps = p2Cat.map((x) => x.caption)
+  assert.ok(p2Caps.includes('鲸鱼B'))
+  assert.ok(!p2Caps.includes('猫猫A'))
+  assert.ok(p2Caps.includes('B独有'))
+  assert.ok(!p2Caps.includes('A独有'))
+  assert.ok(p2Caps.includes('主人手传'))
+  assert.ok(!p2Caps.includes('P1偷的'))
+  assert.ok(p2Caps.includes('P2偷的'))
+  assert.ok(p2Caps.includes('共有'))
+  assert.ok(!p2Caps.includes('历史无归属'))
+  assert.ok(!p2Caps.includes('URL命中'))
+  const p2Merged = p2Cat.find((x) => x.hash === 'same-hash')
+  assert.equal(p2Merged.caption, '鲸鱼B')
+
+  // 空 memePackIds 回退全局 enabledPacks
+  const emptyCat = filterMemesForPersona(raw, {
+    persona: pEmpty,
+    defaultPersonaId: 'p1',
+    globalEnabledPackIds: ['pack-a'],
+    stolenItems,
+  })
+  const emptyCaps = emptyCat.map((x) => x.caption)
+  assert.ok(emptyCaps.includes('猫猫A'))
+  assert.ok(!emptyCaps.includes('鲸鱼B'))
+  assert.ok(!emptyCaps.includes('P1偷的'))
+  assert.ok(!emptyCaps.includes('主人手传'))
+
+  // 关闭偷图隔离后所有人设可见全部 dsh-meme-user
+  const sharedCat = filterMemesForPersona(raw, {
+    persona: p2,
+    defaultPersonaId: 'p1',
+    globalEnabledPackIds: ['pack-a'],
+    stolenItems,
+    isolateStolen: false,
+  })
+  assert.ok(sharedCat.some((x) => x.caption === 'P1偷的'))
+  assert.ok(sharedCat.some((x) => x.caption === 'P2偷的'))
+})
+
+test('upsertStolenSticker / normalizeStolenStickerStore：多 personaIds 合并去重并向后兼容旧数据', () => {
+  const md5A = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4'
+  const md5B = 'b1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4'
+  const md5C = 'c1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4'
+  const md5D = 'd1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4'
+  const normalized = normalizeStolenStickerStore({
+    items: [
+      { md5: md5A, relPath: 'a.png', personaId: 'p1', personaName: '  基米奈  ' },
+      { md5: md5B, relPath: 'b.png', personaIds: ['p1', 'P1', 'p2', ''] },
+      { md5: md5C, relPath: 'c.png' },
+    ],
+  })
+  assert.equal(normalized.items.find((x) => x.md5 === md5A).personaId, 'p1')
+  assert.deepEqual(normalized.items.find((x) => x.md5 === md5A).personaIds, ['p1'])
+  assert.equal(normalized.items.find((x) => x.md5 === md5A).personaName, '基米奈')
+  const b = normalized.items.find((x) => x.md5 === md5B)
+  assert.equal(b.personaId, '')
+  assert.deepEqual(b.personaIds, ['p1', 'p2'])
+  const c = normalized.items.find((x) => x.md5 === md5C)
+  assert.equal(c.personaId, '')
+  assert.deepEqual(c.personaIds, [])
+  assert.equal(c.personaName, '')
+
+  let store = normalizeStolenStickerStore(null)
+  store = upsertStolenSticker(store, {
+    md5: md5D,
+    relPath: 'd.png',
+    personaId: 'p1',
+    personaName: '基米奈',
+    caption: 'P1偷的图',
+  })
+  store = upsertStolenSticker(store, {
+    md5: md5D,
+    relPath: 'd.png',
+    personaId: 'p2',
+    personaName: '小鲸鱼',
+    caption: 'P2也偷了',
+  })
+  const merged = store.items.find((x) => x.md5 === md5D)
+  assert.deepEqual(merged.personaIds, ['p1', 'p2'])
+  assert.equal(merged.personaId, 'p1')
+  assert.equal(merged.personaName, '基米奈')
+  assert.equal(store.items.filter((x) => x.md5 === md5D).length, 1)
+})
+
+test('filterStolenItemsForPersona 与 pickMemeNudgeCandidates：轻推反杀槽位按人设隔离', () => {
+  const catalog = [
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/stolen1.png', url: '/dsh-memes/dsh-meme-user/stolen1.png', caption: 'P1猫猫偷图', hash: 'h1' },
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/stolen2.png', url: '/dsh-memes/dsh-meme-user/stolen2.png', caption: 'P2鲸鱼偷图', hash: 'h2' },
+    { packId: 'pack-a', path: 'pack-a/cat.png', url: '/dsh-memes/pack-a/cat.png', caption: '普通猫猫图', hash: 'h3' },
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/manual.png', url: '/dsh-memes/dsh-meme-user/manual.png', caption: '主人手传', hash: 'h4' },
+    { packId: 'dsh-meme-user', path: 'dsh-meme-user/legacy.png', url: '/dsh-memes/dsh-meme-user/legacy.png', caption: '历史无归属', hash: 'h5' },
+  ]
+  const stolenItems = [
+    { md5: 's1', memePath: 'dsh-meme-user/stolen1.png', relPath: 'stolen1.png', personaId: 'p1', personaIds: ['p1'], caption: 'P1猫猫偷图' },
+    { md5: 's2', memePath: 'dsh-meme-user/stolen2.png', relPath: 'stolen2.png', personaId: 'p2', personaIds: ['p2'], caption: 'P2鲸鱼偷图' },
+    { md5: 'legacy', memePath: 'dsh-meme-user/legacy.png', relPath: 'legacy.png', personaId: '', personaIds: [], caption: '历史无归属' },
+  ]
+  const p2Items = filterStolenItemsForPersona(stolenItems, {
+    personaId: 'p2',
+    defaultPersonaId: 'p1',
+    isolateStolen: true,
+  })
+  assert.deepEqual(p2Items.map((x) => x.md5), ['s2'])
+  const p1Items = filterStolenItemsForPersona(stolenItems, {
+    personaId: 'p1',
+    defaultPersonaId: 'p1',
+    isolateStolen: true,
+  })
+  assert.deepEqual(p1Items.map((x) => x.md5).sort(), ['legacy', 's1'])
+  const allItems = filterStolenItemsForPersona(stolenItems, {
+    personaId: 'p2',
+    defaultPersonaId: 'p1',
+    isolateStolen: false,
+  })
+  assert.equal(allItems.length, 3)
+
+  const p2 = { id: 'p2', name: '小鲸鱼', memePackIds: ['pack-a', 'dsh-meme-user'] }
+  const p2Catalog = filterMemesForPersona(catalog, {
+    persona: p2,
+    defaultPersonaId: 'p1',
+    globalEnabledPackIds: ['pack-a'],
+    stolenItems,
+  })
+  assert.ok(p2Catalog.some((x) => x.caption === 'P2鲸鱼偷图'))
+  assert.ok(p2Catalog.some((x) => x.caption === '主人手传'))
+  assert.ok(!p2Catalog.some((x) => x.caption === 'P1猫猫偷图'))
+  assert.ok(!p2Catalog.some((x) => x.caption === '历史无归属'))
+  const got = pickMemeNudgeCandidates('猫猫 鲸鱼', p2Catalog, {
+    limit: 3,
+    stolenSlots: 1,
+    stolenItems: p2Items,
+    preferUserPack: true,
+    rng: () => 0.99,
+  })
+  assert.ok(got.includes('P2鲸鱼偷图'))
+  assert.ok(!got.includes('P1猫猫偷图'))
+})
+
+test('buildStickerRefHint：按 stealPreference / personaName 追加仅偷喜欢表情的提示', () => {
+  const withPref = buildStickerRefHint(['a1b2c3d4'], {
+    stealEnabled: true,
+    stealPreference: '只偷猫猫、沙雕',
+    personaName: '基米奈',
+  })
+  assert.match(withPref, /（仅偷符合「只偷猫猫、沙雕」的喜欢表情）/)
+  assert.match(withPref, /wx_sticker action=send\|both\|learn handle=a1b2c3d4/)
+
+  const withName = buildStickerRefHint(['a1b2c3d4'], {
+    stealEnabled: true,
+    personaName: '小鲸鱼',
+  })
+  assert.match(withName, /（只偷符合自己人设喜欢的图）/)
+
+  const noSteal = buildStickerRefHint(['a1b2c3d4'], {
+    stealEnabled: false,
+    stealPreference: '只偷猫猫',
+    personaName: '小鲸鱼',
+  })
+  assert.doesNotMatch(noSteal, /仅偷符合|只偷符合/)
+})
+
+test('normalizePersonaList：解析校验 stealPackId 并纳入 collectAllReferencedMemePackIds', () => {
+  const list = normalizePersonaList([
+    {
+      id: 'p1',
+      name: '猫猫',
+      workspaceId: 'ws-1',
+      memePackIds: [],
+      stealPackId: 'pack-mxn2vok5',
+    },
+    {
+      id: 'p2',
+      name: '鲸鱼',
+      workspaceId: 'ws-2',
+      偷图目标包: 'bad pack!',
+    },
+    {
+      id: 'p3',
+      name: '测试',
+      workspaceId: 'ws-3',
+      stealPackId: 'x'.repeat(80),
+    },
+  ])
+  assert.equal(list[0].stealPackId, 'pack-mxn2vok5')
+  assert.equal(list[1].stealPackId, '')
+  assert.equal(list[2].stealPackId, 'x'.repeat(60))
+  assert.deepEqual(list[1].memePackIds, [])
+  const refs = collectAllReferencedMemePackIds(['dsh-meme-user'], list)
+  assert.ok(refs.includes('pack-mxn2vok5'))
+  const rawRefs = collectAllReferencedMemePackIds(['dsh-meme-user'], [
+    { id: 'raw', stealPackId: 'pack-only-steal' },
+  ])
+  assert.ok(rawRefs.includes('pack-only-steal'))
+})
+
+test('偷图轻索引多物理包共存：同 md5 不同包独立保留，同包内正常合并', () => {
+  const md5 = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+  const normalized = normalizeStolenStickerStore({
+    items: [
+      { md5, memePath: 'dsh-meme-user/memes/wechat/a.gif', relPath: 'memes/wechat/a.gif', personaId: 'p1', caption: 'P1收藏' },
+      { md5, memePath: 'pack-mxn2vok5/memes/wechat/b.gif', relPath: 'memes/wechat/b.gif', personaId: 'p2', caption: 'P2专属' },
+      { md5, relPath: 'memes/wechat/c.gif', packId: 'dsh-meme-user', personaId: 'p3', caption: '同包重复应去重' },
+    ],
+  })
+  assert.equal(normalized.items.length, 2)
+  const userRec = normalized.items.find((x) => x.packId === 'dsh-meme-user')
+  const packRec = normalized.items.find((x) => x.packId === 'pack-mxn2vok5')
+  assert.equal(userRec.memePath, 'dsh-meme-user/memes/wechat/a.gif')
+  assert.equal(packRec.memePath, 'pack-mxn2vok5/memes/wechat/b.gif')
+
+  assert.ok(findStolenByMd5(normalized, md5))
+  assert.equal(findStolenByMd5(normalized, md5, 'pack-mxn2vok5').caption, 'P2专属')
+  assert.equal(findStolenByMd5(normalized, md5, 'dsh-meme-user').caption, 'P1收藏')
+  assert.equal(findStolenByMd5(normalized, md5, 'pack-other'), null)
+
+  let store = normalizeStolenStickerStore(null)
+  store = upsertStolenSticker(store, {
+    md5,
+    packId: 'dsh-meme-user',
+    relPath: 'memes/wechat/a.gif',
+    memePath: 'dsh-meme-user/memes/wechat/a.gif',
+    personaId: 'p1',
+    caption: 'P1收藏',
+  })
+  store = upsertStolenSticker(store, {
+    md5,
+    packId: 'pack-mxn2vok5',
+    relPath: 'memes/wechat/b.gif',
+    memePath: 'pack-mxn2vok5/memes/wechat/b.gif',
+    personaId: 'p2',
+    caption: 'P2专属',
+  })
+  assert.equal(store.items.length, 2)
+  // 同包同 md5 合并 personaIds，不新增条目
+  store = upsertStolenSticker(store, {
+    md5,
+    packId: 'pack-mxn2vok5',
+    relPath: 'memes/wechat/b.gif',
+    memePath: 'pack-mxn2vok5/memes/wechat/b.gif',
+    personaId: 'p3',
+    caption: 'P2专属更新',
+  })
+  assert.equal(store.items.length, 2)
+  const merged = findStolenByMd5(store, md5, 'pack-mxn2vok5')
+  assert.deepEqual(merged.personaIds, ['p2', 'p3'])
+  assert.equal(merged.caption, 'P2专属更新')
+  assert.equal(findStolenByMd5(store, md5, 'dsh-meme-user').caption, 'P1收藏')
+})
+
+test('resolveStolenMemeUrl：优先带包前缀 memePath，仅 relPath 时按 packId 拼接', () => {
+  assert.equal(
+    resolveStolenMemeUrl({
+      packId: 'pack-mxn2vok5',
+      memePath: 'pack-mxn2vok5/memes/wechat/xxx.jpg',
+      relPath: 'memes/wechat/xxx.jpg',
+    }),
+    '/dsh-memes/pack-mxn2vok5/memes/wechat/xxx.jpg',
+  )
+  assert.equal(
+    resolveStolenMemeUrl({
+      packId: 'pack-mxn2vok5',
+      memePath: 'memes/wechat/yyy.gif',
+      relPath: 'memes/wechat/yyy.gif',
+    }),
+    '/dsh-memes/pack-mxn2vok5/memes/wechat/yyy.gif',
+  )
+  assert.equal(
+    resolveStolenMemeUrl({ relPath: 'memes/wechat/zzz.png' }),
+    '/dsh-memes/dsh-meme-user/memes/wechat/zzz.png',
+  )
+  assert.doesNotMatch(
+    resolveStolenMemeUrl({ memePath: 'pack-mxn2vok5/memes/wechat/xxx.jpg' }),
+    /dsh-meme-user/,
+  )
+})
+
+test('filterMemesForPersona：非 dsh-meme-user 包里的偷图记录同样按归属隔离，手传无记录图放行', () => {
+  const raw = [
+    { packId: 'pack-mxn2vok5', path: 'pack-mxn2vok5/memes/wechat/stolenA.jpg', caption: 'P1在专属包偷的' },
+    { packId: 'pack-mxn2vok5', path: 'pack-mxn2vok5/memes/wechat/stolenB.jpg', caption: 'P2在专属包偷的' },
+    { packId: 'pack-mxn2vok5', path: 'pack-mxn2vok5/memes/wechat/manualC.jpg', caption: '主人手传专属包' },
+  ]
+  const stolenItems = [
+    {
+      md5: '11111111111111111111111111111111',
+      packId: 'pack-mxn2vok5',
+      memePath: 'pack-mxn2vok5/memes/wechat/stolenA.jpg',
+      relPath: 'memes/wechat/stolenA.jpg',
+      personaId: 'p1',
+      personaIds: ['p1'],
+      caption: 'P1在专属包偷的',
+    },
+    {
+      md5: '22222222222222222222222222222222',
+      packId: 'pack-mxn2vok5',
+      memePath: 'pack-mxn2vok5/memes/wechat/stolenB.jpg',
+      relPath: 'memes/wechat/stolenB.jpg',
+      personaId: 'p2',
+      personaIds: ['p2'],
+      caption: 'P2在专属包偷的',
+    },
+  ]
+  const p1 = filterMemesForPersona(raw, {
+    persona: { id: 'p1', memePackIds: ['pack-mxn2vok5'] },
+    defaultPersonaId: 'p1',
+    stolenItems,
+    isolateStolen: true,
+    dedupe: false,
+  })
+  assert.deepEqual(p1.map((x) => x.caption).sort(), ['P1在专属包偷的', '主人手传专属包'].sort())
+  const p2 = filterMemesForPersona(raw, {
+    persona: { id: 'p2', memePackIds: ['pack-mxn2vok5'] },
+    defaultPersonaId: 'p1',
+    stolenItems,
+    isolateStolen: true,
+    dedupe: false,
+  })
+  assert.deepEqual(p2.map((x) => x.caption).sort(), ['P2在专属包偷的', '主人手传专属包'].sort())
 })
 
 
