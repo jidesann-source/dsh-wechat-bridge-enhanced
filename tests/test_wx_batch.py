@@ -1641,11 +1641,16 @@ def test_should_skip_tray_main_prewarm():
     assert wx_window.should_skip_tray_main_prewarm(
         {"优先独立子窗": True}, False) is True
     assert wx_window.should_skip_tray_main_prewarm(
+        {"优先独立子窗": True}, True, True) is True
+    assert wx_window.should_skip_tray_main_prewarm(
         {"优先独立子窗": False}, False) is False
     assert wx_window.should_skip_tray_main_prewarm(
+        {"优先独立子窗": False}, True, True) is False
+    assert wx_window.should_skip_tray_main_prewarm(
         {"优先独立子窗": True}, True) is False
-    # 默认开启优先独立子窗：主窗隐藏时跳过，可见时照常预热
+    # 默认开启优先独立子窗：主窗隐藏或最小化时跳过，可见非最小化时照常预热
     assert wx_window.should_skip_tray_main_prewarm({}, False) is True
+    assert wx_window.should_skip_tray_main_prewarm({}, True, True) is True
     assert wx_window.should_skip_tray_main_prewarm(None, True) is False
 
 

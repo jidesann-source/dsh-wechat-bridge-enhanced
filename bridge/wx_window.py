@@ -4265,9 +4265,11 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             pass
 
 
-def should_skip_tray_main_prewarm(cfg, main_visible):
-    """优先独立子窗模式且主窗藏在托盘时，启动预热应跳过强拉主窗。"""
-    return bool((cfg or {}).get("优先独立子窗", True)) and not bool(main_visible)
+def should_skip_tray_main_prewarm(cfg, main_visible, main_iconic=False):
+    """优先独立子窗模式且主窗藏在托盘或处于最小化时，启动预热应跳过强拉主窗。"""
+    return bool((cfg or {}).get("优先独立子窗", True)) and (
+        (not bool(main_visible)) or bool(main_iconic)
+    )
 
 
 def _reveal_hidden_main_window(hwnd, log=None):

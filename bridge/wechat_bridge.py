@@ -4155,14 +4155,19 @@ def main():
             try:
                 mh = _微信窗口()
                 main_visible = True
+                main_iconic = False
                 if mh:
                     try:
                         import win32gui
                         main_visible = bool(win32gui.IsWindowVisible(mh))
+                        main_iconic = bool(win32gui.IsIconic(mh))
                     except Exception:
                         main_visible = True
-                if mh and should_skip_tray_main_prewarm(CFG, main_visible):
-                    log("微信主窗收在托盘中，启动 UIA 预热跳过强拉主窗（独立子窗模式下按需唤醒）")
+                        main_iconic = False
+                if mh and should_skip_tray_main_prewarm(CFG, main_visible, main_iconic):
+                    log("微信主窗当前%s，启动 UIA 预热跳过强拉主窗（独立子窗模式下按需唤醒）" % (
+                        "最小化在任务栏" if main_visible else "收在托盘中"
+                    ))
                     return
                 with _send_lock_ctx(15.0):
                     _取引擎()
