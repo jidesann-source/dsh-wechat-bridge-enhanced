@@ -14,6 +14,8 @@ sys.path.insert(0, BRIDGE)
 
 from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user, is_placeholder_chat_title, pick_chat_title, resolve_mention_aliases, build_self_names  # noqa: E402
 from wx_batch import (is_master_persona_command, normalize_chat_mention_map, resolve_chat_mention_aliases)  # noqa: E402
+from wx_batch import (load_bridge_cursor, save_bridge_cursor, summarize_db_row_for_context,  # noqa: E402
+                      format_startup_gap_context, diary_tail_has_entry)
 from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,  # noqa: E402
                      backoff_label, pacing_summary, TIER_FIXED, TIER_NORMAL,
                      TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_COOLDOWN, TIER_MENTION,
@@ -1507,6 +1509,100 @@ def test_ai_pingpong_keep_alive_no_cap():
     assert blk is False and tag["wrapup"] is True
     st = record_pingpong_reply(st, tag, 1062.0, ai_limit=2, cool_sec=300, keep_alive=False)
     assert st["muted_until"] > 1062.0 and st["mute_kind"] == "ai_list"
+
+
+def test_load_save_bridge_cursor_roundtrip_and_prune():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "cursor.json")
+        assert load_bridge_cursor(path) == {
+            "version": 1, "global_last_ts": 0.0, "chats": {}}
+        chats = {
+            "u%03d" % i: {"chat": "聊天%d" % i, "last_ts": float(i + 1)}
+            for i in range(205)
+        }
+        assert save_bridge_cursor(path, {
+            "version": 1, "global_last_ts": 999.5, "chats": chats}) is True
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+        assert "u204" in raw and "u000" not in raw
+        loaded = load_bridge_cursor(path)
+        assert loaded["version"] == 1
+        assert abs(loaded["global_last_ts"] - 999.5) < 1e-6
+        assert len(loaded["chats"]) == 200
+        assert "u005" in loaded["chats"] and "u204" in loaded["chats"]
+        assert "u004" not in loaded["chats"]
+        assert loaded["chats"]["u204"]["chat"] == "聊天204"
+        # 损坏 JSON / 非法结构容错
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+        assert load_bridge_cursor(path) == {
+            "version": 1, "global_last_ts": 0.0, "chats": {}}
+        save_bridge_cursor(path, {"global_last_ts": "bad", "chats": {"x": "bad"}})
+        assert load_bridge_cursor(path)["chats"] == {}
+
+
+def test_summarize_db_row_for_context_variants():
+    assert summarize_db_row_for_context(
+        {"type": "文本", "content": "wxid_abc:你好\n  世界"}) == "你好 世界"
+    assert summarize_db_row_for_context(
+        {"type": "文本", "content": "<msg><title>壳</title></msg>"}) == ""
+    assert summarize_db_row_for_context({"type": "文本", "content": "   "}) == ""
+    assert summarize_db_row_for_context(
+        {"type": "图片", "content": "<msg/>"}) == "（发了一张图片）"
+    assert summarize_db_row_for_context(
+        {"type": "动画表情", "content": "<msg/>"}) == "（发了一个表情包）"
+    assert summarize_db_row_for_context(
+        {"type": "语音", "content": "x"}) == "（发来一段语音）"
+    assert summarize_db_row_for_context(
+        {"type": "视频", "content": "x"}) == "（发来一段视频）"
+    card = {"type": "文件/链接/卡片",
+            "content": "<msg><appmsg><title><![CDATA[测试卡 & 标题]]></title></appmsg></msg>"}
+    assert summarize_db_row_for_context(card) == "[卡片/链接] 测试卡 & 标题"
+    assert summarize_db_row_for_context(
+        {"type": "文件/链接/卡片", "content": "<msg><appmsg><title></title></appmsg></msg>"}) == ""
+    long = summarize_db_row_for_context({"type": "文本", "content": "字" * 300})
+    assert len(long) == 100
+
+
+def test_format_startup_gap_context_format_and_trim():
+    t0 = 1795930000
+    items = [
+        {"ts": t0, "who": "群友甲", "text": "第一条\n换行", "self": False},
+        {"ts": t0 + 60, "who": "", "text": "第二条", "self": True},
+        {"ts": t0 + 120, "who": "群友乙", "text": "  ", "self": False},
+    ]
+    import time as _time
+    h1 = _time.strftime("%H:%M", _time.localtime(t0))
+    h2 = _time.strftime("%H:%M", _time.localtime(t0 + 60))
+    out = format_startup_gap_context(items, chat_name="测试群", is_group=True)
+    assert out == "[%s] 群友甲：第一条 换行\n[%s] 你：第二条" % (h1, h2)
+    out_one = format_startup_gap_context(items, max_items=1, max_chars=1400)
+    assert out_one == "[%s] 你：第二条" % h2
+    out_cut = format_startup_gap_context(items, max_chars=28)
+    assert len(out_cut) <= 28
+    assert out_cut.startswith("…")
+    assert "第二条" in out_cut
+    assert format_startup_gap_context([]) == ""
+
+
+def test_diary_tail_has_entry_dedupe():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "diary.md")
+        assert diary_tail_has_entry(path, "12:30", "群友甲", "你好") is False
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# 测试群\n\n- 12:30 群友甲：今天天气真不错呀我们一起去公园吧明天见\n")
+        assert diary_tail_has_entry(
+            path, "12:30", "群友甲", "今天天气真不错呀我们一起去公园吧明天见") is True
+        assert diary_tail_has_entry(path, "12:31", "群友甲", "今天天气真不错") is False
+        assert diary_tail_has_entry(path, "12:30", "群友乙", "今天天气真不错") is False
+        assert diary_tail_has_entry(path, "12:30", "群友甲", "完全不同") is False
+        # 只检查末尾约 30 行：被淹没的旧条目不算
+        with open(path, "a", encoding="utf-8") as f:
+            for i in range(35):
+                f.write("- 12:31 群友乙：填充行%d\n" % i)
+        assert diary_tail_has_entry(path, "12:30", "群友甲", "今天天气真不错") is False
 
 
 if __name__ == "__main__":

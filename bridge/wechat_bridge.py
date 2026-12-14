@@ -55,7 +55,10 @@ from wx_batch import (plan_packages, batch_text, hint_for, strip_silence, image_
                      chat_target_matches, is_placeholder_chat_title,
                      match_popout_window, resolve_mention_aliases, build_self_names,
                      is_master_persona_command, normalize_chat_mention_map,
-                     resolve_chat_mention_aliases)
+                     resolve_chat_mention_aliases,
+                     load_bridge_cursor, save_bridge_cursor,
+                     summarize_db_row_for_context, format_startup_gap_context,
+                     diary_tail_has_entry)
 from wx_media import (
     RecentMessageCache, parse_appmsg_xml, format_card_content,
     download_media_thumb, parse_video_meta, analyze_local_video,
@@ -423,6 +426,8 @@ INBOUND_DIR = os.path.join(
 )
 # 宿主把解密/密钥临时文件也放在 $DSH_HOME/wx-tmp；自动清理一并扫。
 WX_TMP_DIR = os.path.join(os.path.dirname(INBOUND_DIR), "wx-tmp")
+# 桥接持久化游标：记录每个聊天与全局最后处理到的消息时间戳，供重启补拉使用。
+CURSOR_PATH = os.path.join(os.path.expanduser("~"), ".dsh", "wechat-bridge-cursor.json")
 HOST_VERSION = (1, 4, 0)
 
 
@@ -1934,11 +1939,6 @@ def main():
         rows = rows[:-1][-limit:]      # 最后一条就是当前这句，去掉
         lines = []
         for m in rows:
-            if (m.get("type") or "") != "文本":
-                continue
-            txt = clean_text(m.get("content") or "")
-            if not txt or txt.startswith("<"):
-                continue
             ts = float(m.get("create_time") or 0)
             t = time.strftime("%H:%M", time.localtime(ts)) if ts else "??:??"
             sid = m.get("sender_username") or ""
@@ -1946,10 +1946,15 @@ def main():
             # 被屏蔽或只记不接的人不进群上下文 —— 主人触发时也不能把他们的话带进来
             if check_block_action(chat, username, 名, sid, is_group=True) != "allow":
                 continue
+            is_self = bool(me and sid and str(sid) == str(me))
+            txt = summarize_db_row_for_context(m, sender_name=名, is_self=is_self)
+            if not txt:
+                continue
             if str(chat).endswith("@chatroom"):
-                名片按需(chat, txt)
-                txt = translate_at_names(txt, 群名片映射(chat))
-            lines.append("[%s] %s：%s" % (t, 名, txt))
+                if (m.get("type") or "") == "文本":
+                    名片按需(chat, txt)
+                    txt = translate_at_names(txt, 群名片映射(chat))
+            lines.append("[%s] %s：%s" % (t, "你" if is_self else 名, txt))
         if not lines:
             return ""
         return "（「%s」刚才在聊：\n%s\n）\n" % (chat, "\n".join(lines))
@@ -4533,6 +4538,214 @@ def main():
     seen_order = deque(maxlen=2000)
     # 撤回原话缓存：按 (会话, msg id) 记最近 120 条纯文本
     recent_cache = RecentMessageCache(max_size=120)
+
+    # ---------- 重启衔接：持久化游标 / 停机补拉 / 首轮前情兜底 ----------
+    _cursor_lock = threading.RLock()
+    _cursor = load_bridge_cursor(CURSOR_PATH)
+    _cursor_state = {"dirty": False, "last_flush": 0.0}
+    _pending_gap_context = {}
+    _primed_receive_chats = set()
+    _gap_lock = threading.RLock()
+
+    def flush_cursor(force=False):
+        try:
+            with _cursor_lock:
+                if not force and not _cursor_state["dirty"]:
+                    return False
+                snap = json.loads(json.dumps(_cursor, ensure_ascii=False))
+                _cursor_state["dirty"] = False
+                _cursor_state["last_flush"] = time.time()
+            ok = save_bridge_cursor(CURSOR_PATH, snap)
+            if not ok:
+                with _cursor_lock:
+                    _cursor_state["dirty"] = True
+            return ok
+        except Exception as e:
+            log("游标落盘失败（不影响收发）：%r" % (e,))
+            return False
+
+    def _update_cursor(username, chat, ct):
+        try:
+            uname = str(username or "").strip()
+            msg_ts = float(ct or 0)
+            if not uname or msg_ts <= 0:
+                return
+            should_flush = False
+            with _cursor_lock:
+                chats = _cursor.setdefault("chats", {})
+                prev = chats.get(uname) if isinstance(chats.get(uname), dict) else {}
+                prev_ts = float(prev.get("last_ts") or 0.0)
+                new_ts = max(prev_ts, msg_ts)
+                chats[uname] = {
+                    "chat": str(chat or prev.get("chat") or display_name(uname) or uname),
+                    "last_ts": new_ts,
+                }
+                global_ts = float(_cursor.get("global_last_ts") or 0.0)
+                if new_ts > global_ts:
+                    _cursor["global_last_ts"] = new_ts
+                _cursor["version"] = 1
+                _cursor_state["dirty"] = True
+                now = time.time()
+                if now - float(_cursor_state.get("last_flush") or 0.0) >= 10.0:
+                    _cursor_state["last_flush"] = now
+                    should_flush = True
+            if should_flush:
+                flush_cursor(True)
+        except Exception as e:
+            log("游标更新失败（不影响收发）：%r" % (e,))
+
+    def catchup_on_startup():
+        """启动时按游标补拉停机窗口内的消息：只补上下文（及必要日记），绝不触发回复。"""
+        try:
+            with _cursor_lock:
+                snap = json.loads(json.dumps(_cursor, ensure_ascii=False))
+            chats_map = snap.get("chats") if isinstance(snap.get("chats"), dict) else {}
+            global_last = float(snap.get("global_last_ts") or 0.0)
+            usernames = {}
+            for uname, ent in chats_map.items():
+                if not uname:
+                    continue
+                chat_hint = ""
+                if isinstance(ent, dict):
+                    chat_hint = str(ent.get("chat") or "").strip()
+                usernames[str(uname)] = chat_hint or display_name(str(uname)) or str(uname)
+            configured = list(CFG.get("绑定名") or []) + list(CFG.get("批量群") or []) + list(ONLY_CHATS or [])
+            for name in configured:
+                try:
+                    uname = _chat_username(name)
+                except Exception:
+                    uname = ""
+                if uname:
+                    usernames.setdefault(str(uname), str(name or ""))
+            gap_end = START_TS - SKIP_OLDER
+            total = 0
+            for username, chat_hint in usernames.items():
+                try:
+                    is_group = str(username).endswith("@chatroom")
+                    if is_group:
+                        chat = display_name(username) or chat_hint or username
+                    else:
+                        chat = chat_hint or display_name(username) or username
+                    if check_block_action(chat, username, "", "", is_group=is_group) == "block":
+                        continue
+                    ent = chats_map.get(username) if isinstance(chats_map.get(username), dict) else {}
+                    prev_ts = float(ent.get("last_ts") or 0.0) or global_last
+                    has_history = prev_ts > 0
+                    if has_history:
+                        gap_start = max(prev_ts + 0.001, START_TS - 1800)
+                    else:
+                        gap_start = START_TS - 1800
+                    if gap_end <= gap_start:
+                        continue
+                    try:
+                        rows = db.get_messages(username, limit=30) or []
+                    except Exception as e:
+                        log("停机补拉读取失败（%s）：%r" % (chat, e))
+                        continue
+                    try:
+                        rows = sorted(rows, key=lambda m: float(m.get("create_time") or 0))
+                    except Exception:
+                        pass
+                    items = []
+                    for m in rows:
+                        try:
+                            ct = float(m.get("create_time") or 0)
+                        except Exception:
+                            continue
+                        if not (gap_start <= ct < gap_end):
+                            continue
+                        sid = str(m.get("sender_username") or "")
+                        is_self = bool(me and sid and sid == str(me))
+                        who = "你" if is_self else (display_name(sid) or "某人")
+                        action = check_block_action(
+                            chat, username, "" if is_self else who, sid, is_group=is_group)
+                        if action == "block":
+                            continue
+                        summary = summarize_db_row_for_context(m, sender_name=who, is_self=is_self)
+                        if not summary:
+                            continue
+                        # 群日记补记：仅在有明确历史游标（非首次启用）且开启日记时补写，防重复
+                        if is_group and CFG.get("日记") and has_history and not is_self:
+                            try:
+                                hhmm = time.strftime("%H:%M", time.localtime(ct))
+                                dp = diary_path(chat)
+                                if not diary_tail_has_entry(dp, hhmm, who, summary):
+                                    diary_append(chat, ct, who, summary)
+                            except Exception:
+                                pass
+                        if action == "diary_only":
+                            continue
+                        items.append({
+                            "ts": ct,
+                            "who": "你" if is_self else who,
+                            "text": summary,
+                            "self": is_self,
+                        })
+                    if items:
+                        items = items[-15:]
+                        with _gap_lock:
+                            _pending_gap_context[username] = items[-15:]
+                        total += len(items)
+                        log("停机补拉（%s）：%d 条%s" % (
+                            chat, len(items), "" if has_history else "｜首次启用游标，仅补内存上下文"))
+                except Exception as e:
+                    log("停机补拉单会话失败（%s）：%r" % (username, e))
+            if total:
+                log("停机补拉完成：共 %d 条已缓存待首轮衔接" % total)
+        except Exception:
+            log("停机补拉失败（不阻塞启动）：", traceback.format_exc(limit=2))
+
+    def _gap_context_for_receive(username, chat, is_group, is_batch_group=False):
+        """首轮发给宿主前取停机补拉；私聊 / 批量群无补拉时再兜底捞最近前情。"""
+        try:
+            uname = str(username or "").strip()
+            with _gap_lock:
+                gap_rows = _pending_gap_context.pop(uname, [])
+                first = uname not in _primed_receive_chats
+                _primed_receive_chats.add(uname)
+            if first and not gap_rows and (not is_group or is_batch_group):
+                try:
+                    rows = db.get_messages(uname, limit=12) or []
+                except Exception:
+                    rows = []
+                try:
+                    rows = sorted(rows, key=lambda m: float(m.get("create_time") or 0))
+                except Exception:
+                    pass
+                lo = START_TS - 86400
+                hi = START_TS - SKIP_OLDER
+                out = []
+                for m in rows:
+                    try:
+                        ct = float(m.get("create_time") or 0)
+                    except Exception:
+                        continue
+                    if not (lo <= ct < hi):
+                        continue
+                    sid = str(m.get("sender_username") or "")
+                    is_self = bool(me and sid and sid == str(me))
+                    who = "你" if is_self else (display_name(sid) or "某人")
+                    action = check_block_action(
+                        chat, uname, "" if is_self else who, sid, is_group=is_group)
+                    if action != "allow":
+                        continue
+                    summary = summarize_db_row_for_context(m, sender_name=who, is_self=is_self)
+                    if not summary:
+                        continue
+                    out.append({
+                        "ts": ct,
+                        "who": "你" if is_self else who,
+                        "text": summary,
+                        "self": is_self,
+                    })
+                gap_rows = out[-6:]
+            if not gap_rows:
+                return ""
+            return format_startup_gap_context(
+                gap_rows, chat_name=chat, is_group=is_group, max_items=15, max_chars=1400)
+        except Exception as e:
+            log("首轮前情兜底失败（不影响收取）：%r" % (e,))
+            return ""
     def 本机自称():
         """当前生效的触发词 + 本机微信资料里的昵称/备注，全部安全去重。"""
         info = {}
@@ -5834,6 +6047,8 @@ def main():
                             "senderId": 最后["sid"],
                             "batchSenders": batch_senders,
                             "atMe": pk["at_me"],
+                            "startupGapContext": _gap_context_for_receive(
+                                b.get("id") or "", chat, True, True),
                             # 2026-11-30：宿主用这个 id 把「[不回] / 实际发言」反馈回来，
                             # 桥接按批累计退避；老宿主不认识就忽略，不影响收发。
                             "batchId": batchId,
@@ -6055,6 +6270,9 @@ def main():
                     seen.add(key)
                     seen_order.append(key)
 
+            # 有效去重后推进内存游标，按 10 秒节流落盘（main finally 再强制 flush 一次）
+            _update_cursor(username, display_name(username) or username, create_time)
+
             nickname = ""
             try:
                 nickname = db.get_nickname(sender) or ""
@@ -6245,6 +6463,8 @@ def main():
                 "sender": nickname or ("群里的人" if is_group else "对方"),
                 "senderId": sender,
                 "atMe": True if not is_group else at_me,
+                "startupGapContext": _gap_context_for_receive(
+                    username, chat, is_group, chat in (CFG.get("批量群") or [])),
                 "图片": 图片路径,
                 "图片类型": 图片类型,
                 # 表情包短引用元数据：宿主据此建立「本聊天可复发表情包」表，
@@ -6629,6 +6849,11 @@ def main():
     load_memes()
     _加载引用图缓存()
     refresh_config()
+    # 启动游标水合后的停机期间补拉（同步执行并异常保护，绝不阻塞监听启动）
+    try:
+        catchup_on_startup()
+    except Exception:
+        log("停机补拉异常（不阻塞启动）：", traceback.format_exc(limit=2))
 
     listener = Listener(db, interval=0.4)
     listener.add_all(on_message)
@@ -6729,6 +6954,10 @@ def main():
         _自动弹子窗停止.set()
         try:
             listener.stop()
+        except Exception:
+            pass
+        try:
+            flush_cursor(True)
         except Exception:
             pass
     return 0

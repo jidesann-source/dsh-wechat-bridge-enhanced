@@ -105,6 +105,9 @@ const {
   shouldAutoRotateSession,
   buildRotateTitle,
   buildRotateHandoff,
+  serializeRecentDialogs,
+  hydrateRecentDialogs,
+  buildRestartHandoff,
   sanitizeLoneSurrogates,
   safeSliceText,
   safeSliceTailText,
@@ -1851,6 +1854,109 @@ test('buildRotateTitle & buildRotateHandoff：生成可读标题与精简交接�
   assert.match(cleanHandoff, /- 主人A：垫了/)
   assert.match(cleanHandoff, /- 群友甲：什么话题/)
   assert.doesNotMatch(cleanHandoff, /主人在这批里说了话|攒着发你的|刚才在聊/)
+})
+
+test('serializeRecentDialogs & hydrateRecentDialogs：轮转、裁剪、超龄剔除与损坏容错', () => {
+  const now = 1_700_000_000_000
+  const day = 86400_000
+  const s1Turns = Array.from({ length: 25 }, (_, i) => ({
+    who: '群友甲',
+    text: `第${i + 1}条`,
+    reply: i === 24 ? '好的' : '',
+    ts: now - (25 - i) * 1000,
+  }))
+  const map = new Map([
+    ['s1', s1Turns],
+    [
+      's2',
+      [
+        { who: '主人A', text: 'a'.repeat(300), reply: 'b'.repeat(300), ts: now - 500 },
+        { who: '空', text: '   ', reply: '', ts: now - 100 },
+      ],
+    ],
+    ['noTs', [{ who: '新', text: '没时间戳', reply: '' }]],
+    ['old', [{ who: '旧', text: '过期了', reply: '', ts: now - 8 * day }]],
+    ['empty', [{ who: '空', text: '', reply: '', ts: now }]],
+  ])
+  const data = serializeRecentDialogs(map, { maxKeys: 3, maxTurnsPerKey: 3, maxAgeMs: 7 * day, now })
+  assert.equal(data.version, 1)
+  assert.equal(data.updatedAt, now)
+  assert.deepEqual(Object.keys(data.dialogs).sort(), ['noTs', 's1', 's2'])
+  assert.equal(data.dialogs.s1.length, 3)
+  assert.deepEqual(data.dialogs.s1.map((x) => x.text), ['第23条', '第24条', '第25条'])
+  assert.equal(data.dialogs.s1[2].reply, '好的')
+  assert.equal(data.dialogs.s2.length, 1)
+  assert.equal(data.dialogs.s2[0].text.length, 240)
+  assert.equal(data.dialogs.s2[0].reply.length, 240)
+  assert.equal(data.dialogs.noTs[0].ts, now)
+  assert.equal(data.dialogs.old, undefined)
+  assert.equal(data.dialogs.empty, undefined)
+  // 纯 JSON 可序列化
+  assert.doesNotThrow(() => JSON.stringify(data))
+
+  // hydrate：支持新版 dialogs 包壳 / 旧版纯对象 / 字符串 BOM / 损坏容错
+  const fromNew = hydrateRecentDialogs(JSON.stringify(data), { now })
+  assert.ok(Array.isArray(fromNew))
+  assert.deepEqual(new Map(fromNew).get('s1').length, 3)
+  const legacy = hydrateRecentDialogs(
+    {
+      chatA: [{ who: '甲', text: '旧格式', reply: '', ts: now - 1000 }],
+      old: [{ who: '旧', text: '过期', reply: '', ts: now - 8 * day }],
+      bad: [{ who: '', text: '', reply: '', ts: now }],
+      broken: 'not-an-array',
+    },
+    { now },
+  )
+  assert.deepEqual(legacy.map((x) => x[0]), ['chatA'])
+  assert.equal(legacy[0][1][0].text, '旧格式')
+  assert.deepEqual(hydrateRecentDialogs('{broken json', { now }), [])
+  assert.deepEqual(hydrateRecentDialogs(null, { now }), [])
+  assert.deepEqual(hydrateRecentDialogs({ dialogs: { a: 'bad' } }, { now }), [])
+})
+
+test('buildRestartHandoff：最近对话 + 群精华 + 停机补拉拼接、空输入与超长尾部保留', () => {
+  assert.equal(buildRestartHandoff(), '')
+  assert.equal(buildRestartHandoff({ recentTurns: [], groupExcerpt: '  ', missedSummary: '' }), '')
+  const text = buildRestartHandoff({
+    recentTurns: [
+      { who: '主人A', text: '晚上吃啥', reply: '火锅吧' },
+      {
+        who: '群友甲',
+        text: '（「测试群」刚才在聊：\n[22:52] 群友甲：我投一票\n）\n（攒着发你的；想接就短说）',
+        reply: '',
+      },
+    ],
+    chatName: '测试群',
+    isGroup: true,
+    groupExcerpt: '大家最近都在聊周末露营',
+    missedSummary: '[21:00] 主人A：重启期间我说了句别忘带伞',
+    maxChars: 1600,
+  })
+  assert.match(text, /程序刚刚重启，以下是重启前最后几句上下文/)
+  assert.match(text, /- 主人A：晚上吃啥/)
+  assert.match(text, /- 你回：火锅吧/)
+  assert.match(text, /- 群友甲：我投一票/)
+  assert.doesNotMatch(text, /攒着发你的/)
+  assert.match(text, /群聊精华/)
+  assert.match(text, /周末露营/)
+  assert.match(text, /停机\/重启间隙微信补充/)
+  assert.match(text, /别忘带伞/)
+
+  const many = Array.from({ length: 40 }, (_, i) => ({
+    who: '群友',
+    text: `较早内容${i}-` + '内容'.repeat(30),
+    reply: '',
+  }))
+  const cut = buildRestartHandoff({
+    recentTurns: many,
+    groupExcerpt: '群精华也塞进来'.repeat(20),
+    missedSummary: '最新补充XYZ',
+    maxChars: 500,
+  })
+  assert.ok(cut.length <= 500, `长度应 <= 500，实际 ${cut.length}`)
+  assert.match(cut, /程序刚刚重启/)
+  assert.match(cut, /最新补充XYZ/)
+  assert.match(cut, /…/)
 })
 
 /** 返回 true 表示字符串里存在没有配对的 UTF-16 高位/低位代理。 */

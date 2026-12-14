@@ -5,6 +5,9 @@
 不放任何 I/O：不读配置、不发请求、不写日志。
 """
 
+import html
+import json
+import math
 import os
 import time
 
@@ -1113,3 +1116,208 @@ def record_pingpong_reply(state, batch_tag, now,
 
     # 有真人多人或主人参与的正常回复：彻底清零
     return _empty_pingpong_state()
+
+
+# ---------- 重启前后上下文无缝衔接（游标 / 数据库行摘要 / 停机补拉 / 日记去重） ----------
+
+CURSOR_MAX_CHATS = 200
+
+
+def _cursor_ts(value):
+    """游标时间戳清洗：非数字 / NaN / inf / 负数一律归零。"""
+    try:
+        n = float(value)
+    except Exception:
+        return 0.0
+    if not math.isfinite(n) or n <= 0:
+        return 0.0
+    return n
+
+
+def _normalize_bridge_cursor(data):
+    out = {"version": 1, "global_last_ts": 0.0, "chats": {}}
+    if not isinstance(data, dict):
+        return out
+    out["global_last_ts"] = _cursor_ts(data.get("global_last_ts"))
+    chats = data.get("chats")
+    if not isinstance(chats, dict):
+        return out
+    cleaned = {}
+    for username, ent in chats.items():
+        uname = str(username or "").strip()
+        if not uname or not isinstance(ent, dict):
+            continue
+        cleaned[uname] = {
+            "chat": str(ent.get("chat") or "").strip(),
+            "last_ts": _cursor_ts(ent.get("last_ts")),
+        }
+    if len(cleaned) > CURSOR_MAX_CHATS:
+        newest = sorted(cleaned.items(), key=lambda kv: kv[1].get("last_ts", 0.0), reverse=True)
+        cleaned = dict(newest[:CURSOR_MAX_CHATS])
+    out["chats"] = cleaned
+    return out
+
+
+def load_bridge_cursor(path):
+    """安全读取桥接游标；文件缺失 / 损坏 / 类型不对都返回干净默认结构。"""
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except Exception:
+        return _normalize_bridge_cursor({})
+    return _normalize_bridge_cursor(data)
+
+
+def save_bridge_cursor(path, data):
+    """原子写入桥接游标（同目录临时文件 + os.replace），最多保留 200 个聊天游标。"""
+    norm = _normalize_bridge_cursor(data)
+    tmp = ""
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = "%s.%d.%d.tmp" % (path, os.getpid(), time.time_ns() & 0xFFFFFFFF)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(norm, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def _extract_xml_title(raw):
+    text = str(raw or "")
+    m = re.search(r"<title(?:\s[^>]*)?>(.*?)</title>", text, re.I | re.S)
+    if not m:
+        return ""
+    title = m.group(1) or ""
+    title = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", title, flags=re.S)
+    title = html.unescape(title)
+    title = re.sub(r"<[^>]+>", " ", title)
+    return re.sub(r"\s+", " ", title).strip()
+
+
+def summarize_db_row_for_context(row, sender_name="", is_self=False):
+    """把一条微信数据库消息行压缩成适合补拉上下文的干净单行摘要（非纯文本保留可读占位）。"""
+    if not isinstance(row, dict):
+        return ""
+    mtype = str(row.get("type") or row.get("msg_type") or "").strip()
+    raw = row.get("content")
+    if raw is None:
+        raw = row.get("msg") or ""
+    raw = str(raw or "")
+    if not raw.strip() and not mtype:
+        return ""
+
+    def _clip(s):
+        s = re.sub(r"\s+", " ", str(s or "")).strip()
+        return s[:100]
+
+    if "动画表情" in mtype or "表情" in mtype:
+        return "（发了一个表情包）"
+    if "图片" in mtype:
+        return "（发了一张图片）"
+    if "语音" in mtype:
+        return "（发来一段语音）"
+    if "视频" in mtype:
+        return "（发来一段视频）"
+    if any(k in mtype for k in ("文件", "链接", "卡片")) or mtype.lower() in ("appmsg", "49"):
+        title = _extract_xml_title(raw)
+        if title:
+            return _clip("[卡片/链接] " + title)
+        if not raw.lstrip().startswith("<"):
+            plain = clean_text(raw)
+            if plain:
+                return _clip("[卡片/链接] " + plain)
+        return ""
+    # 文本 / 未知类型：只收干净非空正文，XML 空壳或系统壳直接忽略
+    if mtype in ("", "文本", "text") or "文本" in mtype:
+        if raw.lstrip().startswith("<"):
+            return ""
+        txt = clean_text(raw)
+        if not txt or txt.startswith("<"):
+            return ""
+        return _clip(txt)
+    if raw.lstrip().startswith("<"):
+        return ""
+    txt = clean_text(raw)
+    return _clip(txt)
+
+
+def format_startup_gap_context(items, chat_name="", is_group=True, max_items=15, max_chars=1400):
+    """把升序停机补拉条目压成紧凑多行 `[HH:MM] 谁：正文`；超限保留尾部最新并加 `…` 前缀。"""
+    if not items:
+        return ""
+    try:
+        limit_items = max(1, int(max_items))
+    except Exception:
+        limit_items = 15
+    try:
+        limit_chars = max(1, int(max_chars))
+    except Exception:
+        limit_chars = 1400
+    lines = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        txt = re.sub(r"\s+", " ", str(it.get("text") or "")).strip()
+        if not txt:
+            continue
+        is_self = bool(it.get("self") or it.get("is_self"))
+        if is_self:
+            who = "你"
+        else:
+            who = str(it.get("who") or "").strip() or ("群友" if is_group else "对方")
+        ts = _cursor_ts(it.get("ts") or it.get("create_time") or 0)
+        stamp = time.strftime("%H:%M", time.localtime(ts)) if ts else "??:??"
+        lines.append("[%s] %s：%s" % (stamp, who, txt))
+    if not lines:
+        return ""
+    lines = lines[-limit_items:]
+    full = "\n".join(lines)
+    if len(full) <= limit_chars:
+        return full
+    prefix = "…\n"
+    budget = limit_chars - len(prefix)
+    if budget < 1:
+        return full[-limit_chars:]
+    kept = []
+    used = 0
+    for line in reversed(lines):
+        add = len(line) + (1 if kept else 0)
+        if used + add <= budget:
+            kept.append(line)
+            used += add
+        else:
+            if not kept:
+                kept.append(line[-budget:] if budget > 0 else "")
+            break
+    kept.reverse()
+    out = prefix + "\n".join(kept)
+    if len(out) > limit_chars:
+        out = out[-limit_chars:]
+    return out
+
+
+def diary_tail_has_entry(diary_file_path, hhmm, who, snippet):
+    """检查日记文件末尾约 30 行是否已有同一条目（防停机补记重复灌日记）。"""
+    if not diary_file_path:
+        return False
+    try:
+        with open(diary_file_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+    except Exception:
+        return False
+    tail = lines[-30:]
+    stamp = str(hhmm or "").strip()
+    name = str(who or "").strip() or "某人"
+    snip = re.sub(r"\s+", " ", str(snippet or "")).strip()[:25]
+    if not snip:
+        return False
+    needle = "- %s %s：%s" % (stamp, name, snip)
+    return any(needle in line for line in tail)

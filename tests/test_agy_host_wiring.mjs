@@ -18,6 +18,24 @@ const 取集合块 = (源码, 名称) => {
   return m ? m[1] : ''
 }
 
+test('host.js：重启上下文持久化 / 首轮重启衔接接线完整', () => {
+  assert.match(host源码, /serializeRecentDialogs/)
+  assert.match(host源码, /hydrateRecentDialogs/)
+  assert.match(host源码, /buildRestartHandoff/)
+  assert.match(host源码, /const 最近对话文件 = join\(目录, 'wechat-recent-dialogs\.json'\)/)
+  assert.match(host源码, /const 本进程已首轮会话 = new Set\(\)/)
+  assert.match(host源码, /调度落盘最近对话/)
+  assert.match(host源码, /立即落盘最近对话/)
+  assert.match(host源码, /const 停机衔接 = sanitizeLoneSurrogates/)
+  assert.match(host源码, /startupGapContext/)
+  assert.match(host源码, /missedSummary: 停机衔接/)
+  assert.match(host源码, /\[反重力\] 首轮重启衔接已注入/)
+  // 首轮重启衔接读取必须在记最近入站之前
+  const agy块 = host源码.slice(host源码.indexOf('首轮重启衔接已注入') - 3000, host源码.indexOf('首轮重启衔接已注入') + 500)
+  assert.ok(agy块.includes('本进程已首轮会话.has(vKey)'))
+  assert.match(host源码, /记最近入站\(vKey, 谁 \|\| 聊天, 送入文本\)/)
+})
+
 test('host.js：方案 B 导入、默认配置与卸载接线完整', () => {
   assert.match(host源码, /randomBytes/)
   assert.match(host源码, /resolveAgyBinary/)
