@@ -35,6 +35,7 @@ const {
   buildStickerRefHint,
   isStickerPathAllowed,
   buildStickerLearnMeta,
+  inferMemeTagFromText,
   sanitizeMemeText,
   shouldAllowStickerLearn,
   parseMultiImageDescriptions,
@@ -5976,6 +5977,19 @@ test('filterMemesForPersona：非 dsh-meme-user 包里的偷图记录同样按�
   })
   assert.deepEqual(p2.map((x) => x.caption).sort(), ['P2在专属包偷的', '主人手传专属包'].sort())
 })
+
+test('refineStolenCaption / inferMemeTagFromText：剥除无字废话前缀并自动识别情绪分类', () => {
+  const cap = refineStolenCaption('无清晰可辨的关键文字（右下角水印模糊）。画面主体为一名粉色长发呆滞震惊流口水的女孩。', '43c39fb8')
+  assert.doesNotMatch(cap, /无清晰可辨/)
+  assert.match(cap, /呆滞震惊流口水/)
+
+  assert.equal(inferMemeTagFromText('粉毛呆滞瞪眼流口水震惊'), 'surprised')
+  assert.equal(inferMemeTagFromText('受宠若鲸被摸头脸红开心'), 'shy')
+  assert.equal(inferMemeTagFromText('被绑电脑前崩溃大哭'), 'sad')
+  assert.equal(buildStickerLearnMeta({ caption: '橘猫在爆炸现场回头呆住' }).tag, 'surprised')
+  assert.equal(buildStickerLearnMeta({ caption: '小猫大笑', tag: 'custom-tag' }).tag, 'custom-tag')
+})
+
 
 
 
