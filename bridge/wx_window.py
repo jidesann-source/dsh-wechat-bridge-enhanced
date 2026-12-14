@@ -1880,12 +1880,10 @@ def fix_window(cfg=None, log=None, force=False):
                 rw, rh, rx, ry))
             return True
 
-        if not win32gui.IsWindowVisible(hwnd):
-            # 窗口被收进托盘/隐藏时：wechatauto 找不到它会去抓别的窗口，
-            # 所以发送前先无激活地亮出来；UIA 树物化要 0.8 秒。
-            win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
-            time.sleep(0.8)
-            log("窗口被藏着，先显示出来")
+        if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            # 窗口被收进托盘/隐藏或处于最小化僵尸态时，走安全还原：
+            # SW_RESTORE + 修正正常坐标 + 沉底 + 还焦点，避免制造半吊子僵尸窗。
+            _reveal_hidden_main_window(hwnd, log)
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
         target = _repair_offscreen_target(target, list_active_monitors())
         if (not force) and abs(left - target[0]) <= 2 \
@@ -1951,10 +1949,8 @@ def sink_window(hwnd, log=None):
 
         if not win32gui.IsWindow(hwnd):
             return False
-        if win32gui.IsIconic(hwnd):
-            # 最小化状态直接 SetWindowPos 不会还原，先无激活地显示出来
-            win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
-            time.sleep(0.15)
+        # 严禁对最小化窗口单独调 SW_SHOWNOACTIVATE：会制造
+        # vis=1, iconic=1, (-25600,-25600) 的僵尸态。最小化时仅沉底即可。
         win32gui.SetWindowPos(
             hwnd, win32con.HWND_BOTTOM, 0, 0, 0, 0,
             win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
@@ -4269,23 +4265,106 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             pass
 
 
+def should_skip_tray_main_prewarm(cfg, main_visible):
+    """优先独立子窗模式且主窗藏在托盘时，启动预热应跳过强拉主窗。"""
+    return bool((cfg or {}).get("优先独立子窗", True)) and not bool(main_visible)
+
+
 def _reveal_hidden_main_window(hwnd, log=None):
-    """主窗被收进托盘/隐藏时无激活亮出来，防止 WeChatGUI 抓错独立子窗。"""
+    """主窗被收进托盘/最小化僵尸态时安全还原并沉底，防止 WeChatGUI 抓错独立子窗。"""
     if not hwnd:
         return False
     log = log or _noop
     try:
         import win32con
         import win32gui
-
-        if not win32gui.IsWindowVisible(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
-            time.sleep(0.8)
-            log("窗口被藏着，先显示出来")
-            return True
     except Exception:
-        pass
-    return False
+        return False
+    try:
+        is_win = getattr(win32gui, "IsWindow", None)
+        if is_win is not None:
+            try:
+                if not is_win(hwnd):
+                    return False
+            except Exception:
+                pass
+        try:
+            was_visible = bool(win32gui.IsWindowVisible(hwnd))
+        except Exception:
+            was_visible = True
+        try:
+            was_iconic = bool(win32gui.IsIconic(hwnd))
+        except Exception:
+            was_iconic = False
+        if was_visible and not was_iconic:
+            return False
+
+        fg_before = 0
+        try:
+            import ctypes
+            fg_before = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        except Exception:
+            fg_before = 0
+
+        if was_iconic:
+            try:
+                sanitize_normal_position(hwnd, list_active_monitors(), log)
+            except Exception:
+                pass
+
+        # 严禁单独 SW_SHOWNOACTIVATE 硬拉托盘隐藏/最小化主窗，改用 SW_RESTORE。
+        try:
+            win32gui.ShowWindow(hwnd, getattr(win32con, "SW_RESTORE", 9))
+        except Exception:
+            pass
+
+        try:
+            time.sleep(0.25)
+        except Exception:
+            pass
+
+        need_syscommand = False
+        try:
+            still_iconic = bool(win32gui.IsIconic(hwnd))
+        except Exception:
+            still_iconic = False
+        try:
+            rect = win32gui.GetWindowRect(hwnd)
+            left_offscreen = bool(rect) and int(rect[0]) <= -10000
+        except Exception:
+            left_offscreen = False
+        if still_iconic or left_offscreen:
+            need_syscommand = True
+        if need_syscommand:
+            try:
+                import ctypes
+                # WM_SYSCOMMAND(0x0112) + SC_RESTORE(0xF120), SMTO_ABORTIFHUNG(0x0002)
+                ctypes.windll.user32.SendMessageTimeoutW(
+                    int(hwnd), 0x0112, 0xF120, 0, 0x0002, 500, None)
+            except Exception:
+                pass
+
+        try:
+            time.sleep(0.35)
+        except Exception:
+            pass
+
+        try:
+            sink_window(hwnd, log)
+        except Exception:
+            pass
+
+        if fg_before and not window_belongs_to_wechat(fg_before):
+            try:
+                restore_foreground_safely(
+                    fg_before, log, only_if_fg_hwnd=hwnd)
+            except Exception:
+                pass
+
+        log("窗口被藏在托盘/最小化，已安全还原并沉底（防僵死）")
+        return True
+    except Exception:
+        return False
 
 
 def ensure_gui_main_window(

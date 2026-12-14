@@ -1637,6 +1637,155 @@ def test_diary_tail_has_entry_dedupe():
         assert diary_tail_has_entry(path, "12:30", "群友甲", "今天天气真不错") is False
 
 
+def test_should_skip_tray_main_prewarm():
+    assert wx_window.should_skip_tray_main_prewarm(
+        {"优先独立子窗": True}, False) is True
+    assert wx_window.should_skip_tray_main_prewarm(
+        {"优先独立子窗": False}, False) is False
+    assert wx_window.should_skip_tray_main_prewarm(
+        {"优先独立子窗": True}, True) is False
+    # 默认开启优先独立子窗：主窗隐藏时跳过，可见时照常预热
+    assert wx_window.should_skip_tray_main_prewarm({}, False) is True
+    assert wx_window.should_skip_tray_main_prewarm(None, True) is False
+
+
+def test_reveal_hidden_main_window_uses_sw_restore_and_restores_focus():
+    import types
+    from unittest import mock
+
+    shown = []
+    sent = []
+    rect = [(-25600, -25600, -25441, -25573)]
+
+    class FakeWin32Gui:
+        @staticmethod
+        def IsWindow(_h):
+            return True
+
+        @staticmethod
+        def IsWindowVisible(_h):
+            return False
+
+        @staticmethod
+        def IsIconic(_h):
+            return True
+
+        @staticmethod
+        def GetWindowRect(_h):
+            return rect[0]
+
+        @staticmethod
+        def ShowWindow(h, cmd):
+            shown.append((h, cmd))
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=types.SimpleNamespace(
+            GetForegroundWindow=lambda: 5555,
+            IsWindow=lambda _h: True,
+            SendMessageTimeoutW=lambda *a: sent.append(a) or 1,
+            GetWindowThreadProcessId=lambda *_a: 1,
+            AttachThreadInput=lambda *_a: 1,
+            SetForegroundWindow=lambda *_a: 1,
+        )))
+    fake_win32con = types.SimpleNamespace(
+        SW_RESTORE=9, SW_SHOWNOACTIVATE=4, HWND_BOTTOM=1,
+        SWP_NOMOVE=2, SWP_NOSIZE=1, SWP_NOACTIVATE=0x10, SWP_NOZORDER=4)
+    sunk = []
+    restored = []
+    sanitized = []
+    with mock.patch.dict(sys.modules, {
+        "ctypes": fake_ctypes,
+        "win32gui": FakeWin32Gui,
+        "win32con": fake_win32con,
+    }), mock.patch.object(wx_window, "time", types.SimpleNamespace(
+        sleep=lambda *_a: None)), \
+            mock.patch.object(wx_window, "list_active_monitors", lambda: []), \
+            mock.patch.object(wx_window, "sanitize_normal_position",
+                              lambda *a: sanitized.append(a) or True), \
+            mock.patch.object(wx_window, "window_belongs_to_wechat",
+                              lambda _h: False), \
+            mock.patch.object(wx_window, "sink_window",
+                              lambda h, *_a: sunk.append(h) or True), \
+            mock.patch.object(wx_window, "restore_foreground_safely",
+                              lambda *a, **k: restored.append((a, k)) or True):
+        ok = wx_window._reveal_hidden_main_window(9001, log=lambda *_: None)
+    assert ok is True
+    cmds = [c for _h, c in shown]
+    assert 9 in cmds
+    assert 4 not in cmds
+    assert len(sent) == 1 and sent[0][1] == 0x0112 and sent[0][2] == 0xF120
+    assert sanitized and sanitized[0][0] == 9001
+    assert sunk == [9001]
+    assert len(restored) == 1
+    assert restored[0][0][0] == 5555
+    assert restored[0][1].get("only_if_fg_hwnd") == 9001
+
+    # 正常可见且非最小化窗口：直接返回 False 且不触碰 ShowWindow
+    shown.clear()
+    rect[0] = (100, 100, 1200, 800)
+
+    class VisibleWin32Gui(FakeWin32Gui):
+        @staticmethod
+        def IsWindowVisible(_h):
+            return True
+
+        @staticmethod
+        def IsIconic(_h):
+            return False
+
+    with mock.patch.dict(sys.modules, {
+        "ctypes": fake_ctypes,
+        "win32gui": VisibleWin32Gui,
+        "win32con": fake_win32con,
+    }), mock.patch.object(wx_window, "sink_window",
+                          lambda *_a: (_ for _ in ()).throw(
+                              AssertionError("不应沉底正常可见窗口"))), \
+            mock.patch.object(wx_window, "window_belongs_to_wechat",
+                              lambda _h: False):
+        assert wx_window._reveal_hidden_main_window(9001) is False
+    assert shown == []
+
+
+def test_sink_window_does_not_call_sw_shownoactivate_when_iconic():
+    import types
+    from unittest import mock
+
+    shown = []
+    setpos = []
+
+    class FakeWin32Gui:
+        @staticmethod
+        def IsWindow(_h):
+            return True
+
+        @staticmethod
+        def IsIconic(_h):
+            return True
+
+        @staticmethod
+        def ShowWindow(h, cmd):
+            shown.append((h, cmd))
+
+        @staticmethod
+        def SetWindowPos(h, z, x, y, w, height, flags):
+            setpos.append((h, z, flags))
+
+    fake_win32con = types.SimpleNamespace(
+        SW_SHOWNOACTIVATE=4, HWND_BOTTOM=1, SWP_NOMOVE=2,
+        SWP_NOSIZE=1, SWP_NOACTIVATE=0x10)
+    with mock.patch.dict(sys.modules, {
+        "win32gui": FakeWin32Gui,
+        "win32con": fake_win32con,
+    }), mock.patch.object(wx_window, "time", types.SimpleNamespace(
+        sleep=lambda *_a: None)):
+        ok = wx_window.sink_window(9002, log=lambda *_: None)
+    assert ok is True
+    assert all(cmd != 4 for _h, cmd in shown)
+    assert shown == []
+    assert len(setpos) == 1
+    assert setpos[0][0] == 9002 and setpos[0][1] == 1
+
+
 if __name__ == "__main__":
     import traceback
     fails = 0

@@ -80,12 +80,12 @@ from wx_window import (
     classify_main_draft_gate,
     compose_mentions_fallback_text,
     detect_fullscreen_app, detect_ime_active, draft_has_content,
-    ensure_gui_main_window, ensure_popout_windows, enum_popout_windows, find_main_window,
+    _reveal_hidden_main_window, ensure_gui_main_window, ensure_popout_windows, enum_popout_windows, find_main_window,
     find_popout_input, fix_window, get_idle_ms,
     install_cursor_guard_click, is_desktop_locked, park_popout_windows, plan_missing_popouts, popout_display_names, read_control_value,
     put_image_dib, put_image_for_paste, restore_window, restrict_to_wechat_processes,
     sanitize_normal_position, send_via_popout_window, set_clipboard_text,
-    should_defer_fastpath, snapshot_window, strong_foreground, wait_for_user_idle,
+    should_defer_fastpath, should_skip_tray_main_prewarm, snapshot_window, strong_foreground, wait_for_user_idle,
     wait_for_user_idle_strict, watch_minimized, wechat_is_foreground,
     wechat_pids, window_belongs_to_wechat,
 )
@@ -2547,18 +2547,12 @@ def main():
         需要粘贴图片、或文字发送失败重试时才传 前台=True 把窗口顶上来。
         """
         h = _微信窗口()
-        if h:
-            try:
-                import win32gui
-
-                if not win32gui.IsWindowVisible(h):
-                    win32gui.ShowWindow(h, 4)      # SW_SHOWNOACTIVATE
-                    log("窗口被藏着，先显示出来")
-                    # 微信 4.x 的 UIA 树重建要时间，别在这里 1ms 内连取三次引擎
-                    time.sleep(0.8)
-            except Exception:
-                pass
         if not 前台:
+            if h:
+                try:
+                    _reveal_hidden_main_window(h, log)
+                except Exception:
+                    pass
             return h is not None
         for 第 in range(重试 + 1):
             try:
@@ -4159,6 +4153,17 @@ def main():
         # 放在这里提前建好，免得真发消息时才闪那一下。
         def _预热():
             try:
+                mh = _微信窗口()
+                main_visible = True
+                if mh:
+                    try:
+                        import win32gui
+                        main_visible = bool(win32gui.IsWindowVisible(mh))
+                    except Exception:
+                        main_visible = True
+                if mh and should_skip_tray_main_prewarm(CFG, main_visible):
+                    log("微信主窗收在托盘中，启动 UIA 预热跳过强拉主窗（独立子窗模式下按需唤醒）")
+                    return
                 with _send_lock_ctx(15.0):
                     _取引擎()
                 log("UIA 引擎预热完成")
