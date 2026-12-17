@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Python = ""
 )
 $ErrorActionPreference = "Stop"
@@ -89,6 +89,12 @@ Write-Host "=== 3f. Python: audit 2026-12-18 regression tests ===" -ForegroundCo
 & $Python "$root\tests\test_audit_20261218.py" | Select-Object -Last 12
 if ($LASTEXITCODE -ne 0) { throw "test_audit_20261218.py failed" }
 
+Write-Host "=== 3g. Python: deep audit regression tests ===" -ForegroundColor Cyan
+& $Python "$root\tests\test_deep_audit_py_outbox.py" | Select-Object -Last 8
+if ($LASTEXITCODE -ne 0) { throw "test_deep_audit_py_outbox.py failed" }
+& $Python "$root\tests\test_deep_audit_py_inbound.py" | Select-Object -Last 8
+if ($LASTEXITCODE -ne 0) { throw "test_deep_audit_py_inbound.py failed" }
+
 Write-Host "=== 4. Node: test_host_logic.mjs ===" -ForegroundColor Cyan
 & $node --test "$root\tests\test_host_logic.mjs" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { throw "test_host_logic.mjs failed" }
@@ -124,6 +130,10 @@ if ($LASTEXITCODE -ne 0) { throw "Node audit 2026-12-18 regression tests failed"
 Write-Host "=== 5h. Node: bridge longevity 2026-12-18 regression tests ===" -ForegroundColor Cyan
 & $node --test "$root\tests\test_bridge_longevity_20261218.mjs" | Select-Object -Last 10
 if ($LASTEXITCODE -ne 0) { throw "Node bridge longevity 2026-12-18 regression tests failed" }
+
+Write-Host "=== 5i. Node: deep audit regression tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_deep_audit_w1a.mjs" "$root\tests\test_deep_audit_w2a.mjs" "$root\tests\test_deep_audit_w2b.mjs" "$root\tests\test_deep_audit_w3a.mjs" "$root\tests\test_deep_audit_w3b.mjs" | Select-Object -Last 10
+if ($LASTEXITCODE -ne 0) { throw "Node deep audit regression tests failed" }
 
 Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green
 

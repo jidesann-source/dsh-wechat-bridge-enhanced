@@ -311,30 +311,53 @@ def put_image_dib(path, log=None):
     user32 = _priv_user32()
     kernel32 = _priv_kernel32()
     _ensure_clipboard_protos(ctypes, user32, kernel32)
+    handle = None
+    try:
+        handle = kernel32.GlobalAlloc(0x0002 | 0x0040, len(dib))
+        if not handle:
+            log("⚠ GlobalAlloc 分配图片剪贴板内存失败")
+            return False
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            kernel32.GlobalFree(handle)
+            handle = None
+            log("⚠ GlobalLock 锁定图片剪贴板内存失败")
+            return False
+        try:
+            ctypes.memmove(pointer, dib, len(dib))
+        finally:
+            try:
+                kernel32.GlobalUnlock(handle)
+            except Exception:
+                pass
+    except Exception as exc:
+        if handle:
+            try:
+                kernel32.GlobalFree(handle)
+            except Exception:
+                pass
+        log("⚠ 图片剪贴板内存准备异常：", repr(exc))
+        return False
     try:
         if not _open_clipboard_retry(user32):
+            kernel32.GlobalFree(handle)
             log("⚠ 剪贴板打不开")
             return False
         try:
             user32.EmptyClipboard()
-            handle = kernel32.GlobalAlloc(0x0002 | 0x0040, len(dib))
-            if not handle:
-                log("⚠ GlobalAlloc 分配图片剪贴板内存失败")
-                return False
-            pointer = kernel32.GlobalLock(handle)
-            if not pointer:
-                kernel32.GlobalFree(handle)
-                log("⚠ GlobalLock 锁定图片剪贴板内存失败")
-                return False
-            ctypes.memmove(pointer, dib, len(dib))
-            kernel32.GlobalUnlock(handle)
             if not user32.SetClipboardData(8, handle):
                 kernel32.GlobalFree(handle)
                 log("⚠ 写剪贴板失败")
                 return False
+            handle = None
         finally:
             user32.CloseClipboard()
     except Exception as exc:
+        if handle:
+            try:
+                kernel32.GlobalFree(handle)
+            except Exception:
+                pass
         log("⚠ 剪贴板异常：", repr(exc))
         return False
     return True
@@ -373,7 +396,10 @@ def put_file_hdrop(path, log=None):
         try:
             ctypes.memmove(ptr, data, len(data))
         finally:
-            kernel32.GlobalUnlock(handle)
+            try:
+                kernel32.GlobalUnlock(handle)
+            except Exception:
+                pass
         return handle
 
     cf_drop_effect = 0
@@ -382,27 +408,50 @@ def put_file_hdrop(path, log=None):
     except Exception:
         cf_drop_effect = 0
 
+    h_drop = _alloc_global(hdrop_bytes)
+    if not h_drop:
+        log("⚠ CF_HDROP 分配剪贴板内存失败")
+        return False
+    h_eff = _alloc_global(effect_bytes) if cf_drop_effect else None
+    if cf_drop_effect and not h_eff:
+        kernel32.GlobalFree(h_drop)
+        log("⚠ CF_HDROP 分配 Preferred DropEffect 剪贴板内存失败")
+        return False
     try:
         if not _open_clipboard_retry(user32):
+            kernel32.GlobalFree(h_drop)
+            if h_eff:
+                kernel32.GlobalFree(h_eff)
             log("⚠ CF_HDROP 剪贴板打不开")
             return False
         try:
             user32.EmptyClipboard()
-            h_drop = _alloc_global(hdrop_bytes)
-            if not h_drop:
-                log("⚠ CF_HDROP 分配剪贴板内存失败")
-                return False
             if not user32.SetClipboardData(15, h_drop):  # CF_HDROP = 15
                 kernel32.GlobalFree(h_drop)
+                if h_eff:
+                    kernel32.GlobalFree(h_eff)
                 log("⚠ 写 CF_HDROP 剪贴板失败")
                 return False
-            if cf_drop_effect:
-                h_eff = _alloc_global(effect_bytes)
-                if h_eff and not user32.SetClipboardData(cf_drop_effect, h_eff):
+            h_drop = None
+            if h_eff:
+                if not user32.SetClipboardData(cf_drop_effect, h_eff):
                     kernel32.GlobalFree(h_eff)
+                    h_eff = None
+                else:
+                    h_eff = None
         finally:
             user32.CloseClipboard()
     except Exception as exc:
+        if h_drop:
+            try:
+                kernel32.GlobalFree(h_drop)
+            except Exception:
+                pass
+        if h_eff:
+            try:
+                kernel32.GlobalFree(h_eff)
+            except Exception:
+                pass
         log("⚠ CF_HDROP 剪贴板异常：", repr(exc))
         return False
     return True
@@ -552,7 +601,9 @@ def _find_at_popup_hwnds():
 
         def _cb(h, _):
             try:
-                if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "Qt51514QWindowToolSaveBits":
+                if (win32gui.IsWindowVisible(h)
+                        and win32gui.GetClassName(h) == "Qt51514QWindowToolSaveBits"
+                        and window_belongs_to_wechat(h)):
                     out.append(int(h))
             except Exception:
                 pass
@@ -634,7 +685,8 @@ def _bg_clear_edit_box(hwnd, edit_ctrl, sleep=time.sleep, popup_hwnds=None):
 
 
 def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
-                               log=None, sleep=time.sleep):
+                               log=None, sleep=time.sleep,
+                               cancel_check=None, foreground_fn=None):
     """微信 4.2 独立子窗纯后台写入「真 @（U+FFFC 实体）+ 正文」，零抢前台焦点。
 
     流程：
@@ -648,6 +700,40 @@ def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
     norm = _norm_mention_candidates(mentions)
     if not norm or not hwnd or edit_ctrl is None:
         return False
+
+    def _cancelled():
+        if cancel_check is None:
+            return False
+        try:
+            return bool(cancel_check())
+        except Exception:
+            return False
+
+    def _took_over():
+        try:
+            fg_check = foreground_fn or foreground_is_popout
+            return bool(fg_check(int(hwnd)))
+        except Exception:
+            return False
+
+    def _post_utf16_units(target, s, delay=0.0):
+        """按 UTF-16 code unit 投递 WM_CHAR，支持非 BMP（Emoji 代理对）。"""
+        for ch in str(s or ""):
+            try:
+                units = ch.encode("utf-16-le")
+            except Exception:
+                continue
+            for off in range(0, len(units), 2):
+                unit = int.from_bytes(units[off:off + 2], "little")
+                u32.PostMessageW(target, 0x0102, unit, 1)
+            if delay:
+                sleep(delay)
+
+    def _utf16_units_count(s):
+        try:
+            return len(str(s or "").encode("utf-16-le")) // 2
+        except Exception:
+            return len(str(s or ""))
 
     try:
         import ctypes
@@ -691,9 +777,7 @@ def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
                     _bg_clear_edit_box(target_hwnd, edit_ctrl, sleep=sleep)
                     return False
 
-                for ch in query:
-                    u32.PostMessageW(target_hwnd, 0x0102, ord(ch), 1)
-                    sleep(0.025)
+                _post_utf16_units(target_hwnd, query, delay=0.025)
 
                 items = []
                 idx = -1
@@ -715,7 +799,7 @@ def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
                     # 再退删刚输入的 '@'+query，尝试下一个别名。
                     still_alive = [h for h in _find_at_popup_hwnds() if h not in before_popups]
                     _close_at_popups_safely(still_alive, sleep=sleep)
-                    for _ in range(len(query) + 1):
+                    for _ in range(_utf16_units_count(query) + 1):
                         u32.PostMessageW(target_hwnd, 0x0100, 0x08, 0x000E0001)
                         u32.PostMessageW(target_hwnd, 0x0101, 0x08, 0xC00E0001)
                         sleep(0.012)
@@ -760,15 +844,15 @@ def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
         # 3) 逐字纯后台投递正文（将换行转空格，严防 WM_CHAR 提前触发发送）
         clean_body = re.sub(r"[\r\n]+", " ", str(text or "")).strip()
         for ch in clean_body:
+            if _cancelled():
+                log("ℹ 纯后台正文写入被取消，中止且不清空输入框（防误清用户草稿）")
+                return False
+            if _took_over():
+                log("ℹ 用户已抢入前台，中止纯后台正文写入且不清空输入框（防误清用户草稿）")
+                return False
             if ord(ch) < 0x20:
                 continue
-            try:
-                units = ch.encode("utf-16-le")
-            except Exception:
-                continue
-            for off in range(0, len(units), 2):
-                unit = int.from_bytes(units[off:off + 2], "little")
-                u32.PostMessageW(target_hwnd, 0x0102, unit, 1)
+            _post_utf16_units(target_hwnd, ch)
             sleep(0.008)
         sleep(0.12)
         final_val = read_control_value(edit_ctrl) or ""
@@ -845,6 +929,11 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     draft_check = draft_fn or popout_has_draft
     write_mentions_fn = write_mentions_fn or write_mentions_and_text_bg
     mention_specs = _norm_mention_candidates(mentions)
+    def _call_segment_fn(fn, seg):
+        try:
+            return fn(seg, chat)
+        except TypeError:
+            return fn(seg)
     try:
         _since_self = (float(since_self_send_ms)
                        if since_self_send_ms is not None else None)
@@ -886,9 +975,9 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     if already_sent is None:
         already_sent = lambda _seg, _within=60: False
     if segment_sent is None:
-        segment_sent = lambda _seg: False
+        segment_sent = lambda _seg, _chat="": False
     if mark_sent is None:
-        mark_sent = lambda _seg: None
+        mark_sent = lambda _seg, _chat="": None
     if on_text_sent is None:
         on_text_sent = lambda _seg: None
     if on_image_sent is None:
@@ -1382,7 +1471,15 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             if seg_mentions:
                 at_ok = False
                 try:
-                    at_ok = bool(write_mentions_fn(hwnd, edit, seg_mentions, seg, log=log, sleep=sleep))
+                    try:
+                        at_ok = bool(write_mentions_fn(
+                            hwnd, edit, seg_mentions, seg, log=log, sleep=sleep,
+                            cancel_check=_cancelled,
+                            foreground_fn=lambda h: fg_check(h),
+                        ))
+                    except TypeError:
+                        at_ok = bool(write_mentions_fn(
+                            hwnd, edit, seg_mentions, seg, log=log, sleep=sleep))
                 except Exception as exc:
                     log("独立子窗纯后台真 @ 失败（降级普通发送）：%r" % (exc,))
                     at_ok = False
@@ -1404,7 +1501,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     if bg_at_sent:
                         return True
                     _bg_clear_edit_box(hwnd, edit, sleep=sleep)
-                    if already_sent(seg, 15) or segment_sent(seg):
+                    if already_sent(seg, 15) or _call_segment_fn(segment_sent, seg):
                         log("✨ 独立子窗纯后台真 @ 查库已确认（免降级双发）")
                         return True
                 # 降级：先复检门禁（防耗时窗口内主人刚切回微信/拉起输入法），再保留提醒人名字走 ValuePattern
@@ -1482,7 +1579,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     _restore_foreground_now()
                 if _confirm_after_enter(5.0, text_was_in_box=value_ok):
                     return True
-                if already_sent(seg, 60) or segment_sent(seg):
+                if already_sent(seg, 60) or _call_segment_fn(segment_sent, seg):
                     _forget_own_residue_if_clean(edit)
                     return True
                 # 补第二次回车前确认框里仍是我们的原文：主人补过字就绝不按回车，
@@ -1580,9 +1677,9 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     return _cancel_result()
                 if not segment:
                     continue
-                if segment_sent(segment) or already_sent(segment, 25):
+                if _call_segment_fn(segment_sent, segment) or already_sent(segment, 25):
                     log("独立子窗：这句刚发过，跳过：%s" % segment[:30])
-                    mark_sent(segment)
+                    _call_segment_fn(mark_sent, segment)
                     result["文字已发"] += 1
                     pending_mentions = []
                     continue
@@ -1593,7 +1690,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                         result["说"] = "文字没发出去"
                     return result
                 pending_mentions = []
-                mark_sent(segment)
+                _call_segment_fn(mark_sent, segment)
                 on_text_sent(segment)
                 result["文字已发"] += 1
                 if _cancelled():

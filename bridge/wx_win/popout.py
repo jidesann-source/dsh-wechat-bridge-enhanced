@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+import threading
 
 from wx_batch import match_popout_window
 
@@ -51,6 +52,75 @@ from .guards import (
     remember_cursor, remember_popout_residue, restore_cursor, restrict_to_wechat_processes,
     should_defer_fastpath, should_defer_focus_action, wait_for_user_idle, wait_for_user_idle_strict,
 )
+
+
+_POPOUT_PROTO_LOCK = threading.Lock()
+_POPOUT_PROTO_READY = set()
+
+
+def _ensure_popout_user32_protos(user32):
+    """为 popout 直接使用的 user32 API 一次性声明完整原型。"""
+    key = id(user32)
+    if key in _POPOUT_PROTO_READY:
+        return user32
+    with _POPOUT_PROTO_LOCK:
+        if key in _POPOUT_PROTO_READY:
+            return user32
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            def _set(name, argtypes=None, restype=None):
+                try:
+                    fn = getattr(user32, name)
+                except Exception:
+                    return
+                if argtypes is not None:
+                    try:
+                        fn.argtypes = argtypes
+                    except Exception:
+                        pass
+                if restype is not None:
+                    try:
+                        fn.restype = restype
+                    except Exception:
+                        pass
+
+            _set("GetForegroundWindow", [], wt.HWND)
+            _set("SetCursorPos", [wt.INT, wt.INT], wt.BOOL)
+            _set(
+                "mouse_event",
+                [wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t],
+                None,
+            )
+            _set(
+                "GetLastInputInfo",
+                [ctypes.c_void_p], wt.BOOL,
+            )
+        except Exception:
+            pass
+        _POPOUT_PROTO_READY.add(key)
+    return user32
+
+
+def _popout_user32(ctypes_mod=None):
+    """真实环境走带原型的 _priv_user32；单测假 ctypes 走其 windll.user32。"""
+    try:
+        if ctypes_mod is None:
+            import ctypes as ctypes_mod
+        if getattr(ctypes_mod, "WinDLL", None) is not None:
+            return _ensure_popout_user32_protos(_priv_user32())
+        windll = getattr(ctypes_mod, "windll", None)
+        u32 = getattr(windll, "user32", None) if windll is not None else None
+        if u32 is not None:
+            return u32
+    except Exception:
+        pass
+    try:
+        return _ensure_popout_user32_protos(_priv_user32())
+    except Exception:
+        return None
+
 
 def find_popout_input(root):
     """从独立窗根控件找 chat_input_field；新版点分 AutomationId 用 BFS 兜底。"""
@@ -514,7 +584,9 @@ def _click_point_transparent_safe(uia, x, y, *, right=False):
     try:
         import ctypes
 
-        u32 = ctypes.windll.user32
+        u32 = _popout_user32(ctypes)
+        if u32 is None:
+            return False
         u32.SetCursorPos(ix, iy)
         time.sleep(0.08)
         if right:
@@ -542,7 +614,8 @@ def _last_input_tick():
 
         info = _LASTINPUTINFO()
         info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
-        if _priv_user32().GetLastInputInfo(ctypes.byref(info)):
+        u32 = _popout_user32(ctypes)
+        if u32 is not None and u32.GetLastInputInfo(ctypes.byref(info)):
             return int(info.dwTime)
     except Exception:
         pass
@@ -600,7 +673,8 @@ def _detect_user_resumed(baseline, snap_fg, *, cfg=None, log=None,
 
     try:
         import ctypes
-        cur_fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        u32 = _popout_user32(ctypes)
+        cur_fg = int(u32.GetForegroundWindow() or 0) if u32 is not None else 0
         if cur_fg and cur_fg != int(snap_fg or 0) and not window_belongs_to_wechat(cur_fg):
             return True, "foreground_switched"
     except Exception:
@@ -623,7 +697,8 @@ def _restore_main_window_after_popout(snap, cfg=None, log=None, *, user_interrup
         # 若用户中途主动切回微信主窗看消息，绝不强行把它藏回去
         if user_interrupted:
             try:
-                cur_fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                u32 = _popout_user32(ctypes)
+                cur_fg = int(u32.GetForegroundWindow() or 0) if u32 is not None else 0
                 if cur_fg == int(hwnd):
                     log("ℹ 检测到用户已切回微信主窗，保留主窗可见不强制收起")
                     return
@@ -776,6 +851,14 @@ def popout_chat_window(chat, *, chat_id="", aliases=None, gui=None, uia=None,
         if main_hwnd:
             strong_foreground(main_hwnd, log)
             sleep(0.12)
+        # 抢前台后会话列表可能滚动/布局漂移：物理右键前重新读行矩形，确认原落点仍在行内
+        after_rect = _rect_from_ctrl(cell)
+        if not after_rect:
+            return {"ok": False, "chat": target_chat or target_id, "reason": "invalid_row_rect"}
+        if not (after_rect[0] <= pt[0] <= after_rect[2]
+                and after_rect[1] <= pt[1] <= after_rect[3]):
+            log("⚠ 自动弹子窗：抢前台后会话行矩形漂移，放弃右键（%s）" % (target_chat or target_id))
+            return {"ok": False, "chat": target_chat or target_id, "reason": "row_rect_drifted"}
         if not _click_point_transparent_safe(uia, pt[0], pt[1], right=True):
             return {"ok": False, "chat": target_chat or target_id, "reason": "right_click_failed"}
 
@@ -823,14 +906,12 @@ def popout_chat_window(chat, *, chat_id="", aliases=None, gui=None, uia=None,
                 w for w in cur_windows
                 if int(w.get("hwnd") or 0) and int(w.get("hwnd") or 0) not in before_hwnds
             ]
-            if len(newly) == 1:
-                return {
-                    "ok": True,
-                    "already": False,
-                    "chat": target_chat or target_id,
-                    "chat_id": target_id,
-                    "hwnd": int(newly[0].get("hwnd") or 0),
-                }
+            if newly:
+                # 新出现但未通过标题/别名/UIA 标题栏核验的子窗绝不盲认，
+                # 继续轮询等待权威字段补齐或匹配命中。
+                log("⚠ 自动弹子窗：发现未核验的新子窗（%r），继续等待身份确认（%s）" % (
+                    [int(w.get("hwnd") or 0) for w in newly],
+                    target_chat or target_id))
 
         log("⚠ 自动弹子窗：点击「独立窗口显示」后 %.1fs 内未检测到新子窗（%s）" % (
             float(timeout or 6.0), target_chat or target_id))
@@ -991,8 +1072,57 @@ def ensure_popout_windows(
         if uia is None and uia_factory is not None:
             uia = uia_factory()
 
+        if check_idle:
+            try:
+                baseline = _capture_input_baseline(sleep=sleep)
+            except Exception:
+                baseline = None
+
         for idx, item in enumerate(plan["missing"]):
-            if idx > 0 and check_idle:
+            if check_idle and idx == 0:
+                # 首个目标在懒加载/唤起后、真正抢前台右键前也做一次复检：
+                # 锁屏 / 全屏永远复检；用户活跃避让开启时再做活跃/IME 复检。
+                recheck = (
+                    user_resumed_fn
+                    if cfg.get("用户活跃避让", True)
+                    else None
+                )
+                if recheck is None:
+                    if cfg.get("用户活跃避让", True):
+                        recheck = lambda: _detect_user_resumed(
+                            baseline, (snap or {}).get("foreground"),
+                            cfg=cfg, log=log, locked_fn=locked_fn, fullscreen_fn=fullscreen_fn,
+                        )
+                    else:
+                        def recheck():
+                            try:
+                                if (locked_fn or is_desktop_locked)(log):
+                                    return True, "locked"
+                            except Exception:
+                                pass
+                            if cfg.get("全屏护航", True):
+                                try:
+                                    is_fs, _ = (fullscreen_fn or detect_fullscreen_app)(log)
+                                    if is_fs:
+                                        return True, "fullscreen"
+                                except Exception:
+                                    pass
+                            try:
+                                ime_on, _ime_why = detect_ime_active(log)
+                                if ime_on:
+                                    return True, "ime"
+                            except Exception:
+                                pass
+                            return False, ""
+                if recheck is not None:
+                    resumed, r_kind = recheck()
+                    if resumed:
+                        user_interrupted = True
+                        defer_kind = "user_resumed"
+                        defer_msg = "检测到主人恢复操作（%s），暂停自动弹子窗" % (r_kind or "activity")
+                        log("⏸ " + defer_msg)
+                        break
+            elif idx > 0 and check_idle:
                 resumed_check = user_resumed_fn or (
                     lambda: _detect_user_resumed(
                         baseline, (snap or {}).get("foreground"),

@@ -52,6 +52,19 @@ class GUITHREADINFO(ctypes.Structure):
     ]
 
 
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
 _ENUM_WINDOWS_PROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 _GUARDS_PROTO_LOCK = threading.Lock()
 _GUARDS_PROTO_STATE = {"user32": None, "imm32": None, "dwmapi": None}
@@ -114,7 +127,30 @@ def _ensure_guards_user32_protos(user32):
             user32, "OpenInputDesktop", [wt.DWORD, wt.BOOL, wt.DWORD], wt.HANDLE,
         )
         _set_win32_proto(user32, "CloseDesktop", [wt.HANDLE], wt.BOOL)
+        _set_win32_proto(
+            user32, "GetLastInputInfo",
+            [ctypes.POINTER(_LASTINPUTINFO)], wt.BOOL,
+        )
+        _set_win32_proto(
+            user32, "MonitorFromWindow",
+            [wt.HWND, wt.DWORD],
+            getattr(wt, "HMONITOR", wt.HANDLE),
+        )
+        _set_win32_proto(
+            user32, "GetMonitorInfoW",
+            [getattr(wt, "HMONITOR", wt.HANDLE), ctypes.POINTER(_MONITORINFO)],
+            wt.BOOL,
+        )
         _GUARDS_PROTO_STATE["user32"] = user32
+
+
+def _ensure_guards_kernel32_protos(kernel32):
+    """加锁的一次性懒初始化 guards 用到的 kernel32 函数原型。"""
+    with _GUARDS_PROTO_LOCK:
+        if _GUARDS_PROTO_STATE.get("kernel32") is kernel32:
+            return
+        _set_win32_proto(kernel32, "GetTickCount", [], wt.DWORD)
+        _GUARDS_PROTO_STATE["kernel32"] = kernel32
 
 
 def _ensure_guards_imm32_protos(imm32):
@@ -362,7 +398,7 @@ def detect_ime_active(log=None):
             log("IME 检测异常（按未激活放行）：", repr(exc))
         except Exception:
             pass
-        return _cached((False, ""))
+        return False, ""
 
 
 def has_typing_activity(idle_ms, ime_active, threshold_ms=4000):
@@ -685,9 +721,9 @@ def foreground_is_popout(hwnd, foreground=None):
         if not target:
             return False
         if foreground is None:
-            import ctypes
-
-            foreground = ctypes.windll.user32.GetForegroundWindow()
+            user32 = _priv_user32()
+            _ensure_guards_user32_protos(user32)
+            foreground = user32.GetForegroundWindow()
         return int(foreground or 0) == target
     except Exception:
         return False
@@ -822,16 +858,15 @@ def install_cursor_guard_click(u, log=None):
 def get_idle_ms():
     """用户离上一次键鼠输入过了多少毫秒；取不到返回一个很大的值（当作没人）。"""
     try:
-        import ctypes
-
-        class _LASTINPUTINFO(ctypes.Structure):
-            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
         info = _LASTINPUTINFO()
         info.cbSize = ctypes.sizeof(info)
-        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+        user32 = _priv_user32()
+        kernel32 = _priv_kernel32()
+        _ensure_guards_user32_protos(user32)
+        _ensure_guards_kernel32_protos(kernel32)
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
             return 10 ** 9
-        tick = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+        tick = kernel32.GetTickCount() & 0xFFFFFFFF
         return int((tick - int(info.dwTime)) & 0xFFFFFFFF)
     except Exception:
         return 10 ** 9
@@ -848,7 +883,8 @@ def wait_for_user_idle(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None,
 
 
 def wait_for_user_idle_strict(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None,
-                              threshold_ms=4000, max_wait_sec=30.0, ime_fn=None):
+                              threshold_ms=4000, max_wait_sec=30.0, ime_fn=None,
+                              cancel_check=None):
     """严格避让：等用户停手 threshold_ms 毫秒，最多等 max_wait_sec 秒。
 
     ``ime_fn`` 默认接 ``detect_ime_active``：只要它返回 True，即使键鼠 idle
@@ -865,9 +901,29 @@ def wait_for_user_idle_strict(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None
     idle_fn = idle_ms_fn or get_idle_ms
     ime_check = ime_fn or detect_ime_active
     sleeper = sleep_fn or time.sleep
-    waited = 0.0
+    try:
+        max_wait = max(0.0, float(max_wait_sec))
+    except (TypeError, ValueError):
+        max_wait = 0.0
+
+    def _cancelled():
+        if cancel_check is None:
+            return False
+        try:
+            return bool(cancel_check())
+        except Exception:
+            return False
+
+    start = time.monotonic()
+    logical_waited = 0.0
+
+    def _elapsed():
+        return max(0.0, time.monotonic() - start, logical_waited)
+
     reported = False
     while True:
+        if _cancelled():
+            return _elapsed(), False
         ime_active = False
         ime_reason = ""
         try:
@@ -880,22 +936,35 @@ def wait_for_user_idle_strict(cfg=None, log=None, idle_ms_fn=None, sleep_fn=None
         except Exception:
             ime_active = False
         try:
-            idle = int(idle_fn())
+                idle = int(idle_fn())
         except Exception:
             idle = 10 ** 9
         if not ime_active and idle >= float(threshold_ms):
-            return waited, True
-        if waited >= float(max_wait_sec):
+            if _cancelled():
+                return _elapsed(), False
+            return _elapsed(), True
+        waited = _elapsed()
+        if waited >= max_wait:
             return waited, False
         if not reported:
             if ime_active:
                 log("⏸ 输入法正在组合/选词（%s），先避让等停手再发（最多 %.0f 秒）" % (
-                    ime_reason or "IME", float(max_wait_sec)))
+                    ime_reason or "IME", max_wait))
             else:
-                log("⏸ 主人正在打字/用电脑，先避让等停手再发（最多 %.0f 秒）" % float(max_wait_sec))
+                log("⏸ 主人正在打字/用电脑，先避让等停手再发（最多 %.0f 秒）" % max_wait)
             reported = True
-        sleeper(0.5)
-        waited += 0.5
+        remaining = max_wait - _elapsed()
+        if remaining <= 0:
+            return _elapsed(), False
+        step = min(0.5, remaining)
+        before_sleep = time.monotonic()
+        sleeper(step)
+        if time.monotonic() <= before_sleep:
+            # 注入的假 sleep（单测）不会推进真实时钟，按请求步长推进逻辑等待；
+            # 生产环境用 monotonic 真实耗时计算。
+            logical_waited += step
+        if _cancelled():
+            return _elapsed(), False
 
 
 def is_fullscreen_rect(win_rect, mon_rect, process_name="", class_name="", tolerance=6):
@@ -928,12 +997,11 @@ def is_fullscreen_rect(win_rect, mon_rect, process_name="", class_name="", toler
 def detect_fullscreen_app(log=None):
     """检测当前前台是否为全屏游戏或全屏应用。返回 ``(is_fullscreen, process_name)``。"""
     try:
-        import ctypes
-        import ctypes.wintypes as wt
         import win32gui
         import win32process
 
-        user32 = ctypes.windll.user32
+        user32 = _priv_user32()
+        _ensure_guards_user32_protos(user32)
         hwnd = int(user32.GetForegroundWindow() or 0)
         if not hwnd or not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
             return False, ""
@@ -948,14 +1016,6 @@ def detect_fullscreen_app(log=None):
             proc_name = str(psutil.Process(int(pid)).name() or "")
         except Exception:
             proc_name = ""
-
-        class _MONITORINFO(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wt.DWORD),
-                ("rcMonitor", wt.RECT),
-                ("rcWork", wt.RECT),
-                ("dwFlags", wt.DWORD),
-            ]
 
         MONITOR_DEFAULTTONEAREST = 2
         hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)

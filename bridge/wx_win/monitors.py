@@ -106,6 +106,7 @@ def _ensure_monitor_user32_protos(user32):
             wt.BOOL,
         )
         _set_win32_proto(user32, "GetDpiForWindow", [wt.HWND], ctypes.c_uint)
+        _set_win32_proto(user32, "GetForegroundWindow", [], wt.HWND)
         _set_win32_proto(
             user32, "MonitorFromPoint",
             [_MONITOR_POINT, wt.DWORD],
@@ -692,7 +693,6 @@ def park_popout_windows(cfg=None, log=None, exclude_hwnd=None):
     cfg = cfg if isinstance(cfg, dict) else {}
     use_parking = bool(cfg.get("副屏常驻", True))
     try:
-        import ctypes
         import win32gui
 
         monitors = list_active_monitors()
@@ -701,7 +701,9 @@ def park_popout_windows(cfg=None, log=None, exclude_hwnd=None):
             exclude = int(exclude_hwnd or 0)
         except Exception:
             exclude = 0
-        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        user32 = _priv_user32()
+        _ensure_monitor_user32_protos(user32)
+        fg = int(user32.GetForegroundWindow() or 0)
         slot = 0
         parked = 0
         for window in enum_popout_windows(log):

@@ -4781,7 +4781,8 @@ def test_put_file_hdrop_payload_structure():
             freed.clear()
             assert wx_window.put_file_hdrop(gif_path) is False
             assert state["closed"] is True
-            assert len(freed) == 1
+            # 预分配阶段同时分配 h_drop 与 h_eff，SetClipboardData(CF_HDROP) 失败时两者均需释放防泄漏
+            assert len(freed) == 2
         finally:
             wx_window._priv_user32 = orig_u32
             wx_window._priv_kernel32 = orig_k32

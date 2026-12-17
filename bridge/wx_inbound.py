@@ -3,6 +3,8 @@
 """DSH 微信桥入站侧：图片明细 / 媒体落盘 / 批量群攒批 / on_message / 预热与乒乓统计。"""
 
 import contextlib
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import html
 import os
@@ -113,6 +115,61 @@ from wx_db_reader import (
     _REFER_BLOCK, _RE_REFER_CONTENT, _解引用转义,
     _提取svrid, 查找图消息按svrid,
 )
+
+
+_媒体锁_tls = threading.local()
+_待解码wxgf路径 = set()
+_待解码wxgf锁 = threading.Lock()
+
+
+def _原子写字节(path, data):
+    """同目录 .tmp + os.replace 原子写，失败清理临时文件。"""
+    p = str(path or "")
+    if not p:
+        return False
+    folder = os.path.dirname(os.path.abspath(p))
+    tmp = "%s.%d.%s.tmp" % (p, os.getpid(), os.urandom(4).hex())
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def _锁外解码wxgf(path):
+    """WXGF 解码移出媒体下载锁：读原始 .wxgf → 解码 → 原子写同目录图片。"""
+    p = str(path or "")
+    if not p or not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "rb") as f:
+            raw = f.read()
+        decoded = wx_wxgf.wxgf_to_image_bytes(raw)
+    except Exception:
+        return None
+    if not decoded:
+        return None
+    try:
+        img_bytes, ext = decoded
+    except Exception:
+        return None
+    out = os.path.splitext(p)[0] + "." + str(ext or "jpg")
+    if not _原子写字节(out, img_bytes):
+        return None
+    try:
+        if os.path.abspath(out) != os.path.abspath(p):
+            os.remove(p)
+    except Exception:
+        pass
+    return out
 
 
 def _提取引用内层XML(raw):
@@ -402,6 +459,13 @@ def _挂载wxgf解码适配层(dl):
 
     def _patched_write_decrypted(data: bytes, stem: str, save_dir=None) -> str:
         if isinstance(data, (bytes, bytearray)) and data[:4] == b"wxgf":
+            # 在媒体下载锁内只快速落原始 .wxgf，把耗时的 WXGF 解码留到锁外完成。
+            if getattr(_媒体锁_tls, "defer_wxgf_decode", False):
+                out = dl._out(save_dir, f"{stem}.wxgf")
+                if _原子写字节(out, bytes(data)):
+                    with _待解码wxgf锁:
+                        _待解码wxgf路径.add(os.path.abspath(out))
+                    return out
             try:
                 decoded = wx_wxgf.wxgf_to_image_bytes(bytes(data))
             except Exception as exc:
@@ -415,9 +479,8 @@ def _挂载wxgf解码适配层(dl):
             if decoded is not None:
                 img_bytes, ext = decoded
                 out = dl._out(save_dir, f"{stem}.{ext}")
-                with open(out, "wb") as f:
-                    f.write(img_bytes)
-                return out
+                if _原子写字节(out, img_bytes):
+                    return out
             # 解码失败时直接落原始 .wxgf，避免旧逻辑产出伪纯白 .jpg
             try:
                 log_warn("inbound", "wxgf 落盘解码硬失败，先落原始 .wxgf 等待缩略图/重解兜底",
@@ -425,9 +488,9 @@ def _挂载wxgf解码适配层(dl):
             except Exception:
                 pass
             out = dl._out(save_dir, f"{stem}.wxgf")
-            with open(out, "wb") as f:
-                f.write(data)
-            return out
+            if _原子写字节(out, bytes(data)):
+                return out
+            return ""
         return orig(data, stem, save_dir)
 
     dl._write_decrypted = _patched_write_decrypted
@@ -452,9 +515,9 @@ def _尝试桥接重解wxgf(dl, username: str, local_id: int, save_dir: str, sha
             return None
         img_bytes, ext = decoded
         out = os.path.join(save_dir, f"{username}_{local_id}_rescued.{ext}")
-        with open(out, "wb") as f:
-            f.write(img_bytes)
-        return out
+        if _原子写字节(out, img_bytes):
+            return out
+        return None
     except Exception as exc:
         try:
             log_warn("inbound", "桥接重解 wxgf 异常，降级缩略图/原图",
@@ -480,7 +543,28 @@ def install_inbound(ctx):
     # ---------- 收：图片 / 表情包落盘 ----------
 
     媒体 = {"下载器": None, "导入失败": False}
+    # 保留 媒体下载锁 作为下载器初始化 / 共享状态短临界区锁；实际下载按媒体类型分锁，
+    # 避免一个群的语音/视频长下载或超时拖死其他媒体与引用图反查。
     媒体下载锁 = threading.Lock()
+    媒体类型锁 = {
+        "图片": threading.Lock(),
+        "表情包": threading.Lock(),
+        "语音": threading.Lock(),
+        "视频": threading.Lock(),
+        "文件": threading.Lock(),
+    }
+
+    @contextlib.contextmanager
+    def _媒体类型锁(kind="文件", defer_wxgf=False):
+        lock = 媒体类型锁.get(str(kind or "文件")) or 媒体类型锁["文件"]
+        with lock:
+            prev = getattr(_媒体锁_tls, "defer_wxgf_decode", False)
+            if defer_wxgf:
+                _媒体锁_tls.defer_wxgf_decode = True
+            try:
+                yield
+            finally:
+                _媒体锁_tls.defer_wxgf_decode = prev
 
     def _取媒体下载器():
         with 媒体下载锁:
@@ -623,13 +707,20 @@ def install_inbound(ctx):
             ext = _图片后缀(data)
             if not ext:
                 return None
+            p = os.path.join(folder, name + "." + ext)
+            tmp = "%s.%d.%s.tmp" % (p, os.getpid(), os.urandom(4).hex())
             try:
-                p = os.path.join(folder, name + "." + ext)
-                with open(p, "wb") as f:
+                with open(tmp, "wb") as f:
                     f.write(data)
+                os.replace(tmp, p)
                 log("表情包落盘：%s（%d KB）" % (os.path.basename(p), len(data) // 1024))
                 return p
             except Exception as e:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
                 log("表情包写入失败：", repr(e))
                 return None
 
@@ -698,7 +789,7 @@ def install_inbound(ctx):
                 if not callable(fn):
                     continue
                 try:
-                    with 媒体下载锁:
+                    with _媒体类型锁("表情包"):
                         if local_id and user:
                             result = fn(user, local_id, save_dir=folder)
                         elif md5:
@@ -707,7 +798,7 @@ def install_inbound(ctx):
                             continue
                 except TypeError:
                     try:
-                        with 媒体下载锁:
+                        with _媒体类型锁("表情包"):
                             result = fn(md5) if md5 else None
                     except Exception as e:
                         log("表情包下载器 %s 调用失败：%r" % (name, e))
@@ -776,31 +867,28 @@ def install_inbound(ctx):
             if not local_id:
                 return None
             def _取一次(tier="best"):
-                with 媒体下载锁:
+                # 锁内只做下载/落盘；WXGF 重解码由适配层延迟到锁外进行。
+                with _媒体类型锁("图片", defer_wxgf=True):
                     return dl.download_image(
                         username, local_id, save_dir=folder, tier=tier, shard=msg.get("shard")
                     )
 
             p = _取一次()
-            # 2026-11-29：微信是异步落盘的，消息刚到常常只写好 _t.dat（缩略图）、甚至还没写。
-            # 以前看一眼就走，实测 13 张图里 9 张交给模型的是 4~17 KB 的缩略图。
-            # 只在「没拿到」或「只拿到缩略图」时等 1.5 秒再问一次；只重试一次，
-            # 免得拖住监听线程（每条图消息最坏多等 1.5 秒）。
-            if wait_retry and (not p or "_thumb" in os.path.basename(p)):
-                time.sleep(1.5)
-                p2 = _取一次()
-                if p2 and (not p or "_thumb" not in os.path.basename(p2)):
-                    if "_thumb" not in os.path.basename(p2):
-                        log("图片重试后拿到非缩略图档：%s" % os.path.basename(p2))
-                    else:
-                        log("图片重试后拿到缩略图档：%s" % os.path.basename(p2))
-                    p = p2
-                if not p:
-                    time.sleep(1.5)
-                    p3 = _取一次()
-                    if p3:
-                        log("图片二次重试落盘：%s" % os.path.basename(p3))
-                        p = p3
+            # 不再在监听热路径同步 sleep 重试；批量群由出池前补捞兜底，单条立即返回现有档。
+            if not p:
+                log("图片暂未落盘（不阻塞监听，等待后续补捞）：%s" % username)
+            if p:
+                _deferred = False
+                with _待解码wxgf锁:
+                    _ap = os.path.abspath(str(p))
+                    if _ap in _待解码wxgf路径:
+                        _待解码wxgf路径.discard(_ap)
+                        _deferred = True
+                if _deferred:
+                    _decoded = _锁外解码wxgf(p)
+                    if _decoded:
+                        log("WXGF 锁外解码成功：%s" % os.path.basename(_decoded))
+                        p = _decoded
             if p and os.path.isfile(p) and os.path.getsize(p) > 0:
                 # 微信 4.x 普通图片很多是 wxgf（HEVC）容器，wechatauto 只解首帧。
                 # 实测本机 99 张 ffmpeg 转出的 jpg 里 24 张是纯白（首帧/透明层丢失），
@@ -921,8 +1009,8 @@ def install_inbound(ctx):
         p = ""
         try:
             dl = _取媒体下载器()
-            with 媒体下载锁:
-                p = 反查并落盘引用图(db, dl, chat, keys)
+            # 反查可能跑在 _带超时调用 的孤儿线程里：绝不长期持有媒体下载锁。
+            p = 反查并落盘引用图(db, dl, chat, keys)
             if p:
                 return p
         except Exception as exc:  # noqa: BLE001
@@ -1099,7 +1187,7 @@ def install_inbound(ctx):
             local_id = int(msg.get("local_id") or 0)
             if not local_id:
                 return None
-            with 媒体下载锁:
+            with _媒体类型锁("语音"):
                 return dl.download_voice(
                     username, local_id, save_dir=folder,
                     shard=msg.get("shard"), to_wav=True,
@@ -1154,7 +1242,7 @@ def install_inbound(ctx):
                 return None, None
 
             def _取一次():
-                with 媒体下载锁:
+                with _媒体类型锁("视频"):
                     return dl.download_video(
                         username, local_id, save_dir=folder, shard=msg.get("shard")
                     )
@@ -1253,6 +1341,10 @@ def install_inbound(ctx):
         except Exception:
             log("视频解析结果投递失败：", traceback.format_exc(limit=2))
 
+    _附件扫描缓存 = {}
+    _附件扫描缓存锁 = threading.Lock()
+    _附件扫描缓存TTL = 5.0
+
     def _保存附件文件(msg, username, filename="", subdir="files", max_wait_rounds=8):
         """保存微信文件附件（type=6 的视频/文档等）：先走 MediaDownloader.download_file，再兜底扫 msg/file。"""
         if 媒体["导入失败"]:
@@ -1264,6 +1356,102 @@ def install_inbound(ctx):
         msg_ct = float(msg.get("create_time") or 0)
         min_mtime = (msg_ct - 300.0) if msg_ct > 0 else 0.0
 
+        expected_size = 0
+        for _k in ("file_size", "filesize", "size", "total_len", "totallen", "file_len"):
+            try:
+                _v = int(msg.get(_k) or 0)
+            except Exception:
+                _v = 0
+            if _v > 0:
+                expected_size = _v
+                break
+        if expected_size <= 0:
+            _raw = str(msg.get("content") or "")
+            for _pat in (r"<totallen>\s*(\d+)\s*</totallen>",
+                         r"<file_size>\s*(\d+)\s*</file_size>",
+                         r"<filesize>\s*(\d+)\s*</filesize>"):
+                _m = re.search(_pat, _raw, re.I)
+                if _m:
+                    try:
+                        expected_size = int(_m.group(1))
+                    except Exception:
+                        expected_size = 0
+                    if expected_size > 0:
+                        break
+
+        cache_key = (
+            str(getattr(db, "account_dir", "") or ""),
+            str(username or ""),
+            local_id,
+            fname.lower(),
+            expected_size,
+        )
+        with _附件扫描缓存锁:
+            _hit = _附件扫描缓存.get(cache_key)
+            if _hit and _hit[0] > time.time():
+                _cached = _hit[1]
+                if _cached is None:
+                    return None
+                try:
+                    if os.path.isfile(_cached) and os.path.getsize(_cached) > 0:
+                        return _cached
+                except OSError:
+                    pass
+            if _hit:
+                _附件扫描缓存.pop(cache_key, None)
+
+        def _月份目录(base, ref_ts):
+            try:
+                y, m = time.localtime(ref_ts)[:2]
+            except Exception:
+                y, m = time.localtime()[:2]
+            out = []
+            for _ in range(2):
+                out.append("%04d-%02d" % (y, m))
+                m -= 1
+                if m <= 0:
+                    m = 12
+                    y -= 1
+            return out
+
+        def _文件名匹配(fn):
+            if fn.lower() == fname.lower():
+                return True
+            stem, ext = os.path.splitext(fname)
+            low_ext = ext.lower()
+            s2, e2 = os.path.splitext(fn)
+            if low_ext and e2.lower() == low_ext:
+                return s2 == stem or re.sub(r"\s*[\(（]\d+[\)）]$", "", s2) == stem
+            return False
+
+        def _候选合格(full_f):
+            try:
+                if not os.path.isfile(full_f):
+                    return False
+                st = os.stat(full_f)
+            except OSError:
+                return False
+            if st.st_size <= 0:
+                return False
+            if expected_size > 0 and int(st.st_size) != int(expected_size):
+                return False
+            if min_mtime and st.st_mtime < min_mtime:
+                return False
+            return True
+
+        def _扫目录(root):
+            found = []
+            if not root or not os.path.isdir(root):
+                return found
+            for froot, _, ffiles in os.walk(root):
+                for fn in ffiles:
+                    if not _文件名匹配(fn):
+                        continue
+                    full_f = os.path.join(froot, fn)
+                    if _候选合格(full_f):
+                        found.append(full_f)
+            return found
+
         def _扫微信文件目录():
             if not fname:
                 return None
@@ -1272,38 +1460,48 @@ def install_inbound(ctx):
                 fbase = os.path.join(acc_dir, "msg", "file") if acc_dir else ""
                 if not fbase or not os.path.isdir(fbase):
                     return None
-                stem, ext = os.path.splitext(fname)
-                low_name = fname.lower()
-                low_ext = ext.lower()
+                ref_ts = time.time()
                 cands = []
-                for froot, _, ffiles in os.walk(fbase):
-                    for fn in ffiles:
-                        full_f = os.path.join(froot, fn)
-                        if min_mtime:
-                            try:
-                                if os.path.getmtime(full_f) < min_mtime:
-                                    continue
-                            except OSError:
-                                continue
-                        if fn.lower() == low_name:
-                            cands.append(full_f)
-                            continue
-                        s2, e2 = os.path.splitext(fn)
-                        if low_ext and e2.lower() == low_ext:
-                            if s2 == stem or re.sub(r"\s*[\(（]\d+[\)）]$", "", s2) == stem:
-                                cands.append(full_f)
+                # 优先本月/上月 YYYY-MM 子目录，缩小同名文件跨群误配窗口。
+                for _ym in _月份目录(fbase, ref_ts):
+                    _mdir = os.path.join(fbase, _ym)
+                    if os.path.isdir(_mdir):
+                        cands.extend(_扫目录(_mdir))
+                if not cands:
+                    cands = _扫目录(fbase)
                 if not cands:
                     return None
-                cands.sort(key=os.path.getmtime, reverse=True)
+                if msg_ct > 0:
+                    cands.sort(key=lambda p: (
+                        abs(os.path.getmtime(p) - msg_ct),
+                        -os.path.getmtime(p),
+                    ))
+                else:
+                    cands.sort(key=os.path.getmtime, reverse=True)
                 return cands[0]
             except Exception:
                 return None
+
+        def _带缓存扫描():
+            res = _扫微信文件目录()
+            with _附件扫描缓存锁:
+                if res:
+                    _附件扫描缓存[cache_key] = (time.time() + _附件扫描缓存TTL, res)
+                else:
+                    _附件扫描缓存.pop(cache_key, None)
+                if len(_附件扫描缓存) > 200:
+                    _now = time.time()
+                    for _ck in [k for k, v in list(_附件扫描缓存.items()) if v[0] <= _now]:
+                        _附件扫描缓存.pop(_ck, None)
+                    while len(_附件扫描缓存) > 200:
+                        _附件扫描缓存.pop(next(iter(_附件扫描缓存)), None)
+            return res
 
         def _取一次():
             try:
                 dl = _取媒体下载器()
                 if local_id and hasattr(dl, "download_file"):
-                    with 媒体下载锁:
+                    with _媒体类型锁("文件"):
                         p = dl.download_file(
                             username, local_id, save_dir=folder, shard=msg.get("shard"),
                         )
@@ -1314,10 +1512,13 @@ def install_inbound(ctx):
                         )
                         p = subs[0] if subs else None
                     if p and os.path.isfile(p) and os.path.getsize(p) > 0:
-                        return p
+                        if expected_size > 0 and int(os.path.getsize(p)) != int(expected_size):
+                            log("附件落盘大小与消息声明不符，改走目录校验：%s" % os.path.basename(str(p)))
+                        else:
+                            return p
             except Exception:
                 pass
-            return _扫微信文件目录()
+            return _带缓存扫描()
 
         path = _取一次()
         if not path:
@@ -1464,7 +1665,7 @@ def install_inbound(ctx):
     批已发言 = {}           # batchId -> True（保序 dict，之后的 [不回] 不再记账）
     批已记 = {}             # batchId -> True（保序 dict，混合批多包只记一次）
     预热锁 = threading.Lock()
-    已预热图 = set()        # 进程内已通知宿主预热的本地路径（防短时重复发 HTTP）
+    已预热图 = OrderedDict()  # 保序记录已通知宿主预热的本地路径（防短时重复发 HTTP）
 
     def _预热看图(paths, img_type="图片", details=None, trace_id="", msg_id=""):
         """群批落盘后后台通知宿主预热看图：按每张图自身 wxKind 分组预热，避免混批串提示词。"""
@@ -1481,8 +1682,13 @@ def install_inbound(ctx):
                 if not sp or sp in 已预热图:
                     continue
                 if len(已预热图) >= 500:
-                    已预热图.clear()
-                已预热图.add(sp)
+                    # 达到上限保序淘汰较旧一半，避免一次性全清导致短时重复预热风暴。
+                    for _ in range(max(1, len(已预热图) // 2)):
+                        try:
+                            已预热图.popitem(last=False)
+                        except Exception:
+                            break
+                已预热图[sp] = True
                 待发.append(sp)
         if not 待发:
             return
@@ -1793,6 +1999,292 @@ def install_inbound(ctx):
             elif typ in ("续聊", "continue"):
                 _记续聊(chat, bid)
 
+    _批执行器状态 = {"pool": None, "lock": threading.Lock()}
+
+    def _取批执行器():
+        with _批执行器状态["lock"]:
+            if _批执行器状态["pool"] is None:
+                _批执行器状态["pool"] = ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix="wx-batch-send")
+            return _批执行器状态["pool"]
+
+    def _批结果可重试(r):
+        if not isinstance(r, dict):
+            return True
+        if r.get("ok") is True:
+            return False
+        try:
+            status = int(r.get("httpStatus") or r.get("status") or 0)
+        except Exception:
+            status = 0
+        if status:
+            return status >= 500 or status in (408, 425, 429)
+        if (r.get("retryable") is False or r.get("retry") is False
+                or r.get("重试") is False or r.get("可重试") is False
+                or r.get("无需重传") or r.get("拒收") or r.get("永久失败")):
+            return False
+        return True
+
+    def _批提交成功(chat, task, consumed_ids):
+        with 批锁:
+            if task.get("pp_clear"):
+                批乒乓态.pop(chat, None)
+            elif task.get("pp_next") is not None:
+                批乒乓态[chat] = task.get("pp_next")
+            batchId = str(task.get("batchId") or "")
+            if batchId:
+                批乒乓标签[batchId] = task.get("pp_tag") or {}
+                if len(批乒乓标签) > 500:
+                    for _old_bid in list(批乒乓标签.keys())[:-250]:
+                        批乒乓标签.pop(_old_bid, None)
+                if task.get("点名"):
+                    批点名[batchId] = True
+                    if len(批点名) > 500:
+                        for _old_bid in list(批点名.keys())[:-250]:
+                            批点名.pop(_old_bid, None)
+            cur = 批.get(chat)
+            if cur is not None:
+                remain_rows = [
+                    r for r in (cur.get("rows") or []) if id(r) not in consumed_ids
+                ]
+                if remain_rows:
+                    cur["rows"] = remain_rows
+                    cur["首"] = time.time()
+                    cur["_在途"] = False
+                    cur.pop("_在途开始", None)
+                    cur["_频率已扣"] = False
+                    cur["_重试"] = 0
+                    cur["_下次重试"] = 0.0
+                    cur.pop("_batchId", None)
+                else:
+                    批.pop(chat, None)
+
+    def _批提交失败(chat, task, consumed_ids, retryable=True):
+        now = time.time()
+        max_retry = 3
+        try:
+            max_retry = max(0, int(CFG.get("批发送重试上限", 3)))
+        except Exception:
+            max_retry = 3
+        scheduled = 0
+        with 批锁:
+            cur = 批.get(chat)
+            if cur is None:
+                return
+            all_ids = {id(r) for r in (task.get("rows_all") or [])}
+            fail_ids = all_ids - set(consumed_ids)
+            attempt = int(cur.get("_重试") or 0) + 1
+            if bool(retryable) and attempt <= max_retry:
+                cur["rows"] = [
+                    r for r in (cur.get("rows") or []) if id(r) not in consumed_ids
+                ]
+                cur["_在途"] = False
+                cur.pop("_在途开始", None)
+                cur["_重试"] = attempt
+                cur["_下次重试"] = now + min(30.0, 2.0 ** attempt)
+                cur["_频率已扣"] = True
+                scheduled = attempt
+            else:
+                remaining = [
+                    r for r in (cur.get("rows") or [])
+                    if id(r) not in consumed_ids and id(r) not in fail_ids
+                ]
+                if remaining:
+                    cur["rows"] = remaining
+                    cur["首"] = now
+                    cur["_在途"] = False
+                    cur.pop("_在途开始", None)
+                    cur["_频率已扣"] = False
+                    cur["_重试"] = 0
+                    cur["_下次重试"] = 0.0
+                    cur.pop("_batchId", None)
+                else:
+                    批.pop(chat, None)
+        if scheduled:
+            log("⚠ 批量转发失败，保留批次等待重试（%s，第 %d/%d 次，%.0f 秒后）：%s" % (
+                task.get("batchId") or "-", scheduled, max_retry,
+                min(30.0, 2.0 ** scheduled), chat))
+        elif bool(retryable):
+            log("⚠ 批量转发重试达上限，丢弃旧批次（%s）：%s" % (
+                task.get("batchId") or "-", chat))
+
+    def _执行批发送(chat, task):
+        trace = task.get("trace") or new_trace_id()
+        rows = task.get("rows") or []
+        rows_all = task.get("rows_all") or []
+        consumed_ids = set()
+        try:
+            # 耗时图片补捞下沉到受控工作线程，不阻塞 _批线程 调度其它群。
+            for _pr in rows:
+                _up = _pr.get("缩略待升级")
+                if not (isinstance(_up, dict) and _up.get("msg") and _up.get("username")):
+                    continue
+                try:
+                    _p_hd = _保存图片(_up["msg"], _up["username"], wait_retry=False)
+                except Exception:
+                    _p_hd = None
+                if not _p_hd:
+                    continue
+                _old_t = str(_up.get("thumb") or "")
+                _is_thumb = "_thumb" in os.path.basename(_p_hd)
+                if not _old_t:
+                    _cur_imgs = list(_pr.get("图") or [])
+                    if _p_hd not in _cur_imgs:
+                        _cur_imgs.insert(0, _p_hd)
+                    _pr["图"] = _cur_imgs
+                    _kind = wx_kind_for_image_type(_up.get("kind") or "图片")
+                    _cur_details = list(_pr.get("图明细") or [])
+                    if not any(isinstance(_d, dict) and _d.get("path") == _p_hd
+                               for _d in _cur_details):
+                        _cur_details.insert(0, build_image_detail(
+                            _p_hd, _kind, sender=_pr.get("谁") or ""))
+                    _pr["图明细"] = _cur_details
+                    if not _pr.get("图型"):
+                        _pr["图型"] = str(_up.get("kind") or "图片")
+                    if not _is_thumb:
+                        _pr.pop("缩略待升级", None)
+                        log("图片出池前补捞成功：%s" % os.path.basename(_p_hd))
+                    else:
+                        log("图片出池前补捞到缩略图：%s" % os.path.basename(_p_hd))
+                elif not _is_thumb:
+                    _pr["图"] = [(_p_hd if _x == _old_t else _x) for _x in (_pr.get("图") or [])]
+                    _upd_details = []
+                    for _d in (_pr.get("图明细") or []):
+                        if isinstance(_d, dict) and _d.get("path") == _old_t:
+                            _nd = dict(_d)
+                            _nd["path"] = _p_hd
+                            if _nd.get("wxKind") == "image":
+                                _nd["staticMemeCandidate"] = bool(
+                                    is_static_meme_candidate(_p_hd))
+                            _upd_details.append(_nd)
+                        else:
+                            _upd_details.append(_d)
+                    _pr["图明细"] = _upd_details
+                    for _ref in (_pr.get("表情引用") or []):
+                        if isinstance(_ref, dict) and _ref.get("path") == _old_t:
+                            _ref["path"] = _p_hd
+                    _pr.pop("缩略待升级", None)
+                    log("图片出池前已升级为高清图：%s" % os.path.basename(_p_hd))
+            pkgs = plan_packages(rows, is_master)
+            if not pkgs:
+                _批提交成功(chat, task, {id(r) for r in rows_all})
+                return
+            mixed = len(pkgs) > 1 or (
+                pkgs[0]["owner"] and len(pkgs[0]["rows"]) < len(rows))
+            failed_retryable = False
+            permanent_rejected = False
+            for i, pk in enumerate(pkgs):
+                pkg_rows = pk["rows"]
+                _hint = hint_for(pk, mixed, self_nick=_本机账号信息()[0])
+                if task.get("pp_tag") and task["pp_tag"].get("wrapup") and not pk.get("owner"):
+                    _wrap_tip = "（已和群里标记 AI 号连续互聊多轮：觉得该收了就自然收尾或回 [不回]；正吵在兴头上还想接话，就在回复末尾附 [继续聊]（系统会自动剥离不发出），本轮不熄火。）"
+                    _hint = (_hint + " " + _wrap_tip).strip() if _hint else _wrap_tip
+                正文 = batch_text(chat, pkg_rows, _hint)
+                最后 = pkg_rows[-1]
+                batch_senders = []
+                _seen_sid = set()
+                for _pr in pkg_rows:
+                    _sid = str(_pr.get("sid") or "").strip()
+                    _snm = str(_pr.get("谁") or "").strip()
+                    if _sid and _snm and _sid not in _seen_sid:
+                        _seen_sid.add(_sid)
+                        batch_senders.append({"wxid": _sid, "name": _snm})
+                _图型列表 = [str(_pr.get("图型") or "").strip() for _pr in pkg_rows if _pr.get("图")]
+                _批图型 = "图片"
+                for _优先 in ("文档扫描页", "视频画面拼图", "视频号封面", "视频封面", "表情包"):
+                    if any(_优先 in _t for _t in _图型列表):
+                        _批图型 = _优先
+                        break
+                _批表情引用 = []
+                for _pr in pkg_rows:
+                    for _ref in (_pr.get("表情引用") or []):
+                        if isinstance(_ref, dict) and _ref.get("handle") \
+                                and _ref.get("path") \
+                                and not any(_x.get("handle") == _ref["handle"]
+                                            for _x in _批表情引用):
+                            _批表情引用.append(_ref)
+                _包图片 = image_paths_for(pkg_rows)
+                _包明细 = build_batch_image_details(pkg_rows, limit=3)
+                _批_msg_ids = [
+                    str(_pr.get("msgId") or "") for _pr in pkg_rows
+                    if str(_pr.get("msgId") or "")
+                ][:10]
+                _批_msg_id = str((pkg_rows[-1] or {}).get("msgId") or "")
+                _post_t0 = time.time()
+                try:
+                    r = _http_json_traced("/dsh-wechat-bridge/receive", {
+                        "text": 正文,
+                        "chat": chat,
+                        "chatId": task.get("id") or "",
+                        "chatType": "group",
+                        "sender": 最后["谁"],
+                        "senderId": 最后["sid"],
+                        "batchSenders": batch_senders,
+                        "atMe": pk["at_me"],
+                        "selfNick": _本机账号信息()[0],
+                        "startupGapContext": _gap_context_for_receive(
+                            task.get("id") or "", chat, True, True),
+                        "batchId": task.get("batchId") or "",
+                        "图片": _包图片,
+                        "图片类型": _批图型,
+                        "图片明细": _包明细,
+                        "表情引用": _批表情引用,
+                        "traceId": trace,
+                        "msgId": _批_msg_id,
+                        "msgIds": _批_msg_ids,
+                        "receivedAtMs": int(time.time() * 1000),
+                    }, timeout=60 if _包图片 else 20, trace_id=trace)
+                except Exception as exc:
+                    r = {"ok": False, "说": "网络/异常: %s" % exc}
+                if not isinstance(r, dict):
+                    r = {"ok": False, "说": "not_dict"}
+                ok = bool(r.get("ok"))
+                _post_cost = round((time.time() - _post_t0) * 1000.0, 1)
+                _post_err = "" if ok else str(r.get("说") or "not_ok")[:200]
+                if ok:
+                    log_info("inbound", "批量转发成功", trace=trace,
+                             event="inbound.post", batchId=task.get("batchId") or "",
+                             msgCount=len(pkg_rows), imgCount=len(_包图片),
+                             costMs=_post_cost, ok=True, err="")
+                else:
+                    log_warn("inbound", "批量转发失败", trace=trace,
+                             event="inbound.post", batchId=task.get("batchId") or "",
+                             msgCount=len(pkg_rows), imgCount=len(_包图片),
+                             costMs=_post_cost, ok=False, err=_post_err)
+                if not ok:
+                    if _批结果可重试(r):
+                        failed_retryable = True
+                        log("⚠ 批量没送进去（稍后重试）：%s ｜ %s" % (r.get("说"), chat))
+                        break
+                    permanent_rejected = True
+                    consumed_ids.update(id(_sr) for _sr in pkg_rows)
+                    log("⚠ 批量被宿主拒收（不重传）：%s ｜ %s" % (r.get("说"), chat))
+                    break
+                for _sr in pkg_rows:
+                    consumed_ids.add(id(_sr))
+                if i == 0:
+                    log("批量转发（%d 条 / 跨 %.0f 秒）：%s" % (
+                        len(pkg_rows), float(task.get("末") or 0) - float(task.get("首") or 0), chat))
+                else:
+                    log("外人点名：补一包（%d 条）：%s" % (len(pkg_rows), chat))
+            if failed_retryable:
+                _批提交失败(chat, task, consumed_ids, retryable=True)
+                return
+            _批提交成功(chat, task, {id(r) for r in rows_all})
+            if mixed and not permanent_rejected:
+                _skipped_rows = [r for r in rows if id(r) not in consumed_ids]
+                if _skipped_rows:
+                    _上报群友样本(chat, task.get("id") or "", _skipped_rows)
+                log("混合批：主人 %d 行进 DSH，外人 %d 行只记日记（%s）" % (
+                    len(pkgs[0]["rows"]), len(rows) - len(pkgs[0]["rows"]), chat))
+        except Exception:
+            log_exc("inbound", "批处理出错", trace=trace,
+                    event="inbound.error", level="ERROR")
+            try:
+                _批提交失败(chat, task, consumed_ids, retryable=True)
+            except Exception:
+                pass
+
     def _批线程():
         _批trace = ""
         while not _stop_event.wait(2):
@@ -1803,18 +2295,23 @@ def install_inbound(ctx):
                 for chat in list(批.keys()):
                     with 批锁:
                         b = 批.get(chat)
-                        if b:
-                            近期 = list(批近期.get(chat) or [])
-                            上次发言 = float(批上次发言.get(chat) or 0)
-                            退避 = int(批退避.get(chat) or 0)
-                            连聊 = int(批连聊.get(chat) or 0)
-                            上次消息 = float(批上次消息.get(chat) or 0)
-                            抖动 = float(b.get("jitter") or 0.0)
-                    if not b:
+                        if not b:
+                            continue
+                        # 锁内拷贝快照，后续 pacing 不再读写可变 batch rows。
+                        rows_snap = list(b["rows"])
+                        近期 = list(批近期.get(chat) or [])
+                        上次发言 = float(批上次发言.get(chat) or 0)
+                        退避 = int(批退避.get(chat) or 0)
+                        连聊 = int(批连聊.get(chat) or 0)
+                        上次消息 = float(批上次消息.get(chat) or 0)
+                        抖动 = float(b.get("jitter") or 0.0)
+                        在途 = bool(b.get("_在途"))
+                        重试次数 = int(b.get("_重试") or 0)
+                        下次重试 = float(b.get("_下次重试") or 0.0)
+                    if not b or 在途:
                         continue
-                    闲 = now - b["末"]
-                    长 = now - b["首"]
-                    # 群静默超过 15 分钟：旧退避自动归零（即使这批还挂着）
+                    闲 = now - float(b.get("末") or now)
+                    长 = now - float(b.get("首") or now)
                     if 退避 and 上次消息 and now - 上次消息 >= BACKOFF_IDLE_RESET_SEC:
                         with 批锁:
                             批退避[chat] = 0
@@ -1824,46 +2321,89 @@ def install_inbound(ctx):
                         with 批锁:
                             批连聊[chat] = 0
                         连聊 = 0
-                    节奏 = batch_pacing(
-                        b["rows"], now, 基准最短, 基准静默, 基准最长,
-                        recent=近期, idle=闲, last_spoke_at=上次发言,
-                        backoff_streak=退避, adaptive=自适应,
-                        consecutive_replies=连聊, jitter=抖动)
-                    if 节奏.get("backoff_reset"):
-                        with 批锁:
-                            批连聊[chat] = 0
+                    if 重试次数:
+                        if now < 下次重试:
+                            continue
+                    else:
+                        节奏 = batch_pacing(
+                            rows_snap, now, 基准最短, 基准静默, 基准最长,
+                            recent=近期, idle=闲, last_spoke_at=上次发言,
+                            backoff_streak=退避, adaptive=自适应,
+                            consecutive_replies=连聊, jitter=抖动)
+                        if 节奏.get("backoff_reset"):
+                            with 批锁:
+                                批连聊[chat] = 0
+                                if 退避:
+                                    批退避[chat] = 0
                             if 退避:
-                                批退避[chat] = 0
-                        if 退避:
-                            log("批反馈（%s）：本批有人点名 → [不回] 退避归零" % chat)
-                    最短秒 = float(节奏["min"])
-                    静默秒 = float(节奏["silence"])
-                    最长秒 = float(节奏["max"])
-                    # 够「最短攒够」且安静下来，或者已经等太久，才打包
-                    if not ((长 >= 最短秒 and 闲 >= 静默秒) or 长 >= 最长秒):
-                        continue                  # 还在攒，接着等
-                    if 闲 > 过期秒:
-                        with 批锁:
-                            expired_b = 批.pop(chat, None)
-                        if expired_b and expired_b.get("rows"):
-                            _上报群友样本(chat, expired_b.get("id") or "", expired_b["rows"])
-                        log("批量过期（%.0f 秒没人说话）丢掉：%s" % (闲, chat))
-                        continue
-                    if not 频率允许(chat):
-                        continue                  # 频率闸没过，接着攒
+                                log("批反馈（%s）：本批有人点名 → [不回] 退避归零" % chat)
+                        最短秒 = float(节奏["min"])
+                        静默秒 = float(节奏["silence"])
+                        最长秒 = float(节奏["max"])
+                        if not ((长 >= 最短秒 and 闲 >= 静默秒) or 长 >= 最长秒):
+                            continue
+                        if 闲 > 过期秒:
+                            # 复检：锁间隙里如果又进了新消息，绝不能把新批误当过期丢掉。
+                            with 批锁:
+                                cur = 批.get(chat)
+                                if (not cur or cur.get("_在途")
+                                        or (now - float(cur.get("末") or 0)) <= 过期秒):
+                                    expired_b = None
+                                else:
+                                    expired_b = 批.pop(chat, None)
+                            if expired_b is None:
+                                continue
+                            if expired_b.get("rows"):
+                                _上报群友样本(chat, expired_b.get("id") or "", expired_b["rows"])
+                            log("批量过期（%.0f 秒没人说话）丢掉：%s" % (闲, chat))
+                            continue
+                    # 频率闸只在本批首次发送时扣一次，失败重试不重复扣减。
                     with 批锁:
-                        b = 批.pop(chat, None)
-                    if not b or not b["rows"]:
-                        continue
-                    rows = b["rows"][-20:]
-                    _批trace = new_trace_id()
-                    # AI 乒乓防线：只拦与标记 AI 号的无真人插话连续互飙；
-                    # 就算对方 @ 我也不解冻，但主人或任意真人插一句立刻解冻，不回放积压废话。
-                    if not CFG.get("AI乒乓防线", True):
-                        # 总开关关闭：不拦截、清理残留停火状态，直接放行
+                        _cur_b = 批.get(chat)
+                        if not _cur_b or _cur_b.get("_在途"):
+                            continue
+                        _频率已扣 = bool(_cur_b.get("_频率已扣"))
+                    if not _频率已扣:
+                        if not 频率允许(chat):
+                            continue
                         with 批锁:
-                            批乒乓态.pop(chat, None)
+                            _cur_b = 批.get(chat)
+                            if not _cur_b or _cur_b.get("_在途"):
+                                continue
+                            _cur_b["_频率已扣"] = True
+                    with 批锁:
+                        b2 = 批.get(chat)
+                        if not b2 or b2.get("_在途"):
+                            continue
+                        rows_all = list(b2.get("rows") or [])
+                        if not rows_all:
+                            continue
+                        send_rows = rows_all[-20:]
+                        b2["_在途"] = True
+                        b2["_在途开始"] = time.time()
+                        batchId = str(b2.get("_batchId") or "")
+                        if not batchId:
+                            batchId = "b-" + hashlib.md5(
+                                ("%s|%.3f|%.3f" % (chat, b2["首"], now)).encode("utf-8")
+                            ).hexdigest()[:12]
+                            b2["_batchId"] = batchId
+                        task = {
+                            "rows_all": rows_all,
+                            "rows": send_rows,
+                            "首": b2.get("首") or now,
+                            "末": b2.get("末") or now,
+                            "id": b2.get("id") or "",
+                            "now": now,
+                            "trace": new_trace_id(),
+                            "batchId": batchId,
+                            "is_retry": 重试次数 > 0,
+                        }
+                    _批trace = task["trace"]
+                    if not CFG.get("AI乒乓防线", True):
                         pp_blocked, pp_reason, pp_rem, pp_next, pp_tag = False, None, 0.0, None, {}
+                        task["pp_clear"] = True
+                        task["pp_next"] = None
+                        task["pp_tag"] = {}
                     else:
                         _pp_accounts = CFG.get("AI乒乓账号") or frozenset()
                         _pp_limit = int(CFG.get("AI乒乓上限", AI_PINGPONG_LIMIT))
@@ -1871,197 +2411,63 @@ def install_inbound(ctx):
                         with 批锁:
                             _pp_prev = 批乒乓态.get(chat)
                         pp_blocked, pp_reason, pp_rem, pp_next, pp_tag = check_pingpong_gate(
-                            _pp_prev, rows, now,
+                            _pp_prev, send_rows, now,
                             ai_accounts=_pp_accounts,
                             is_master_fn=is_master,
                             ai_limit=_pp_limit,
                             cool_sec=_pp_cool,
                             require_human_at_release=True)
-                        with 批锁:
-                            批乒乓态[chat] = pp_next
+                        task["pp_clear"] = False
+                        task["pp_next"] = pp_next
+                        task["pp_tag"] = pp_tag or {}
                         if pp_reason in ("expired", "master_release", "human_release"):
                             _rel_map = {
                                 "expired": "停火冷却已满",
                                 "master_release": "主人发言解冻",
                                 "human_release": "真人插话解冻",
                             }
-                            log("AI 乒乓停火解除（%s）：%s" % (chat, _rel_map.get(pp_reason, pp_reason)))
+                            log("AI 乒乓停火解除（%s）：%s" % (
+                                chat, _rel_map.get(pp_reason, pp_reason)))
                     if pp_blocked:
-                        _上报群友样本(chat, b.get("id") or "", rows)
+                        with 批锁:
+                            if pp_next is not None:
+                                批乒乓态[chat] = pp_next
+                            cur = 批.get(chat)
+                            if cur is not None:
+                                all_ids = {id(r) for r in rows_all}
+                                remain = [
+                                    r for r in (cur.get("rows") or [])
+                                    if id(r) not in all_ids
+                                ]
+                                if remain:
+                                    cur["rows"] = remain
+                                    cur["首"] = now
+                                    cur["_在途"] = False
+                                    cur.pop("_在途开始", None)
+                                    cur["_频率已扣"] = False
+                                    cur["_重试"] = 0
+                                    cur["_下次重试"] = 0.0
+                                    cur.pop("_batchId", None)
+                                else:
+                                    批.pop(chat, None)
+                        if send_rows:
+                            _上报群友样本(chat, task.get("id") or "", send_rows)
                         log("AI 乒乓停火（%s）：拦截与标记 AI 号的连续互聊（剩余冷却 %.0f 秒；真人/主人说话即解冻）" % (
                             chat, pp_rem))
                         continue
-                    批点名本批 = any(bool(r.get("at")) for r in rows)
-                    batchId = "b-" + hashlib.md5(
-                        ("%s|%.3f|%.3f" % (chat, b["首"], now)).encode("utf-8")
-                    ).hexdigest()[:12]
-                    with 批锁:
-                        批乒乓标签[batchId] = pp_tag
-                        if len(批乒乓标签) > 500:
-                            for _old_bid in list(批乒乓标签.keys())[:-250]:
-                                批乒乓标签.pop(_old_bid, None)
-                        if 批点名本批:
-                            批点名[batchId] = True
-                            if len(批点名) > 500:
-                                for _old_bid in list(批点名.keys())[:-250]:
-                                    批点名.pop(_old_bid, None)
-                    # 每批都打：命中档位、退避状态、生效的最短/静默/最长秒数
-                    log("批量节奏（%s）：%s" % (chat, pacing_summary(节奏)))
-                    # 出池前统一再捞一次入批时未就绪或只有缩略图的普通图片（放在 plan_packages / batch_text 之前）。
-                    for _pr in rows:
-                        _up = _pr.get("缩略待升级")
-                        if not (isinstance(_up, dict) and _up.get("msg") and _up.get("username")):
-                            continue
+                    task["点名"] = any(bool(r.get("at")) for r in send_rows)
+                    if 重试次数:
                         try:
-                            _p_hd = _保存图片(_up["msg"], _up["username"], wait_retry=False)
+                            _max_retry = max(0, int(CFG.get("批发送重试上限", 3)))
                         except Exception:
-                            _p_hd = None
-                        if not _p_hd:
-                            continue
-                        _old_t = str(_up.get("thumb") or "")
-                        _is_thumb = "_thumb" in os.path.basename(_p_hd)
-                        if not _old_t:
-                            _cur_imgs = list(_pr.get("图") or [])
-                            if _p_hd not in _cur_imgs:
-                                _cur_imgs.insert(0, _p_hd)
-                            _pr["图"] = _cur_imgs
-                            _kind = wx_kind_for_image_type(_up.get("kind") or "图片")
-                            _cur_details = list(_pr.get("图明细") or [])
-                            if not any(isinstance(_d, dict) and _d.get("path") == _p_hd
-                                       for _d in _cur_details):
-                                _cur_details.insert(0, build_image_detail(
-                                    _p_hd, _kind, sender=_pr.get("谁") or ""))
-                            _pr["图明细"] = _cur_details
-                            if not _pr.get("图型"):
-                                _pr["图型"] = str(_up.get("kind") or "图片")
-                            if not _is_thumb:
-                                _pr.pop("缩略待升级", None)
-                                log("图片出池前补捞成功：%s" % os.path.basename(_p_hd))
-                            else:
-                                log("图片出池前补捞到缩略图：%s" % os.path.basename(_p_hd))
-                        elif not _is_thumb:
-                            _pr["图"] = [(_p_hd if _x == _old_t else _x) for _x in (_pr.get("图") or [])]
-                            _upd_details = []
-                            for _d in (_pr.get("图明细") or []):
-                                if isinstance(_d, dict) and _d.get("path") == _old_t:
-                                    _nd = dict(_d)
-                                    _nd["path"] = _p_hd
-                                    if _nd.get("wxKind") == "image":
-                                        _nd["staticMemeCandidate"] = bool(
-                                            is_static_meme_candidate(_p_hd))
-                                    _upd_details.append(_nd)
-                                else:
-                                    _upd_details.append(_d)
-                            _pr["图明细"] = _upd_details
-                            for _ref in (_pr.get("表情引用") or []):
-                                if isinstance(_ref, dict) and _ref.get("path") == _old_t:
-                                    _ref["path"] = _p_hd
-                            _pr.pop("缩略待升级", None)
-                            log("图片出池前已升级为高清图：%s" % os.path.basename(_p_hd))
-                    pkgs = plan_packages(rows, is_master)
-                    if not pkgs:
-                        continue
-                    mixed = len(pkgs) > 1 or (pkgs[0]["owner"] and len(pkgs[0]["rows"]) < len(rows))
-                    ok_all = True
-                    for i, pk in enumerate(pkgs):
-                        if i > 0 and not ok_all:
-                            log("主人包没送进去，外人那包也不发：%s" % chat)
-                            break
-                        pkg_rows = pk["rows"]
-                        _hint = hint_for(pk, mixed, self_nick=_本机账号信息()[0])
-                        if pp_tag and pp_tag.get("wrapup") and not pk.get("owner"):
-                            _wrap_tip = "（已和群里标记 AI 号连续互聊多轮：觉得该收了就自然收尾或回 [不回]；正吵在兴头上还想接话，就在回复末尾附 [继续聊]（系统会自动剥离不发出），本轮不熄火。）"
-                            _hint = (_hint + " " + _wrap_tip).strip() if _hint else _wrap_tip
-                        正文 = batch_text(chat, pkg_rows, _hint)
-                        最后 = pkg_rows[-1]
-                        batch_senders = []
-                        _seen_sid = set()
-                        for _pr in pkg_rows:
-                            _sid = str(_pr.get("sid") or "").strip()
-                            _snm = str(_pr.get("谁") or "").strip()
-                            if _sid and _snm and _sid not in _seen_sid:
-                                _seen_sid.add(_sid)
-                                batch_senders.append({"wxid": _sid, "name": _snm})
-                        _图型列表 = [str(_pr.get("图型") or "").strip() for _pr in pkg_rows if _pr.get("图")]
-                        _批图型 = "图片"
-                        for _优先 in ("文档扫描页", "视频画面拼图", "视频号封面", "视频封面", "表情包"):
-                            if any(_优先 in _t for _t in _图型列表):
-                                _批图型 = _优先
-                                break
-                        _批表情引用 = []
-                        for _pr in pkg_rows:
-                            for _ref in (_pr.get("表情引用") or []):
-                                if isinstance(_ref, dict) and _ref.get("handle") \
-                                        and _ref.get("path") \
-                                        and not any(_x.get("handle") == _ref["handle"]
-                                                    for _x in _批表情引用):
-                                    _批表情引用.append(_ref)
-                        _包图片 = image_paths_for(pkg_rows)
-                        _包明细 = build_batch_image_details(pkg_rows, limit=3)
-                        _批_msg_ids = [
-                            str(_pr.get("msgId") or "") for _pr in pkg_rows
-                            if str(_pr.get("msgId") or "")
-                        ][:10]
-                        _批_msg_id = str((pkg_rows[-1] or {}).get("msgId") or "")
-                        _post_t0 = time.time()
-                        r = _http_json_traced("/dsh-wechat-bridge/receive", {
-                            "text": 正文,
-                            "chat": chat,
-                            "chatId": b.get("id") or "",
-                            "chatType": "group",
-                            "sender": 最后["谁"],
-                            "senderId": 最后["sid"],
-                            "batchSenders": batch_senders,
-                            "atMe": pk["at_me"],
-                            "selfNick": _本机账号信息()[0],
-                            "startupGapContext": _gap_context_for_receive(
-                                b.get("id") or "", chat, True, True),
-                            # 2026-11-30：宿主用这个 id 把「[不回] / 实际发言」反馈回来，
-                            # 桥接按批累计退避；老宿主不认识就忽略，不影响收发。
-                            "batchId": batchId,
-                            # 图跟发图的人走：主人包只带主人发的图，外人包只带外人发的
-                            "图片": _包图片,
-                            "图片类型": _批图型,
-                            # 逐图结构化明细（与 图片 严格同序一一对应，最多 3 项）；
-                            # 旧宿主忽略此字段，继续走 图片 + 图片类型 + 表情引用 兼容路径。
-                            "图片明细": _包明细,
-                            # 宿主凭这里的 handle/path 建立「本聊天可复发表情包」表；
-                            # 正文里也带了 [表情包#xxxxxxxx] 供模型直接引用。
-                            "表情引用": _批表情引用,
-                            "traceId": _批trace,
-                            "msgId": _批_msg_id,
-                            "msgIds": _批_msg_ids,
-                            "receivedAtMs": int(time.time() * 1000),
-                        }, timeout=60 if _包图片 else 20, trace_id=_批trace)
-                        ok_all = ok_all and bool(r.get("ok"))
-                        _post_cost = round((time.time() - _post_t0) * 1000.0, 1)
-                        _post_err = "" if r.get("ok") else str(r.get("说") or "not_ok")[:200]
-                        if r.get("ok"):
-                            log_info("inbound", "批量转发成功", trace=_批trace,
-                                     event="inbound.post", batchId=batchId,
-                                     msgCount=len(pkg_rows), imgCount=len(_包图片),
-                                     costMs=_post_cost, ok=True, err="")
-                        else:
-                            log_warn("inbound", "批量转发失败", trace=_批trace,
-                                     event="inbound.post", batchId=batchId,
-                                     msgCount=len(pkg_rows), imgCount=len(_包图片),
-                                     costMs=_post_cost, ok=False, err=_post_err)
-                        if not ok_all:
-                            log("⚠ 批量没送进去：%s ｜ %s" % (r.get("说"), chat))
-                        elif i == 0:
-                            log("批量转发（%d 条 / 跨 %.0f 秒）：%s" % (len(pkg_rows), b["末"] - b["首"], chat))
-                        else:
-                            log("外人点名：补一包（%d 条）：%s" % (len(pkg_rows), chat))
-                    if mixed:
-                        _sent_row_ids = set()
-                        for _pk in pkgs:
-                            for _sr in (_pk.get("rows") or []):
-                                _sent_row_ids.add(id(_sr))
-                        _skipped_rows = [r for r in rows if id(r) not in _sent_row_ids]
-                        if _skipped_rows:
-                            _上报群友样本(chat, b.get("id") or "", _skipped_rows)
-                        log("混合批：主人 %d 行进 DSH，外人 %d 行只记日记（%s）" % (
-                            len(pkgs[0]["rows"]), len(rows) - len(pkgs[0]["rows"]), chat))
+                            _max_retry = 3
+                        log("批量重试（第 %d/%d 次）：%s" % (重试次数, _max_retry, chat))
+                    try:
+                        _取批执行器().submit(_执行批发送, chat, task)
+                    except Exception:
+                        _批提交失败(chat, task, set(), retryable=True)
+                        log_exc("inbound", "批发送任务提交失败", trace=_批trace,
+                                event="inbound.error", level="ERROR")
             except Exception:
                 log_exc("inbound", "批处理出错", trace=_批trace,
                         event="inbound.error", level="ERROR")
@@ -2682,6 +3088,9 @@ def install_inbound(ctx):
 
     return {
         "_取媒体下载器": _取媒体下载器,
+        "媒体类型锁": 媒体类型锁,
+        "_媒体类型锁": _媒体类型锁,
+        "_附件扫描缓存": _附件扫描缓存,
         "_图片后缀": _图片后缀,
         "_消息svrid": _消息svrid,
         "_表情引用条目": _表情引用条目,
@@ -2706,6 +3115,10 @@ def install_inbound(ctx):
         "_记续聊": _记续聊,
         "_应用桥接反馈": _应用桥接反馈,
         "_批线程": _批线程,
+        "_执行批发送": _执行批发送,
+        "_批提交成功": _批提交成功,
+        "_批提交失败": _批提交失败,
+        "_批结果可重试": _批结果可重试,
         "on_message": on_message,
         "媒体": 媒体,
         "媒体下载锁": 媒体下载锁,

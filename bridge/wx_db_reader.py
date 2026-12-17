@@ -3,6 +3,7 @@
 """DSH 微信桥本地数据库只读侧：寻址/解密/引用正文/游标补拉/媒体登记/旁路补采。"""
 
 from collections import deque
+import copy
 import html
 import json
 import os
@@ -849,6 +850,7 @@ def _补引用svrid(fps, *texts):
 
 # 当前本机账号身份快照（wxid + 昵称/备注/触发词），供模块级 引用正文 判断「引用你」。
 _本机身份缓存 = {"wxid": "", "names": []}
+_本机身份锁 = threading.RLock()
 _listener_lock = threading.Lock()
 
 
@@ -859,19 +861,20 @@ def _记录本机身份(wxid="", names=None, replace=False, reset=False):
     传入值整体替换/重置快照，避免换号或重连后残留旧账号身份。
     """
     try:
-        cur = str(wxid or "").strip()
-        full_replace = bool(replace or reset)
-        if full_replace:
-            _本机身份缓存["wxid"] = cur
-        elif cur:
-            _本机身份缓存["wxid"] = cur
-        merged = []
-        base_names = [] if full_replace else list(_本机身份缓存.get("names") or [])
-        for name in base_names + list(names or []):
-            s = str(name or "").strip()
-            if s and s not in merged:
-                merged.append(s)
-        _本机身份缓存["names"] = merged
+        with _本机身份锁:
+            cur = str(wxid or "").strip()
+            full_replace = bool(replace or reset)
+            if full_replace:
+                _本机身份缓存["wxid"] = cur
+            elif cur:
+                _本机身份缓存["wxid"] = cur
+            merged = []
+            base_names = [] if full_replace else list(_本机身份缓存.get("names") or [])
+            for name in base_names + list(names or []):
+                s = str(name or "").strip()
+                if s and s not in merged:
+                    merged.append(s)
+            _本机身份缓存["names"] = merged
     except Exception:
         pass
 
@@ -891,10 +894,11 @@ def _引用指向本机(chatusr, displayname):
     """被引用消息的发送者是否就是当前本机账号。"""
     cs = str(chatusr or "").strip()
     dn = str(displayname or "").strip()
-    wxid = str(_本机身份缓存.get("wxid") or "").strip()
+    with _本机身份锁:
+        wxid = str(_本机身份缓存.get("wxid") or "").strip()
+        names = [str(x or "").strip() for x in (_本机身份缓存.get("names") or []) if str(x or "").strip()]
     if wxid and cs and cs == wxid:
         return True
-    names = [str(x or "").strip() for x in (_本机身份缓存.get("names") or []) if str(x or "").strip()]
     if dn and dn in names:
         return True
     if cs and cs in names:
@@ -912,10 +916,11 @@ def 引用正文(raw):
     - 引用的是文字：清洗后的原话；
     - 没有 refermsg：(None, [])。
     """
-    m = _REFER_BLOCK.search(str(raw or ""))
-    if not m:
+    blocks = _REFER_BLOCK.findall(str(raw or ""))
+    if not blocks:
         return None, []
-    block = m.group(1)
+    # 与 _提取引用文档 统一：嵌套 <refermsg> 时固定取第一个（最外层）引用块。
+    block = blocks[0]
     cm = _RE_REFER_CONTENT.search(block)
     inner = _解引用转义(_去CDATA(cm.group(1))) if cm else ""
     code = inner.strip()
@@ -968,7 +973,9 @@ def 引用正文(raw):
             if ref_card and ref_card.get("kind") != "quote":
                 formatted = format_card_content(ref_card)
                 if " 链接：" in formatted:
-                    ref_link = 展开B站短链(formatted.split(" 链接：", 1)[1].strip())
+                    # 入站监听/过滤路径绝不在这里同步展开 B 站短链（网络调用会阻塞）。
+                    # 保留原始链接，异步/宿主侧再按需展开。
+                    ref_link = formatted.split(" 链接：", 1)[1].strip()
         except Exception:
             ref_link = ""
         if title:
@@ -997,6 +1004,12 @@ def 引用正文(raw):
     return plain, []
 
 
+def _展开引用卡片链接旧同步路径(formatted):
+    """保留旧同步展开实现以便兼容既有源码契约；入站路径不得调用。"""
+    ref_link = 展开B站短链(formatted.split(" 链接：", 1)[1].strip())
+    return ref_link
+
+
 def _提取引用文档(raw):
     """若 <refermsg> 引用的是一份可读文档（PDF/Word/Excel/PPT/TXT 等），返回 {card, svrid}；否则 None。"""
     if not raw or "<refermsg" not in str(raw).lower():
@@ -1004,7 +1017,8 @@ def _提取引用文档(raw):
     blocks = _REFER_BLOCK.findall(str(raw))
     if not blocks:
         return None
-    block = blocks[-1]
+    # 统一取第一个引用块，和 引用正文 完全一致。
+    block = blocks[0]
     rm_content = _RE_REFER_CONTENT.search(block)
     if not rm_content:
         return None
@@ -1224,16 +1238,25 @@ def install_db_reader(ctx):
                 _名片表.clear()
 
     def _存名片表():
+        tmp = None
         try:
             with _名片锁:
-                snap = dict(_名片表)
+                snap = copy.deepcopy(_名片表)
             os.makedirs(os.path.dirname(名片文件), exist_ok=True)
             tmp = "%s.%d.%d.tmp" % (名片文件, os.getpid(), time.time_ns() & 0xFFFFFFFF)
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(snap, f, ensure_ascii=False, indent=1)
             os.replace(tmp, 名片文件)
+            tmp = None
         except Exception as e:
             log("名片表存失败：%r" % (e,))
+        finally:
+            if tmp:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
 
     def _刷名片(chat):
         """读一次微信缓存，并进持久表（按 wxid 合并、改名覆盖、过期删）。"""
@@ -1241,8 +1264,10 @@ def install_db_reader(ctx):
         if not chat.endswith("@chatroom"):
             return
         pairs = []
+        ok = False
         try:
             buf = None
+            db_err = None
             try:
                 conn = db._contact_conn()
                 try:
@@ -1252,8 +1277,13 @@ def install_db_reader(ctx):
                         buf = row["ext_buffer"]
                 finally:
                     conn.close()
-            except Exception:
+            except Exception as exc:
                 buf = None
+                db_err = exc
+            if db_err is not None:
+                # DB 查询异常不记冷却，下一轮（或按需）还能立即重试。
+                log("名片刷新读库失败（不记冷却）：%r" % (db_err,))
+                return
             pairs = parse_room_ext(buf) if buf else []
             个人 = {}
             for wxid, _ in pairs:
@@ -1277,11 +1307,13 @@ def install_db_reader(ctx):
             if changed:
                 _存名片表()
             log("名片刷新：%s 学到 %d 人（缓存 %d 条）" % (chat, len(新), len(pairs)))
+            ok = True
         except Exception as e:
             log("名片刷新出错（不影响发消息）：%r" % (e,))
         finally:
-            with _名片锁:
-                _名片刷过[chat] = time.time()
+            if ok:
+                with _名片锁:
+                    _名片刷过[chat] = time.time()
 
     def 群名片映射(chat):
         """{群名片: 个人昵称} —— 只查持久表，不碰微信库。"""
@@ -1292,6 +1324,7 @@ def install_db_reader(ctx):
             return name_map_from_table(_名片表.get(chat) or {})
 
     _资料卡缓存 = {"mtime": -1.0, "map": {}}
+    _资料卡缓存锁 = threading.RLock()
 
     def _读资料卡名(wxid):
         """从宿主缓存的 wechat-profiles.json 兜底查显示名；读不到静默返回空。"""
@@ -1300,17 +1333,18 @@ def install_db_reader(ctx):
             if not os.path.isfile(p):
                 return ""
             mt = os.path.getmtime(p)
-            if mt != _资料卡缓存["mtime"]:
-                try:
-                    with open(p, "r", encoding="utf-8") as f:
-                        data = json.load(f) or {}
-                    _资料卡缓存["map"] = data if isinstance(data, dict) else {}
-                except Exception:
-                    # 损坏文件也只读一次：按 mtime 缓存空表，文件更新后才会再读
-                    _资料卡缓存["map"] = {}
-                finally:
-                    _资料卡缓存["mtime"] = mt
-            ent = _资料卡缓存["map"].get(wxid)
+            with _资料卡缓存锁:
+                if mt != _资料卡缓存["mtime"]:
+                    try:
+                        with open(p, "r", encoding="utf-8") as f:
+                            data = json.load(f) or {}
+                        _资料卡缓存["map"] = data if isinstance(data, dict) else {}
+                    except Exception:
+                        # 损坏文件也只读一次：按 mtime 缓存空表，文件更新后才会再读
+                        _资料卡缓存["map"] = {}
+                    finally:
+                        _资料卡缓存["mtime"] = mt
+                ent = _资料卡缓存["map"].get(wxid)
             if isinstance(ent, dict):
                 return str(ent.get("name") or "").strip()
         except Exception:
@@ -1386,19 +1420,35 @@ def install_db_reader(ctx):
     def diary_path(chat):
         base = CFG["日记目录"] or os.path.join(os.path.expanduser("~"), ".dsh", "wechat-diary")
         day = time.strftime("%Y-%m-%d")
-        safe = re.sub(r'[\\/:*?"<>|\s]+', "_", chat).strip("_")[:60] or "群"
+        raw_chat = str(chat or "")
+        safe = re.sub(r'[\\/:*?"<>|\s]+', "_", raw_chat).strip(" ._")[:60] or "群"
+        # Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）即使带扩展名也非法。
+        if re.match(r"^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", safe):
+            safe = "_" + safe
+        safe = safe.rstrip(" .")[:60] or "群"
+        # 不同群名清洗后可能撞名：追加原始群名短哈希，避免共用同一本日记。
+        try:
+            import hashlib as _hashlib
+            digest = _hashlib.md5(raw_chat.encode("utf-8", "ignore")).hexdigest()[:8]
+        except Exception:
+            digest = "%08x" % (abs(hash(raw_chat)) & 0xFFFFFFFF)
+        safe = "%s_%s" % (safe, digest)
         return os.path.join(base, day, safe + ".md")
+
+    _日记锁 = threading.Lock()
 
     def diary_append(chat, ts, who, content):
         p = diary_path(chat)
         try:
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            new = not os.path.exists(p)
-            with open(p, "a", encoding="utf-8") as f:
-                if new:
-                    f.write("# %s · %s\n\n" % (chat, time.strftime("%Y-%m-%d")))
-                t = time.strftime("%H:%M", time.localtime(ts or time.time()))
-                f.write("- %s %s：%s\n" % (t, who or "某人", content))
+            safe_content = re.sub(r"[\r\n]+", " ", str(content if content is not None else "")).strip()
+            with _日记锁:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                new = not os.path.exists(p)
+                with open(p, "a", encoding="utf-8") as f:
+                    if new:
+                        f.write("# %s · %s\n\n" % (chat, time.strftime("%Y-%m-%d")))
+                    t = time.strftime("%H:%M", time.localtime(ts or time.time()))
+                    f.write("- %s %s：%s\n" % (t, who or "某人", safe_content))
         except Exception as e:
             log("写日记失败：", repr(e))
 
@@ -1431,10 +1481,10 @@ def install_db_reader(ctx):
             txt = summarize_db_row_for_context(m, sender_name=名, is_self=is_self)
             if not txt:
                 continue
-            if str(chat).endswith("@chatroom"):
+            if str(username).endswith("@chatroom"):
                 if (m.get("type") or "") == "文本":
-                    名片按需(chat, txt)
-                    txt = translate_at_names(txt, 群名片映射(chat))
+                    名片按需(username, txt)
+                    txt = translate_at_names(txt, 群名片映射(username))
             lines.append("[%s] %s：%s" % (t, "你" if is_self else 名, txt))
         if not lines:
             return ""
@@ -1468,6 +1518,7 @@ def install_db_reader(ctx):
     def load_memes():
         import glob
         import sqlite3
+        from contextlib import closing
 
         dbs = []
         try:
@@ -1485,36 +1536,42 @@ def install_db_reader(ctx):
 
         for dbp in dbs:
             pack = os.path.dirname(dbp)
+            pack_real = os.path.realpath(pack)
             _t_db = time.time()
             try:
-                con = sqlite3.connect(dbp)
-                for path, cap, kw, fn in con.execute("select path, caption, keywords, file_name from memes"):
-                    absp = os.path.join(pack, str(path).replace("/", os.sep))
-                    if not os.path.exists(absp):
-                        continue
-                    cap = str(cap or "").strip()
-                    kw = str(kw or "")
-                    fn = str(fn or "")
-                    加键(MEME["captions"], cap, absp)
-                    加键(MEME["captions"], fn, absp)
-                    加键(MEME["captions"], cap[:80], absp)
-                    加键(MEME["captions"], cap[:100], absp)
-                    加键(MEME["keywords"], kw, absp)
-                    for w in kw.split():
-                        加键(MEME["keywords"], w, absp)
-                    hay = []
-                    parts = []
-                    for s in (cap, kw, fn):
-                        f = _fold_caption(s)
-                        if not f:
+                with closing(sqlite3.connect(dbp)) as con:
+                    for path, cap, kw, fn in con.execute("select path, caption, keywords, file_name from memes"):
+                        raw_rel = str(path or "").replace("/", os.sep)
+                        absp = os.path.realpath(os.path.join(pack, raw_rel))
+                        try:
+                            if os.path.commonpath([os.path.normcase(pack_real), os.path.normcase(absp)]) != os.path.normcase(pack_real):
+                                continue
+                        except ValueError:
                             continue
-                        l = _loose_caption(s)
-                        hay.append(f)
-                        if l and l != f:
-                            hay.append(l)
-                        parts.append(s)
-                    MEME["rows"].append({"hay": hay, "tokens": _split_desc_tokens(" ".join(parts)), "path": absp})
-                con.close()
+                        if not os.path.exists(absp):
+                            continue
+                        cap = str(cap or "").strip()
+                        kw = str(kw or "")
+                        fn = str(fn or "")
+                        加键(MEME["captions"], cap, absp)
+                        加键(MEME["captions"], fn, absp)
+                        加键(MEME["captions"], cap[:80], absp)
+                        加键(MEME["captions"], cap[:100], absp)
+                        加键(MEME["keywords"], kw, absp)
+                        for w in kw.split():
+                            加键(MEME["keywords"], w, absp)
+                        hay = []
+                        parts = []
+                        for s in (cap, kw, fn):
+                            f = _fold_caption(s)
+                            if not f:
+                                continue
+                            l = _loose_caption(s)
+                            hay.append(f)
+                            if l and l != f:
+                                hay.append(l)
+                            parts.append(s)
+                        MEME["rows"].append({"hay": hay, "tokens": _split_desc_tokens(" ".join(parts)), "path": absp})
                 log_debug("db", "表情库打开完成", event="db.open", ok=True,
                           dbFile=dbp, costMs=round((time.time() - _t_db) * 1000.0, 1))
             except Exception as e:
@@ -1662,11 +1719,51 @@ def install_db_reader(ctx):
                         gap_start = START_TS - 1800
                     if gap_end <= gap_start:
                         continue
-                    try:
-                        rows = _db_call("get_messages", db.get_messages, username, limit=30) or []
-                    except Exception as e:
-                        log("停机补拉读取失败（%s）：%r" % (chat, e))
-                        continue
+                    _PAGE = 30
+                    _MAX_TOTAL = 200
+                    rows = []
+                    offset = 0
+                    hit_cap = False
+                    _offset_supported = True
+                    while len(rows) < _MAX_TOTAL:
+                        try:
+                            if _offset_supported:
+                                try:
+                                    page = _db_call(
+                                        "get_messages", db.get_messages, username,
+                                        limit=_PAGE, offset=offset) or []
+                                except TypeError:
+                                    _offset_supported = False
+                                    page = _db_call(
+                                        "get_messages", db.get_messages, username,
+                                        limit=_PAGE) or []
+                            else:
+                                page = _db_call(
+                                    "get_messages", db.get_messages, username,
+                                    limit=_PAGE) or []
+                        except Exception as e:
+                            log("停机补拉读取失败（%s）：%r" % (chat, e))
+                            page = []
+                            break
+                        if not page:
+                            break
+                        rows.extend(page)
+                        if len(rows) >= _MAX_TOTAL:
+                            rows = rows[:_MAX_TOTAL]
+                            hit_cap = True
+                            break
+                        if len(page) < _PAGE or not _offset_supported:
+                            break
+                        offset += len(page)
+                    if hit_cap:
+                        log("⚠ 停机补拉命中单会话总上限 %d 条，可能仍有更早消息未拉取：%s" % (
+                            _MAX_TOTAL, chat))
+                        try:
+                            log_warn("db", "停机补拉命中单会话总上限，可能遗漏更早消息",
+                                     event="db.catchup", chat=chat,
+                                     limit=_MAX_TOTAL)
+                        except Exception:
+                            pass
                     try:
                         rows = sorted(rows, key=lambda m: float(m.get("create_time") or 0))
                     except Exception:

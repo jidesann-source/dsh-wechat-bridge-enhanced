@@ -53,6 +53,7 @@ from wx_ops import (
     is_master_rotate_command, resolve_fullscreen_media_action,
 )
 from wx_window import (
+    _priv_user32,
     classify_main_draft_gate,
     compose_mentions_fallback_text,
     detect_fullscreen_app, detect_ime_active, draft_has_content,
@@ -95,6 +96,36 @@ send_guard = {"stuck_thread": None, "cooldown_until": 0.0}
 LAST_CHAT = {"chat": os.environ.get('DSH_BRIDGE_DEFAULT_CHAT') or '', "ts": 0.0}
 FALLBACK_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fallback_state.json')
 FALLBACK_OFF = os.environ.get('DSH_BRIDGE_NO_FALLBACK', '1') != '0'
+
+if "_cache_lock" not in globals():
+    _cache_lock = threading.RLock()
+
+
+_OUTBOX_USER32_PROTO_LOCK = threading.Lock()
+_OUTBOX_USER32_PROTO_READY = set()
+
+
+def _ensure_outbox_user32_protos(user32):
+    key = id(user32)
+    if key in _OUTBOX_USER32_PROTO_READY:
+        return user32
+    with _OUTBOX_USER32_PROTO_LOCK:
+        if key in _OUTBOX_USER32_PROTO_READY:
+            return user32
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            try:
+                fn = user32.GetForegroundWindow
+                fn.argtypes = []
+                fn.restype = wt.HWND
+            except Exception:
+                pass
+        except Exception:
+            pass
+        _OUTBOX_USER32_PROTO_READY.add(key)
+    return user32
 
 
 def _http_json_traced(path, payload=None, timeout=None, trace_id=""):
@@ -337,9 +368,8 @@ def install_outbox(ctx):
 
     def _前台窗口():
         try:
-            import ctypes
-
-            return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+            user32 = _ensure_outbox_user32_protos(_priv_user32())
+            return int(user32.GetForegroundWindow() or 0)
         except Exception:
             return 0
 
@@ -366,13 +396,54 @@ def install_outbox(ctx):
         except Exception:
             return 0
 
-    def _等用户停手(threshold_ms=None, max_wait_sec=30.0):
+    def _等用户停手(threshold_ms=None, max_wait_sec=30.0, cancel_check=None):
         return wait_for_user_idle_strict(
             CFG, log,
             threshold_ms=_打字保护阈值() if threshold_ms is None else threshold_ms,
             max_wait_sec=max_wait_sec,
             ime_fn=detect_ime_active,
+            cancel_check=cancel_check,
         )
+
+    def _安全切会话并核验(gui, chat):
+        """统一切会话动作：open_chat 返回值 + 真实标题双重核验，失败立即中止。
+
+        返回 ``{"ok": True, ...}`` 或 ``{"ok": False, "wrong_chat": True, "说": ...}``。
+        任何 open_chat 异常/失败、读标题失败或标题不匹配都绝不吞错继续发送。
+        """
+        try:
+            aliases = _会话别名(chat)
+        except Exception:
+            aliases = []
+        try:
+            r = gui.open_chat(chat)
+        except Exception as e:
+            log("⛔ 切会话异常，立即中止：%s（%r）" % (chat, e))
+            return {"ok": False, "wrong_chat": True,
+                    "说": "切换会话异常，已中止：%r" % (e,)}
+        if not r:
+            log("⛔ 切会话失败（open_chat 返回 %r），立即中止：%s" % (r, chat))
+            return {"ok": False, "wrong_chat": True,
+                    "说": "切换会话失败（open_chat 返回 %r），已中止" % (r,)}
+        eng = _取引擎()
+        if eng is None:
+            return {"ok": False, "wrong_chat": True,
+                    "说": "切换会话后 UIA 不可用，无法核验当前会话"}
+        try:
+            title, _diag = _读当前会话标题(eng)
+        except Exception as e:
+            log("⛔ 切会话后读取当前会话标题异常：", repr(e))
+            return {"ok": False, "wrong_chat": True,
+                    "说": "切换会话后读取当前会话标题失败：%r" % (e,)}
+        actual = _清洗会话名(title)
+        ok_match, why = chat_target_matches(actual, chat, aliases)
+        if ok_match is not True:
+            log("⛔ 切会话后标题核验失败：%s｜实际=%r｜目标=%s" % (
+                why, actual, chat))
+            return {"ok": False, "wrong_chat": True,
+                    "说": "切换会话后标题核验失败：%s（实际=%r，目标=%s）" % (
+                        why, actual, chat)}
+        return {"ok": True, "actual": actual}
 
     def _用户已停手():
         """IME 未组合且键鼠 idle 达到打字保护阈值；用于任何要抢焦点的动作前复检。"""
@@ -550,12 +621,23 @@ def install_outbox(ctx):
                     return False
                 import win32clipboard
 
-                win32clipboard.OpenClipboard()
-                try:
-                    win32clipboard.EmptyClipboard()
-                    win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, s)
-                finally:
-                    win32clipboard.CloseClipboard()
+                _last_err = None
+                for _try in range(4):
+                    try:
+                        win32clipboard.OpenClipboard()
+                        try:
+                            win32clipboard.EmptyClipboard()
+                            win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, s)
+                        finally:
+                            win32clipboard.CloseClipboard()
+                        _last_err = None
+                        break
+                    except Exception as _ce:
+                        _last_err = _ce
+                        time.sleep(0.05 * (_try + 1))
+                if _last_err is not None:
+                    log("⚠ 键盘通道写剪贴板失败（重试后仍失败）：%r" % (_last_err,))
+                    return False
                 time.sleep(0.1)
                 if not _按键前确认():
                     return False
@@ -567,6 +649,23 @@ def install_outbox(ctx):
                     win32api.keybd_event(0x11, 0, win32con.KEYEVENTF_KEYUP, 0)
                 time.sleep(0.4)
                 return True
+
+            def _核验已切到目标会话():
+                try:
+                    eng = _取引擎()
+                    if eng is None:
+                        return False
+                    title, _diag = _读当前会话标题(eng)
+                    actual = _清洗会话名(title)
+                    ok_m, why_m = chat_target_matches(actual, chat, _会话别名(chat))
+                    if ok_m is not True:
+                        log("⚠ 键盘通道 Ctrl+F 切会话核验失败：%s（实际=%r，目标=%s）" % (
+                            why_m, actual, chat))
+                        return False
+                    return True
+                except Exception as _ve:
+                    log("⚠ 键盘通道切会话核验异常：%r" % (_ve,))
+                    return False
 
             # Ctrl+F 打开搜索 → 输会话名 → 回车进会话
             try:
@@ -582,6 +681,9 @@ def install_outbox(ctx):
                 return False
             _press_enter(1, guard=_按键前确认)
             time.sleep(0.8)
+            if not _核验已切到目标会话():
+                log("⚠ 键盘通道未能确认目标会话，放弃粘贴发送（防发错会话）")
+                return False
             if not _粘贴(文字):
                 return False
             if not _按键前确认():
@@ -699,6 +801,43 @@ def install_outbox(ctx):
             return chat
 
 
+    def _本机wxid():
+        try:
+            cur = globals().get("me")
+            if cur:
+                return str(cur).strip()
+        except Exception:
+            pass
+        try:
+            return str(getattr(db, "wxid", "") or "").strip()
+        except Exception:
+            return ""
+
+    def _是本机发出(m):
+        """判断库消息是否本机账号发出；兼容不含 is_send/sender_username 的旧 mock。"""
+        if not isinstance(m, dict):
+            return True
+        try:
+            is_send_raw = m.get("is_send", None) if "is_send" in m else None
+            sender = str(m.get("sender_username") or "").strip()
+            has_field = (("is_send" in m and is_send_raw is not None)
+                         or bool(sender))
+            if not has_field:
+                return True
+            if "is_send" in m and is_send_raw is not None:
+                try:
+                    if int(is_send_raw) == 1:
+                        return True
+                except Exception:
+                    pass
+            me_val = _本机wxid()
+            if sender and me_val and sender == me_val:
+                return True
+            # 字段存在但既非 is_send==1 也非 sender_username==me：明确是他人消息
+            return False
+        except Exception:
+            return True
+
     def _already_sent(text, chat, within=60):
         """库里最近已经有这句话 → 其实发出去了，别再点一次（点了就是重复消息）。
 
@@ -714,6 +853,8 @@ def install_outbox(ctx):
                 return False
             now = time.time()
             for m in rows or []:
+                if not _是本机发出(m):
+                    continue
                 ts = float(m.get("create_time") or 0)
                 if not ts or abs(now - ts) > within:
                     continue
@@ -731,15 +872,21 @@ def install_outbox(ctx):
     # （就是「老是发两次一模一样」）。这里用不过期的内存记录兜住。
     _发过的段 = {}
 
-    def _记发过(text):
+    _段缓存TTL = 120.0
+
+    def _段缓存键(text, chat=""):
+        return (str(chat or "").strip(), clean_text(text))
+
+    def _记发过(text, chat=""):
         try:
-            k = clean_text(text)
-            if k:
+            k = _段缓存键(text, chat)
+            if k[1]:
                 now = time.time()
                 with _cache_lock:
                     _发过的段[k] = now
                     if len(_发过的段) > 1000:
-                        expired = [dk for dk, dt in _发过的段.items() if now - dt > 3600]
+                        expired = [dk for dk, dt in _发过的段.items()
+                                   if now - dt > _段缓存TTL]
                         for dk in expired:
                             _发过的段.pop(dk, None)
                         while len(_发过的段) > 1000:
@@ -747,10 +894,10 @@ def install_outbox(ctx):
         except Exception:
             pass
 
-    def _段已发过(text, within=3600):
+    def _段已发过(text, chat="", within=_段缓存TTL):
         try:
-            k = clean_text(text)
-            if not k:
+            k = _段缓存键(text, chat)
+            if not k[1]:
                 return False
             with _cache_lock:
                 t = _发过的段.get(k)
@@ -764,15 +911,58 @@ def install_outbox(ctx):
             return False
 
 
+    _LOCAL_IMAGE_MAX_BYTES = 25 * 1024 * 1024
+    _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+    class _LoopbackRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            try:
+                from urllib.parse import urlparse as _up
+
+                host = (_up(newurl).hostname or "").lower()
+            except Exception:
+                host = ""
+            if host not in _LOOPBACK_HOSTS:
+                raise urllib.error.URLError(
+                    "blocked non-loopback redirect: %s" % (newurl,))
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
     def _localize_image(p):
         """正文 markdown 里的本机 HTTP 图（表情包服务等）先落成本地文件，再交给微信发。"""
-        if not re.match(r"^https?://", p, re.I):
-            return p if os.path.exists(p) else None
+        raw_p = str(p or "")
+        if not re.match(r"^https?://", raw_p, re.I):
+            try:
+                if not raw_p or not os.path.isfile(raw_p):
+                    return None
+                real_p = os.path.realpath(os.path.abspath(raw_p))
+                bridge_tmp = os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tmp")
+                allowed_roots = []
+                for base in (INBOUND_DIR, WX_TMP_DIR, tempfile.gettempdir(), bridge_tmp):
+                    if not base:
+                        continue
+                    try:
+                        allowed_roots.append(os.path.realpath(os.path.abspath(base)))
+                    except Exception:
+                        pass
+
+                def _within(path, root):
+                    try:
+                        return os.path.commonpath([path, root]) == root
+                    except Exception:
+                        return False
+
+                if not any(_within(real_p, root) for root in allowed_roots):
+                    log("⚠ 本地图片路径不在受管目录/临时目录内，跳过：", raw_p)
+                    return None
+            except Exception:
+                return None
+            return raw_p
         from urllib.parse import urlparse
 
-        u = urlparse(p)
-        if (u.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
-            log("⚠ 不是本机的图，跳过：", p)
+        u = urlparse(raw_p)
+        if (u.hostname or "").lower() not in _LOOPBACK_HOSTS:
+            log("⚠ 不是本机的图，跳过：", raw_p)
             return None
         ext = os.path.splitext(u.path)[1].lower()
         if ext not in (".gif", ".png", ".jpg", ".jpeg", ".webp"):
@@ -781,11 +971,24 @@ def install_outbox(ctx):
         try:
             fd, tmp = tempfile.mkstemp(suffix=ext, prefix="wxbridge_")
             os.close(fd)
-            with urllib.request.urlopen(p, timeout=15) as r, open(tmp, "wb") as f:
-                shutil.copyfileobj(r, f)
+            opener = urllib.request.build_opener(_LoopbackRedirectHandler())
+            with opener.open(raw_p, timeout=15) as r:
+                final_host = (urlparse(r.geturl() or raw_p).hostname or "").lower()
+                if final_host not in _LOOPBACK_HOSTS:
+                    raise ValueError("redirect left loopback: %s" % final_host)
+                total = 0
+                with open(tmp, "wb") as f:
+                    while True:
+                        chunk = r.read(64 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > _LOCAL_IMAGE_MAX_BYTES:
+                            raise ValueError("local image exceeds 25MB limit")
+                        f.write(chunk)
             return tmp
         except Exception as e:
-            log("⚠ 图下载失败：", p, repr(e))
+            log("⚠ 图下载失败：", raw_p, repr(e))
             try:
                 if tmp:
                     os.unlink(tmp)
@@ -864,6 +1067,8 @@ def install_outbox(ctx):
         try:
             u = _chat_username(chat)
             for m in db.get_messages(u, limit=8) or []:
+                if not _是本机发出(m):
+                    continue
                 if (is_sent_media_message(m) if include_video
                         else is_sent_image_message(m)):
                     return float(m.get("create_time") or 0)
@@ -876,6 +1081,8 @@ def install_outbox(ctx):
         try:
             u = _chat_username(chat)
             for m in db.get_messages(u, limit=4) or []:
+                if not _是本机发出(m):
+                    continue
                 if ((is_sent_media_message(m) if include_video
                      else is_sent_image_message(m))
                         and float(m.get("create_time") or 0) >= since - 2):
@@ -890,6 +1097,8 @@ def install_outbox(ctx):
             u = _chat_username(chat)
             n = 0
             for m in db.get_messages(u, limit=12) or []:
+                if not _是本机发出(m):
+                    continue
                 if ((is_sent_media_message(m) if include_video
                      else is_sent_image_message(m))
                         and float(m.get("create_time") or 0) > float(since) + 0.5):
@@ -920,7 +1129,7 @@ def install_outbox(ctx):
         deadline = time.time() + max(0.0, float(秒))
         while True:
             try:
-                if _already_sent(text, chat, within=60) or _段已发过(text):
+                if _already_sent(text, chat, within=60) or _段已发过(text, chat):
                     return True
             except Exception:
                 pass
@@ -977,7 +1186,7 @@ def install_outbox(ctx):
 
         def _文字已发(seg):
             recently_sent.append((clean_text(seg), time.time()))
-            _记发过(seg)
+            _记发过(seg, chat)
             STATE["last_send"] = time.time()
             _标记自发()
             if len(recently_sent) > 100:
@@ -1140,7 +1349,10 @@ def install_outbox(ctx):
                 pending.add(str(text))
         except Exception:
             pass
-        return classify_main_draft_gate(框, pending_texts=pending, is_sent_fn=_段已发过)
+        return classify_main_draft_gate(
+            框, pending_texts=pending,
+            is_sent_fn=lambda _v: _段已发过(_v, chat),
+        )
 
     def _主窗有主人草稿(chat, text):
         """兼容包装：返回 ``(有草稿, 原因)``。"""
@@ -1217,7 +1429,7 @@ def install_outbox(ctx):
                 log("踹回车失败：%r" % (e,))
             time.sleep(1.2)
             框 = _框里的字()
-            if 框 is None or not 框.strip():
+            if 框 is not None and not 框.strip():
                 return True
             log("输入框还是堵着，这条先放弃")
             return False
@@ -1491,7 +1703,7 @@ def install_outbox(ctx):
                         _快段 = 拆条(text) if text else []
                         _快未发 = [
                             s for s in _快段
-                            if not (_already_sent(s, chat, within=60) or _段已发过(s))
+                            if not (_already_sent(s, chat, within=60) or _段已发过(s, chat))
                         ]
                         if _快段 and not _快未发:
                             log("纯后台快通道文字经查库已发出，跳过后续主流程：%s" % chat)
@@ -1566,7 +1778,8 @@ def install_outbox(ctx):
             # 方向 3：主人刚在用键鼠 / 输入法还在组合就先避让等停手（默认 4 秒，最多等 30 秒）；
             # 等满 30 秒仍不满足则延后重排，绝不硬抢焦点打断输入。
             if not item.get("urgent"):
-                _, _主人已停手 = _等用户停手(max_wait_sec=30.0)
+                _, _主人已停手 = _等用户停手(
+                    max_wait_sec=30.0, cancel_check=lambda: _cancelled())
                 if _cancelled():
                     return {"ok": False, "cancelled": True, "说": "发送超时取消"}
                 if not _主人已停手:
@@ -1626,7 +1839,7 @@ def install_outbox(ctx):
                         段们 = 拆条(text) if text else []
                         未发段 = [
                             s for s in 段们
-                            if not (_already_sent(s, chat, within=60) or _段已发过(s))
+                            if not (_already_sent(s, chat, within=60) or _段已发过(s, chat))
                         ]
                         文字已全发 = bool(段们) and not 未发段
                     except Exception:
@@ -1750,12 +1963,12 @@ def install_outbox(ctx):
                             log("打开会话超时(15s)：%s" % chat)
                         elif "e" in _open_box:
                             open_err = repr(_open_box["e"])
-                            log("打开会话失败（继续试）：", open_err)
+                            log("打开会话失败（待标题复核）：", open_err)
                         elif not _open_box.get("r"):
                             open_err = "open_chat 返回 %r" % (_open_box.get("r"),)
                     except Exception as e:
                         open_err = repr(e)
-                        log("打开会话失败（继续试）：", repr(e))
+                        log("打开会话失败（待标题复核）：", repr(e))
                 # 防发错群：微信 4.2 主窗输入框 Name 只是占位词「输入」，不能当会话名。
                 # 优先读 ChatInfoView / ChatTitleBarMasterView 的真实会话标题控件；
                 # 读不到才退回 current_chat() / 输入框 Name（仍过滤占位词）。
@@ -1852,7 +2065,7 @@ def install_outbox(ctx):
                     t.start()
                     t.join(超时)
                     if t.is_alive():
-                        return "发送超时"
+                        return TimeoutError("发送超时")
                     return 盒.get("e") or 盒.get("r")
 
                 def 试(动作, 名字, 重试前=1, 原文=""):
@@ -1864,7 +2077,12 @@ def install_outbox(ctx):
                             r = 带超时(lambda: 动作(gui))
                         except Exception as e:
                             r = e
-                        if not isinstance(r, Exception) and (r is None or r):
+                        _ok_res = (
+                            r is True
+                            or r is None
+                            or (isinstance(r, dict) and r.get("ok") is True)
+                        )
+                        if not isinstance(r, Exception) and _ok_res:
                             return True
                         原因 = ""
                         try:
@@ -1913,12 +2131,12 @@ def install_outbox(ctx):
                         if _cancelled():
                             return {"ok": False, "cancelled": True, "说": "发送超时取消"}
                         # 重试前先看库里：这句话刚发过就不再点第二遍
-                        if _段已发过(一):
+                        if _段已发过(一, chat):
                             log("这句我发过（内存记录），跳过：%s" % 一[:30])
                             continue
                         if _already_sent(一, chat, within=25):
                             log("这句刚发过，跳过：%s" % 一[:30])
-                            _记发过(一)
+                            _记发过(一, chat)
                             recently_sent.append((clean_text(一), time.time()))
                             continue
                         ok = 试(lambda g, t=一: g.send_msg(t, chat, True), "发文字", 原文=一)
@@ -1966,13 +2184,17 @@ def install_outbox(ctx):
                             try:
                                 _ensure_wechat_ready(前台=True)
                                 time.sleep(0.5)
-                                if _cancelled():
-                                    return {"ok": False, "cancelled": True, "说": "发送超时取消"}
-                                gui.open_chat(chat)
-                                if 试(lambda g, t=一: g.send_msg(t, chat, True), "发文字（前台重试）", 原文=一):
-                                    ok = True
                             except Exception as e:
-                                log("前台重试异常：", repr(e))
+                                log("⛔ 前台重试准备窗口失败，立即中止：", repr(e))
+                                return {"ok": False, "wrong_chat": True,
+                                        "说": "前台重试准备窗口失败，已中止：%r" % (e,)}
+                            if _cancelled():
+                                return {"ok": False, "cancelled": True, "说": "发送超时取消"}
+                            _切核 = _安全切会话并核验(gui, chat)
+                            if not _切核.get("ok"):
+                                return _切核
+                            if 试(lambda g, t=一: g.send_msg(t, chat, True), "发文字（前台重试）", 原文=一):
+                                ok = True
                         if _cancelled():
                             return {"ok": False, "cancelled": True, "说": "发送超时取消"}
                         if not ok:
@@ -1982,18 +2204,31 @@ def install_outbox(ctx):
                         # 回车落空它照样报成功，字会留在框里。多按几次，
                         # 并兼容微信里「Ctrl+Enter 发送」的设置。
                         # 全局回车只在前台窗口是微信时才按，否则会按到主人正在用的窗口上
-                        if _可动键盘(允许自身=True):
-                            _press_enter(2)
-                            _press_enter(1, ctrl=True)
+                        _框后 = _框里的字()
+                        _确认清空 = False
+                        if _框后 is not None and not _框后.strip():
+                            _确认清空 = True
+                        elif _框后 is None:
+                            try:
+                                if not gui._input_box_has_text():
+                                    _确认清空 = True
+                            except Exception:
+                                _确认清空 = False
+                        if _确认清空:
+                            log("输入框已确认清空，跳过盲敲全局回车")
                         else:
-                            log("⏸ 发送后微信不在前台/主人仍在打字，跳过全局补回车")
-                        _kick_enter()
+                            if _可动键盘(允许自身=True):
+                                _press_enter(2)
+                                _press_enter(1, ctrl=True)
+                            else:
+                                log("⏸ 发送后微信不在前台/主人仍在打字，跳过全局补回车")
+                            _kick_enter()
                         # 拆开发出去的每一条都记账 —— 不然文件传输助手里会被当成主人说的话读回来
                         recently_sent.append((clean_text(一), time.time()))
-                        _记发过(一)
+                        _记发过(一, chat)
                         time.sleep(0.35)
                     recently_sent.append((clean_text(text), time.time()))
-                    _记发过(text)
+                    _记发过(text, chat)
                     STATE["last_send"] = time.time()
                     _标记自发()
                     if len(recently_sent) > 100:
@@ -2047,11 +2282,19 @@ def install_outbox(ctx):
                             else:
                                 _ensure_wechat_ready(前台=True)
                                 time.sleep(0.2)
-                                gui.open_chat(chat)
+                        except Exception as e:
+                            log("⛔ 发图前准备窗口失败，立即中止：", repr(e))
+                            return {"ok": False, "wrong_chat": True,
+                                    "说": "发图前准备窗口失败，已中止：%r" % (e,)}
+                        _切核 = _安全切会话并核验(gui, chat)
+                        if not _切核.get("ok"):
+                            return _切核
+                        try:
+                            if not text:
                                 time.sleep(0.4)
                             _标记自发()
-                        except Exception as e:
-                            log("⚠ 发图前准备窗口失败（继续试）：", repr(e))
+                        except Exception:
+                            pass
                         _是视频 = is_video_path(orig_p) or is_video_path(p)
                         前图时 = _last_image_ts(chat, include_video=_是视频)
                         if _cancelled():
@@ -2112,7 +2355,14 @@ def install_outbox(ctx):
                                 _ensure_wechat_ready(前台=True)
                                 time.sleep(0.5)
                                 gui2 = get_gui()
-                                gui2.open_chat(chat)
+                            except Exception as e:
+                                log("⛔ 重试发图准备窗口失败，立即中止：", repr(e))
+                                return {"ok": False, "wrong_chat": True,
+                                        "说": "重试发图准备窗口失败，已中止：%r" % (e,)}
+                            _切核2 = _安全切会话并核验(gui2, chat)
+                            if not _切核2.get("ok"):
+                                return _切核2
+                            try:
                                 time.sleep(0.5)
                                 _标记自发()
                                 前图时2 = _last_image_ts(chat, include_video=_是视频)
@@ -2167,15 +2417,21 @@ def install_outbox(ctx):
             finally:
                 if 守护 is not None:
                     守护.set()
+                # 无论是否超时取消，必须无条件取消置顶，防主窗永久 HWND_TOPMOST 盖屏
+                _取消置顶()
                 if not _cancelled():
-                    # 发送期间把微信置顶了，发完要放下来，不然它一直压在别的窗口上面
-                    _取消置顶()
                     # 后台发送的收尾：原来最小化的继续最小化，前台还给主人原来那个窗口
                     _还原窗口(窗口快照)
                     _主fg后 = _发送遥测("主窗遥测 后", 0)
                     if _主fg前 and _主fg后 != _主fg前 and window_belongs_to_wechat(_主fg后):
                         log("⚠ 常规发送后前台变成微信（%s → %s），请检查是否抢了焦点" % (
                             _主fg前, _主fg后))
+                else:
+                    # 已取消时也温和还原窗口（restore_window 自身只在安全条件下还焦点）
+                    try:
+                        _还原窗口(窗口快照)
+                    except Exception:
+                        pass
     # ---------- 兜底：DSH 那边的会话事件没送到时，直接读会话文件把回复捞出来 ----------
     # 起因：2026-10-27 晚，DSH 重启后 host.js 的 session/event 不再触发，
     #       回复全部卡在 DSH 里发不出去。这里作为独立于事件的一层保险。
@@ -2184,7 +2440,8 @@ def install_outbox(ctx):
     FALLBACK_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fallback_state.json')
     # 会话目录按「最近改动过的那个」自动找，不写死具体会话名
     def _找会话根() -> str:
-        base = os.path.join(os.path.expanduser('~'), '.dsh', 'sessions')
+        home = os.environ.get('DSH_HOME') or os.path.join(os.path.expanduser('~'), '.dsh')
+        base = os.path.join(home, 'sessions')
         try:
             dirs = [os.path.join(base, d) for d in os.listdir(base)]
             dirs = [d for d in dirs if os.path.isdir(d)]
@@ -2208,17 +2465,29 @@ def install_outbox(ctx):
             return 0
 
     def _写兜底游标(n):
+        tmp = FALLBACK_STATE + ".tmp"
         try:
-            with open(FALLBACK_STATE, 'w', encoding='utf-8') as f:
+            with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump({'seq': int(n)}, f)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            os.replace(tmp, FALLBACK_STATE)
         except Exception:
-            pass
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except Exception:
+                pass
 
     def _最新会话文件():
         best, best_t = None, 0.0
+        root = _找会话根()
         try:
-            for d in os.listdir(SESS_ROOT):
-                p = os.path.join(SESS_ROOT, d, 'session.v4.jsonl.zstd')
+            for d in os.listdir(root):
+                p = os.path.join(root, d, 'session.v4.jsonl.zstd')
                 if os.path.exists(p):
                     t = os.path.getmtime(p)
                     if t >= best_t:
@@ -2245,18 +2514,59 @@ def install_outbox(ctx):
         _FB_CACHE['res'] = res
         return res
 
+    def _提取兜底聊天名(o):
+        """从微信来源的会话事件里提取目标聊天名；提取不到返回空串（绝不盲猜）。"""
+        try:
+            data = (o or {}).get('data') or {}
+            src = data.get('source') or {}
+            keys = (
+                'chat', 'chatName', 'chat_name', 'chatTitle', 'chat_title',
+                'displayName', 'display_name', 'name', 'title', 'username',
+                'chatId', 'chat_id', 'target', 'from',
+            )
+            subkeys = ('chat', 'chatName', 'chat_name', 'name', 'title',
+                       'displayName', 'display_name', 'username')
+            for container in (src, data):
+                if not isinstance(container, dict):
+                    continue
+                for key in keys:
+                    val = container.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+                    if isinstance(val, dict):
+                        for sk in subkeys:
+                            sv = val.get(sk)
+                            if isinstance(sv, str) and sv.strip():
+                                return sv.strip()
+        except Exception:
+            pass
+        return ""
+
     def _解析兜底(p):
         """找最后一条「来自微信」的用户消息之后的那句回复。本地聊的不算。"""
         try:
             import zstandard
         except Exception:
             return None
+        _MAX_FB_BYTES = 16 * 1024 * 1024
         try:
             with open(p, 'rb') as f:
-                raw = zstandard.ZstdDecompressor().stream_reader(f).read()
+                reader = zstandard.ZstdDecompressor().stream_reader(f)
+                chunks = []
+                total = 0
+                while True:
+                    chunk = reader.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_FB_BYTES:
+                        return None
+                    chunks.append(chunk)
+                raw = b''.join(chunks)
         except Exception:
             return None
         last_user = None
+        last_chat = ""
         last_asst = None
         for line in raw.decode('utf-8', 'replace').splitlines():
             if len(line) < 24 or '"type"' not in line:
@@ -2271,9 +2581,11 @@ def install_outbox(ctx):
                 k = src.get('kind')
                 if k == 'wechat':
                     last_user = o
+                    last_chat = _提取兜底聊天名(o)
                     last_asst = None          # 只看这条微信消息之后的回复
                 elif k == 'user':
                     last_user = None          # 有人在本机聊天，那一轮的风头过了
+                    last_chat = ""
                     last_asst = None
             elif t == 'assistant/message' and last_user is not None:
                 d = o.get('data') or {}
@@ -2283,11 +2595,14 @@ def install_outbox(ctx):
                     last_asst = (o.get('seq') or 0, txt)
         if not last_user or not last_asst:
             return None
+        if not last_chat:
+            log("兜底：无法从微信来源事件提取目标聊天名，跳过不盲猜发送")
+            return None
         seq_u = last_user.get('seq') or 0
         seq_a, txt_a = last_asst
         if seq_a <= seq_u or seq_a <= _读兜底游标():
             return None
-        return {'seq': seq_a, 'text': txt_a}
+        return {'seq': seq_a, 'text': txt_a, 'chat': last_chat}
 
     def outbox_loop():
         _长轮询 = int(CFG.get("长轮询秒", 20) or 0)
@@ -2760,7 +3075,8 @@ def install_outbox(ctx):
                         捞2 = 兜底捞回复()
                         if 捞2:
                             待比2 = re.sub(r"\[表情:\s*[^\]]+\]", "", 捞2["text"]).strip()
-                            if 待比2 and _already_sent(待比2, LAST_CHAT.get("chat") or "", within=180):
+                            if 待比2 and _already_sent(
+                                    待比2, 捞2.get("chat") or LAST_CHAT.get("chat") or "", within=180):
                                 _写兜底游标(捞2["seq"])
                                 log("兜底游标跟主通道同步：seq=%s" % 捞2["seq"])
                     except Exception:
@@ -2772,7 +3088,9 @@ def install_outbox(ctx):
                     except Exception:
                         捞 = None
                     if 捞:
-                        聊天 = LAST_CHAT.get("chat") or ""
+                        聊天 = str(捞.get("chat") or "").strip()
+                        if not 聊天:
+                            log("兜底：无法提取目标聊天名，跳过不盲猜发送")
                         # ⭐ 串台防护：只有「刚刚」来过微信消息，兜底才认这句回复是给它的。
                         # 之前是永远拿 LAST_CHAT，结果主人在 Web 里跟我聊、我回的私聊内容
                         # 被兜底当成「对群里那条老消息的回复」，整段发进了群（2026-10-28 16:19）。
@@ -3125,6 +3443,7 @@ def install_outbox(ctx):
         "_ime状态": _ime状态,
         "_前台窗口": _前台窗口,
         "_前台是微信": _前台是微信,
+        "_安全切会话并核验": _安全切会话并核验,
         "_发送遥测": _发送遥测,
         "_等用户停手": _等用户停手,
         "_用户已停手": _用户已停手,
@@ -3136,6 +3455,8 @@ def install_outbox(ctx):
         "_ensure_wechat_ready": _ensure_wechat_ready,
         "拆条": 拆条,
         "_chat_username": _chat_username,
+        "_本机wxid": _本机wxid,
+        "_是本机发出": _是本机发出,
         "_already_sent": _already_sent,
         "_记发过": _记发过,
         "_段已发过": _段已发过,

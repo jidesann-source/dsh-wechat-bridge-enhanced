@@ -118,6 +118,9 @@ _DWMAPI_PRIV = None
 
 _WIN32_ENUM_LOCK = threading.Lock()
 
+_PROCESS_PROTO_LOCK = threading.Lock()
+_PROCESS_PROTO_STATE = {"user32": None, "kernel32": None}
+
 _IME_CACHE_TTL = 0.2
 
 _IME_CACHE = {"ts": 0.0, "result": (False, "")}
@@ -191,6 +194,120 @@ def _priv_dwmapi():
 
         _DWMAPI_PRIV = ctypes.WinDLL("dwmapi")
     return _DWMAPI_PRIV
+
+
+def _set_proc_proto(owner, name, argtypes=None, restype=None):
+    """安全设置单个 Win32 原型；测试替身缺函数/只读属性时静默跳过。"""
+    try:
+        fn = getattr(owner, name)
+    except Exception:
+        return
+    if argtypes is not None:
+        try:
+            fn.argtypes = argtypes
+        except Exception:
+            pass
+    if restype is not None:
+        try:
+            fn.restype = restype
+        except Exception:
+            pass
+
+
+def _ensure_process_user32_protos(user32):
+    """一次性为 process_main 使用的 user32 API 声明完整原型。"""
+    with _PROCESS_PROTO_LOCK:
+        if _PROCESS_PROTO_STATE.get("user32") is user32:
+            return user32
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            _set_proc_proto(user32, "GetForegroundWindow", [], wt.HWND)
+            _set_proc_proto(user32, "IsWindow", [wt.HWND], wt.BOOL)
+            _set_proc_proto(user32, "SetForegroundWindow", [wt.HWND], wt.BOOL)
+            _set_proc_proto(
+                user32, "GetWindowThreadProcessId",
+                [wt.HWND, ctypes.POINTER(wt.DWORD)], wt.DWORD,
+            )
+            _set_proc_proto(
+                user32, "AttachThreadInput", [wt.DWORD, wt.DWORD, wt.BOOL], wt.BOOL,
+            )
+            _set_proc_proto(user32, "BringWindowToTop", [wt.HWND], wt.BOOL)
+            _set_proc_proto(user32, "IsHungAppWindow", [wt.HWND], wt.BOOL)
+            _set_proc_proto(
+                user32, "SendMessageTimeoutW",
+                [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
+                 wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t)],
+                ctypes.c_size_t,
+            )
+        except Exception:
+            pass
+        _PROCESS_PROTO_STATE["user32"] = user32
+        return user32
+
+
+def _ensure_process_kernel32_protos(kernel32):
+    """一次性为 process_main 使用的 kernel32 API 声明完整原型。"""
+    with _PROCESS_PROTO_LOCK:
+        if _PROCESS_PROTO_STATE.get("kernel32") is kernel32:
+            return kernel32
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            _set_proc_proto(kernel32, "GetCurrentThreadId", [], wt.DWORD)
+            _set_proc_proto(
+                kernel32, "OpenProcess", [wt.DWORD, wt.BOOL, wt.DWORD], wt.HANDLE,
+            )
+            _set_proc_proto(
+                kernel32, "QueryFullProcessImageNameW",
+                [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)],
+                wt.BOOL,
+            )
+            _set_proc_proto(kernel32, "CloseHandle", [wt.HANDLE], wt.BOOL)
+        except Exception:
+            pass
+        _PROCESS_PROTO_STATE["kernel32"] = kernel32
+        return kernel32
+
+
+def _compat_user32(ctypes_mod=None):
+    """真实环境返回带原型的私有 user32；单测注入的假 ctypes 走其 windll。"""
+    try:
+        if ctypes_mod is None:
+            import ctypes as ctypes_mod
+        if getattr(ctypes_mod, "WinDLL", None) is not None:
+            return _ensure_process_user32_protos(_priv_user32())
+        windll = getattr(ctypes_mod, "windll", None)
+        u32 = getattr(windll, "user32", None) if windll is not None else None
+        if u32 is not None:
+            return u32
+    except Exception:
+        pass
+    try:
+        return _ensure_process_user32_protos(_priv_user32())
+    except Exception:
+        return None
+
+
+def _compat_kernel32(ctypes_mod=None):
+    """真实环境返回带原型的私有 kernel32；单测假 ctypes 有 kernel32 时兼容之。"""
+    try:
+        if ctypes_mod is None:
+            import ctypes as ctypes_mod
+        if getattr(ctypes_mod, "WinDLL", None) is not None:
+            return _ensure_process_kernel32_protos(_priv_kernel32())
+        windll = getattr(ctypes_mod, "windll", None)
+        k32 = getattr(windll, "kernel32", None) if windll is not None else None
+        if k32 is not None:
+            return k32
+    except Exception:
+        pass
+    try:
+        return _ensure_process_kernel32_protos(_priv_kernel32())
+    except Exception:
+        return None
 
 
 def _noop(*_a, **_k):
@@ -274,14 +391,7 @@ def _process_name_of_pid(pid):
         import ctypes.wintypes as wt
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        kernel32 = _priv_kernel32()
-        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-        kernel32.OpenProcess.restype = wt.HANDLE
-        kernel32.QueryFullProcessImageNameW.argtypes = [
-            wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD),
-        ]
-        kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
-        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32 = _ensure_process_kernel32_protos(_priv_kernel32())
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             return ""
@@ -310,7 +420,10 @@ def _window_pid(hwnd):
         import ctypes.wintypes as wt
 
         pid = wt.DWORD()
-        ctypes.windll.user32.GetWindowThreadProcessId(
+        user32 = _compat_user32(ctypes)
+        if user32 is None:
+            return 0
+        user32.GetWindowThreadProcessId(
             wt.HWND(int(hwnd)), ctypes.byref(pid))
         return int(pid.value or 0)
     except Exception:
@@ -449,10 +562,13 @@ def _snapshot_restore_foreground(snap):
         import ctypes
 
         fg = snap.get("foreground")
-        current = ctypes.windll.user32.GetForegroundWindow()
-        if fg and fg != current and ctypes.windll.user32.IsWindow(fg) \
+        user32 = _compat_user32(ctypes)
+        if user32 is None:
+            return
+        current = user32.GetForegroundWindow()
+        if fg and fg != current and user32.IsWindow(fg) \
                 and window_belongs_to_wechat(current):
-            ctypes.windll.user32.SetForegroundWindow(fg)
+            user32.SetForegroundWindow(fg)
     except Exception:
         pass
 
@@ -551,7 +667,8 @@ def fix_window(cfg=None, log=None, force=False):
                 return True
             try:
                 import ctypes
-                if int(ctypes.windll.user32.GetForegroundWindow() or 0) == int(hwnd):
+                user32 = _compat_user32(ctypes)
+                if user32 is not None and int(user32.GetForegroundWindow() or 0) == int(hwnd):
                     return True
             except Exception:
                 pass
@@ -619,7 +736,8 @@ def snapshot_window(log=None):
         snap["hwnd"] = hwnd
         snap["iconic"] = bool(win32gui.IsIconic(hwnd))
         snap["visible"] = bool(win32gui.IsWindowVisible(hwnd))
-        snap["foreground"] = ctypes.windll.user32.GetForegroundWindow() or None
+        user32 = _compat_user32(ctypes)
+        snap["foreground"] = (user32.GetForegroundWindow() or None) if user32 is not None else None
         rect = _rect_ints(win32gui.GetWindowRect(hwnd))
         snap["rect"] = rect
         park_mon = pick_parking_monitor(list_active_monitors())
@@ -721,7 +839,8 @@ def wechat_is_foreground(log=None):
         import ctypes
 
         hwnd = find_main_window(log)
-        return bool(hwnd) and ctypes.windll.user32.GetForegroundWindow() == hwnd
+        user32 = _compat_user32(ctypes)
+        return bool(hwnd) and user32 is not None and user32.GetForegroundWindow() == hwnd
     except Exception:
         return False
 
@@ -732,7 +851,9 @@ def strong_foreground(hwnd, log=None):
     try:
         import ctypes
 
-        user32 = ctypes.windll.user32
+        user32 = _compat_user32(ctypes)
+        if user32 is None:
+            return False
         fg = user32.GetForegroundWindow()
         tid_fg = user32.GetWindowThreadProcessId(fg, None)
         tid_me = user32.GetWindowThreadProcessId(hwnd, None)
@@ -767,7 +888,9 @@ def restore_foreground_safely(target_hwnd, log=None, current_hwnd=None,
     try:
         import ctypes
 
-        user32 = ctypes.windll.user32
+        user32 = _compat_user32(ctypes)
+        if user32 is None:
+            return False
         target = int(target_hwnd or 0)
         if not target:
             return False
@@ -793,7 +916,9 @@ def restore_foreground_safely(target_hwnd, log=None, current_hwnd=None,
         if not window_belongs_to_wechat(current):
             log("ℹ 还焦点跳过：当前前台已不是微信 %s" % current)
             return False
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _compat_kernel32(ctypes)
+        if kernel32 is None:
+            return False
         tid_me = int(kernel32.GetCurrentThreadId() or 0)
         tid_cur = int(user32.GetWindowThreadProcessId(current, None) or 0)
         tid_tgt = int(user32.GetWindowThreadProcessId(target, None) or 0)
@@ -847,6 +972,7 @@ def is_window_responsive(hwnd, timeout_ms=400):
         import ctypes.wintypes as wt
 
         user32 = _priv_user32()
+        _ensure_process_user32_protos(user32)
         if not bool(user32.IsWindow(wt.HWND(handle))):
             return False
         try:
@@ -1002,7 +1128,8 @@ def _reveal_hidden_main_window(hwnd, log=None, *, verify_ready=False, responsive
         fg_before = 0
         try:
             import ctypes
-            fg_before = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+            user32 = _compat_user32(ctypes)
+            fg_before = int(user32.GetForegroundWindow() or 0) if user32 is not None else 0
         except Exception:
             fg_before = 0
 
@@ -1046,8 +1173,10 @@ def _reveal_hidden_main_window(hwnd, log=None, *, verify_ready=False, responsive
             try:
                 import ctypes
                 # WM_SYSCOMMAND(0x0112) + SC_RESTORE(0xF120), SMTO_ABORTIFHUNG(0x0002)
-                ctypes.windll.user32.SendMessageTimeoutW(
-                    int(hwnd), 0x0112, 0xF120, 0, 0x0002, 500, None)
+                user32 = _compat_user32(ctypes)
+                if user32 is not None:
+                    user32.SendMessageTimeoutW(
+                        int(hwnd), 0x0112, 0xF120, 0, 0x0002, 500, None)
             except Exception:
                 pass
 

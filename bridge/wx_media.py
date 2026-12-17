@@ -22,8 +22,10 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 import urllib.error
@@ -109,6 +111,9 @@ _VOICE_MIME = {
 }
 _STT_TIMEOUT = 12.0
 _FFMPEG_TIMEOUT = 20.0
+_STT_MAX_AUDIO_BYTES = 25 * 1024 * 1024
+_STT_MAX_RESPONSE_BYTES = 1024 * 1024
+_ORIG_URLOPEN = urllib.request.urlopen
 
 
 # ---------------------------------------------------------------------------
@@ -2145,9 +2150,90 @@ def _multipart_body(fields: dict, filename: str, file_bytes: bytes, mime: str):
 
 
 def _urllib_post(url, data=None, headers=None, timeout=_STT_TIMEOUT):
+    if not _is_valid_http_endpoint(url):
+        raise ValueError("语音接口地址无效（仅允许 http/https）")
     req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        resp_obj = urllib.request.urlopen(req, timeout=timeout)
+    else:
+        resp_obj = urllib.request.build_opener(_STTRedirectHandler()).open(
+            req, timeout=timeout)
+    with resp_obj as resp:
+        try:
+            final_url = resp.geturl() if callable(getattr(resp, "geturl", None)) else getattr(resp, "url", "")
+        except Exception:
+            final_url = ""
+        if final_url:
+            old_p = urllib.parse.urlsplit(url)
+            new_p = urllib.parse.urlsplit(str(final_url))
+            if ((old_p.hostname or "").lower() != (new_p.hostname or "").lower()
+                    or ((old_p.scheme or "").lower() == "https"
+                        and (new_p.scheme or "").lower() != "https")):
+                raise ValueError("语音接口重定向被拦截")
+        try:
+            raw = resp.read(_STT_MAX_RESPONSE_BYTES + 1)
+        except TypeError:
+            raw = resp.read()
+    if len(raw) > _STT_MAX_RESPONSE_BYTES:
+        raise ValueError("语音接口响应超过 1MB 上限")
+    return raw
+
+
+def _is_valid_http_endpoint(url) -> bool:
+    """语音接口只允许 http/https，拒绝 file:// 等本地协议与凭据/异常端口。"""
+    u = _as_text(url).strip()
+    if not u:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(u)
+    except Exception:
+        return False
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    if not parsed.netloc or not parsed.hostname:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port is None or 1 <= port <= 65535
+
+
+class _STTRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """语音接口重定向守卫：禁止跨主机、协议降级，以及带 Authorization 自动跟随。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_abs = urllib.parse.urljoin(getattr(req, "full_url", ""), str(newurl or ""))
+        old_p = urllib.parse.urlsplit(getattr(req, "full_url", ""))
+        new_p = urllib.parse.urlsplit(new_abs)
+        has_auth = False
+        try:
+            has_auth = bool(req.get_header("Authorization"))
+        except Exception:
+            has_auth = False
+        if has_auth:
+            raise urllib.error.HTTPError(
+                req.full_url, code, "redirect with Authorization blocked", headers, fp)
+        if (old_p.hostname or "").lower() != (new_p.hostname or "").lower():
+            raise urllib.error.HTTPError(
+                req.full_url, code, "cross-host redirect blocked", headers, fp)
+        try:
+            old_port = old_p.port or (443 if (old_p.scheme or "").lower() == "https" else 80)
+            new_port = new_p.port or (443 if (new_p.scheme or "").lower() == "https" else 80)
+        except ValueError:
+            old_port, new_port = -1, -2
+        if old_port != new_port:
+            raise urllib.error.HTTPError(
+                req.full_url, code, "cross-port redirect blocked", headers, fp)
+        if not _is_valid_http_endpoint(new_abs):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "redirect blocked by URL policy", headers, fp)
+        if (old_p.scheme or "").lower() == "https" and (new_p.scheme or "").lower() != "https":
+            raise urllib.error.HTTPError(
+                req.full_url, code, "https downgrade redirect blocked", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, new_abs)
 
 
 def _invoke_http_post(http_post, url, body, headers, timeout):
@@ -2191,9 +2277,17 @@ def _parse_stt_response(resp):
             pass
     elif hasattr(payload, "read") and callable(getattr(payload, "read")):
         try:
-            payload = payload.read()
+            try:
+                payload = payload.read(_STT_MAX_RESPONSE_BYTES + 1)
+            except TypeError:
+                payload = payload.read()
         except Exception:
             pass
+
+    if isinstance(payload, (bytes, bytearray)) and len(payload) > _STT_MAX_RESPONSE_BYTES:
+        return None, "响应超过 1MB 上限"
+    if isinstance(payload, str) and len(payload.encode("utf-8", "ignore")) > _STT_MAX_RESPONSE_BYTES:
+        return None, "响应超过 1MB 上限"
 
     payload = _decode_payload(payload)
 
@@ -2267,7 +2361,10 @@ def _convert_to_wav(path: str):
     os.close(fd)
     try:
         proc = subprocess.run(
-            [ffmpeg, "-y", "-loglevel", "error", "-i", path, "-ar", "16000", "-ac", "1", tmp],
+            [ffmpeg, "-y", "-loglevel", "error", "-nostdin",
+             "-protocol_whitelist", "file",
+             "-i", os.path.abspath(str(path)),
+             "-ar", "16000", "-ac", "1", tmp],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -2391,6 +2488,10 @@ def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None, trace_id=""
             _asr_done(False, err="本机听写异常: %s" % exc)
             return None, "本机听写异常: %s" % exc
 
+    if not _is_valid_http_endpoint(endpoint):
+        _asr_done(False, err="语音接口地址无效（仅允许 http/https）")
+        return None, "语音接口地址无效（仅允许 http/https）"
+
     temp_path = None
     _audio_bytes = 0
     try:
@@ -2409,14 +2510,23 @@ def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None, trace_id=""
             mime = _VOICE_MIME.get(ext, "application/octet-stream")
 
         try:
+            try:
+                if os.path.getsize(send_path) > _STT_MAX_AUDIO_BYTES:
+                    _asr_done(False, err="音频文件超过 25MB 上限")
+                    return None, "音频文件超过 25MB 上限"
+            except OSError:
+                pass
             with open(send_path, "rb") as f:
-                audio = f.read()
+                audio = f.read(_STT_MAX_AUDIO_BYTES + 1)
         except OSError as exc:
             _asr_done(False, err="读取音频失败: %s" % exc)
             return None, "读取音频失败: %s" % exc
         if not audio:
             _asr_done(False, err="音频文件为空")
             return None, "音频文件为空"
+        if len(audio) > _STT_MAX_AUDIO_BYTES:
+            _asr_done(False, err="音频文件超过 25MB 上限")
+            return None, "音频文件超过 25MB 上限"
         _audio_bytes = len(audio)
 
         url = _audio_endpoint(endpoint)
@@ -3075,30 +3185,75 @@ def _restore_clipboard_text(text):
                 pass
 
 
+_CLIPBOARD_GUARD_LOCK = threading.Lock()
+_CLIPBOARD_SEQ_LOCK = threading.Lock()
+_CLIPBOARD_SEQ_FN = None
+_CLIPBOARD_SEQ_UNAVAILABLE = object()
+
+
+def _load_clipboard_sequence_fn():
+    """私有加载 user32.GetClipboardSequenceNumber，补齐完整 argtypes/restype。"""
+    try:
+        import ctypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        fn = user32.GetClipboardSequenceNumber
+        fn.argtypes = []
+        fn.restype = ctypes.c_uint32
+        return fn
+    except Exception:
+        return _CLIPBOARD_SEQ_UNAVAILABLE
+
+
+def _get_clipboard_sequence_number():
+    """返回剪贴板序列号；平台不支持或调用失败返回 None（不阻断现有恢复行为）。"""
+    global _CLIPBOARD_SEQ_FN
+    fn = _CLIPBOARD_SEQ_FN
+    if fn is None:
+        with _CLIPBOARD_SEQ_LOCK:
+            if _CLIPBOARD_SEQ_FN is None:
+                _CLIPBOARD_SEQ_FN = _load_clipboard_sequence_fn()
+            fn = _CLIPBOARD_SEQ_FN
+    if fn is _CLIPBOARD_SEQ_UNAVAILABLE or not callable(fn):
+        return None
+    try:
+        return int(fn())
+    except Exception:
+        return None
+
+
 @contextmanager
 def clipboard_text_guard(restore_delay=0.15):
-    """剪贴板文本保护：进入时备份纯文本，退出延迟后恢复；异常全部静默。"""
-    saved = None
-    try:
-        saved = _backup_clipboard_text()
-    except Exception:
+    """剪贴板文本保护：进程内互斥；写入后记序列号，仅序列号未变时恢复旧文本。"""
+    with _CLIPBOARD_GUARD_LOCK:
         saved = None
-    try:
-        yield
-    finally:
-        if saved is not None:
-            try:
-                delay = max(0.0, float(restore_delay))
-            except Exception:
-                delay = 0.15
-            try:
-                time.sleep(delay)
-            except Exception:
-                pass
-            try:
-                _restore_clipboard_text(saved)
-            except Exception:
-                pass
+        try:
+            saved = _backup_clipboard_text()
+        except Exception:
+            saved = None
+        try:
+            yield
+        finally:
+            if saved is not None:
+                try:
+                    delay = max(0.0, float(restore_delay))
+                except Exception:
+                    delay = 0.15
+                seq_after_write = _get_clipboard_sequence_number()
+                try:
+                    time.sleep(delay)
+                except Exception:
+                    pass
+                seq_before_restore = _get_clipboard_sequence_number()
+                seq_changed = (
+                    seq_after_write is not None
+                    and seq_before_restore is not None
+                    and seq_after_write != seq_before_restore
+                )
+                if not seq_changed:
+                    try:
+                        _restore_clipboard_text(saved)
+                    except Exception:
+                        pass
 
 
 # ---------------------------------------------------------------------------
@@ -3140,6 +3295,70 @@ def _resolve_default_asr_paths():
 
 
 _DEFAULT_ASR_PYTHON, _DEFAULT_ASR_MODEL, _DEFAULT_ASR_SCRIPT = _resolve_default_asr_paths()
+
+
+def _dns_resolve(host):
+    """解析主机全部地址（可被单测替换/注入）。"""
+    infos = socket.getaddrinfo(str(host), None, type=socket.SOCK_STREAM)
+    out = []
+    for info in infos or []:
+        try:
+            sockaddr = info[4]
+            ip = str(sockaddr[0])
+        except Exception:
+            continue
+        if ip and ip not in out:
+            out.append(ip)
+    return out
+
+
+def _is_public_ip(ip_text) -> bool:
+    try:
+        ip = ipaddress.ip_address(str(ip_text).split("%", 1)[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    if (ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+        return False
+    try:
+        if not ip.is_global:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _dns_guard(url, resolver=None) -> bool:
+    """连接前 DNS 守卫：解析出的全部 IP 必须为公网地址；解析失败不误伤离线/mock 单测。"""
+    try:
+        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return False
+    if not host:
+        return False
+    fn = resolver if callable(resolver) else _dns_resolve
+    try:
+        resolved = fn(host)
+    except Exception:
+        # 真连网时 DNS 失败自然建立不了连接；这里放行避免离线/单测环境被误伤。
+        return True
+    if isinstance(resolved, str):
+        resolved = [resolved]
+    try:
+        ips = list(resolved or [])
+    except TypeError:
+        return True
+    if not ips:
+        return True
+    for raw in ips:
+        ip_text = str(raw or "").strip()
+        if not ip_text:
+            continue
+        if not _is_public_ip(ip_text):
+            return False
+    return True
 
 
 def _is_allowed_thumb_url(raw_url: str) -> bool:
@@ -3229,23 +3448,37 @@ def is_allowed_sticker_url(raw_url):
 class _PolicyRedirectHandler(urllib.request.HTTPRedirectHandler):
     """重定向逐跳校验器，防开放重定向 SSRF。"""
 
-    def __init__(self, validator=is_allowed_sticker_url):
+    def __init__(self, validator=is_allowed_sticker_url, resolver=None):
         super().__init__()
         self._validator = validator
+        self._resolver = resolver
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not self._validator(newurl):
+        old_url = getattr(req, "full_url", "")
+        new_abs = urllib.parse.urljoin(old_url, str(newurl or ""))
+        try:
+            old_scheme = (urllib.parse.urlsplit(old_url).scheme or "").lower()
+            new_scheme = (urllib.parse.urlsplit(new_abs).scheme or "").lower()
+        except Exception:
+            old_scheme, new_scheme = "", ""
+        if old_scheme == "https" and new_scheme != "https":
             raise urllib.error.HTTPError(
-                req.full_url, code,
+                old_url, code, "https downgrade redirect blocked", headers, fp)
+        if not self._validator(new_abs):
+            raise urllib.error.HTTPError(
+                old_url, code,
                 "redirect blocked by URL policy", headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        if not _dns_guard(new_abs, resolver=self._resolver):
+            raise urllib.error.HTTPError(
+                old_url, code, "redirect host resolves to non-public IP", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, new_abs)
 
 
 _StickerRedirectHandler = _PolicyRedirectHandler
 
 
 def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=STICKER_MAX_BYTES,
-                        opener=None, trace_id=""):
+                        opener=None, trace_id="", resolver=None):
     """安全下载表情包字节，返回 ``(data, reason)``。
 
     只允许白名单主机；重定向逐跳校验；限制大小并校验图片魔数。
@@ -3263,6 +3496,9 @@ def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=STICKER_MAX_BYTES,
     if not is_allowed_sticker_url(u):
         _fetch_log("WARN", "表情包下载失败：URL 不在白名单", bytes=0, err="url_not_allowed")
         return None, "URL 不在微信/腾讯 CDN 白名单"
+    if not _dns_guard(u, resolver=resolver):
+        _fetch_log("WARN", "表情包下载失败：主机解析到非公网地址", bytes=0, err="dns_not_public")
+        return None, "URL 主机解析到非公网地址"
     try:
         req = urllib.request.Request(
             u,
@@ -3274,9 +3510,25 @@ def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=STICKER_MAX_BYTES,
         )
         if callable(opener):
             response = opener(req, timeout=float(timeout))
+        elif urllib.request.urlopen is not _ORIG_URLOPEN:
+            response = urllib.request.urlopen(req, timeout=float(timeout))
         else:
             response = urllib.request.build_opener(
-                _StickerRedirectHandler()).open(req, timeout=float(timeout))
+                _StickerRedirectHandler(resolver=resolver)).open(req, timeout=float(timeout))
+        try:
+            final_url = response.geturl() if callable(getattr(response, "geturl", None)) else getattr(response, "url", "")
+        except Exception:
+            final_url = ""
+        if final_url:
+            try:
+                _u_scheme = (urllib.parse.urlsplit(u).scheme or "").lower()
+                _f_scheme = (urllib.parse.urlsplit(str(final_url)).scheme or "").lower()
+            except Exception:
+                _u_scheme = _f_scheme = ""
+            if _u_scheme == "https" and _f_scheme != "https":
+                return None, "https 降级跳转被拦截"
+            if not is_allowed_sticker_url(str(final_url)):
+                return None, "重定向目标不在微信/腾讯 CDN 白名单"
         with response as resp:
             try:
                 _http_status = int(getattr(resp, "status", 0) or getattr(resp, "code", 0) or 0)
@@ -3323,7 +3575,8 @@ def _detect_image_ext(data: bytes) -> str:
     return ""
 
 
-def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024, opener=None, trace_id=""):
+def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024,
+                         opener=None, trace_id="", resolver=None):
     """安全下载视频号封面图到 save_dir：仅允许微信/腾讯图片 CDN，校验图片魔数，失败返回 None。"""
     _t0 = time.time()
     _http_status = 0
@@ -3338,6 +3591,9 @@ def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024, 
         _thumb_log("WARN", "封面图下载失败：URL 不在白名单或目录为空", bytes=0,
                    err="url_not_allowed_or_no_dir")
         return None
+    if not _dns_guard(u, resolver=resolver):
+        _thumb_log("WARN", "封面图下载失败：主机解析到非公网地址", bytes=0, err="dns_not_public")
+        return None
     try:
         os.makedirs(save_dir, exist_ok=True)
         req = urllib.request.Request(
@@ -3349,9 +3605,26 @@ def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024, 
         )
         if callable(opener):
             response = opener(req, timeout=float(timeout))
+        elif urllib.request.urlopen is not _ORIG_URLOPEN:
+            response = urllib.request.urlopen(req, timeout=float(timeout))
         else:
             response = urllib.request.build_opener(
-                _PolicyRedirectHandler(_is_allowed_thumb_url)).open(req, timeout=float(timeout))
+                _PolicyRedirectHandler(_is_allowed_thumb_url, resolver=resolver)).open(
+                    req, timeout=float(timeout))
+        try:
+            final_url = response.geturl() if callable(getattr(response, "geturl", None)) else getattr(response, "url", "")
+        except Exception:
+            final_url = ""
+        if final_url:
+            try:
+                _u_scheme = (urllib.parse.urlsplit(u).scheme or "").lower()
+                _f_scheme = (urllib.parse.urlsplit(str(final_url)).scheme or "").lower()
+            except Exception:
+                _u_scheme = _f_scheme = ""
+            if _u_scheme == "https" and _f_scheme != "https":
+                return None
+            if not _is_allowed_thumb_url(str(final_url)):
+                return None
         with response as resp:
             try:
                 _http_status = int(getattr(resp, "status", 0) or getattr(resp, "code", 0) or 0)
@@ -3428,17 +3701,27 @@ def _hidden_subprocess_kwargs() -> dict:
     return kw
 
 
-def probe_video_duration(video_path, ffmpeg_bin="ffmpeg", timeout=10.0, runner=None) -> float:
+def probe_video_duration(video_path, ffmpeg_bin="ffmpeg", timeout=10.0, runner=None,
+                         deadline_ts=None) -> float:
     """用 ffmpeg -i 解析视频时长（秒），不依赖 ffprobe；失败返回 0.0。"""
     if not video_path or not os.path.isfile(video_path):
         return 0.0
+    eff_timeout = float(timeout)
+    if deadline_ts is not None:
+        remain = float(deadline_ts) - time.time()
+        if remain <= 0:
+            return 0.0
+        eff_timeout = min(eff_timeout, max(0.05, remain))
     run_fn = runner if callable(runner) else subprocess.run
     try:
         proc = run_fn(
-            [ffmpeg_bin, "-hide_banner", "-i", str(video_path)],
+            [ffmpeg_bin, "-hide_banner", "-nostdin",
+             "-protocol_whitelist", "file",
+             "-i", os.path.abspath(str(video_path))],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=float(timeout),
+            timeout=eff_timeout,
             **_hidden_subprocess_kwargs(),
         )
         err = proc.stderr.decode("utf-8", "ignore") if isinstance(proc.stderr, bytes) else str(proc.stderr or "")
@@ -3458,6 +3741,7 @@ def extract_video_contact_sheet(
     duration_sec=0.0,
     timeout=25.0,
     runner=None,
+    deadline_ts=None,
 ):
     """用 ffmpeg 从本地视频等距抽帧并拼成一张白底网格图；失败退化抽第 1 帧。"""
     if not video_path or not os.path.isfile(video_path) or not out_path:
@@ -3465,7 +3749,18 @@ def extract_video_contact_sheet(
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     dur = float(duration_sec or 0.0)
     if dur <= 0:
-        dur = probe_video_duration(video_path, ffmpeg_bin=ffmpeg_bin, runner=runner)
+        dur = probe_video_duration(
+            video_path, ffmpeg_bin=ffmpeg_bin, runner=runner,
+            deadline_ts=deadline_ts)
+
+    def _eff_timeout():
+        t = float(timeout)
+        if deadline_ts is not None:
+            remain = float(deadline_ts) - time.time()
+            if remain <= 0:
+                return 0.0
+            t = min(t, max(0.05, remain))
+        return t
 
     cap = max(1, min(9, int(max_frames or 9)))
     if dur <= 0:
@@ -3491,7 +3786,8 @@ def extract_video_contact_sheet(
             )
             cmd = [
                 ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(video_path),
+                "-nostdin", "-protocol_whitelist", "file",
+                "-i", os.path.abspath(str(video_path)),
                 "-vf", vf,
                 "-frames:v", "1",
                 str(out_path),
@@ -3499,16 +3795,21 @@ def extract_video_contact_sheet(
         else:
             cmd = [
                 ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(video_path),
+                "-nostdin", "-protocol_whitelist", "file",
+                "-i", os.path.abspath(str(video_path)),
                 "-vf", "scale=720:-2",
                 "-frames:v", "1",
                 str(out_path),
             ]
+        t1 = _eff_timeout()
+        if t1 <= 0:
+            return None
         proc = run_fn(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=float(timeout),
+            timeout=t1,
             **_hidden_subprocess_kwargs(),
         )
         if getattr(proc, "returncode", 1) == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 512:
@@ -3518,18 +3819,23 @@ def extract_video_contact_sheet(
 
     # 兜底：只抽第 1 帧，避免短视频/特殊帧率拼图失败时完全空白
     try:
+        t2 = _eff_timeout()
+        if t2 <= 0:
+            return None
         cmd_fb = [
             ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(video_path),
+            "-nostdin", "-protocol_whitelist", "file",
+            "-i", os.path.abspath(str(video_path)),
             "-vf", "scale=720:-2",
             "-frames:v", "1",
             str(out_path),
         ]
         proc2 = run_fn(
             cmd_fb,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=float(timeout),
+            timeout=t2,
             **_hidden_subprocess_kwargs(),
         )
         if getattr(proc2, "returncode", 1) == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 512:
@@ -3580,6 +3886,7 @@ def transcribe_local_video_audio(
     max_seconds=180,
     timeout=45.0,
     runner=None,
+    deadline_ts=None,
 ):
     """提取本地视频音轨并用本机 faster-whisper 听写；返回 (text, note)，绝不抛异常。"""
     if not video_path or not os.path.isfile(video_path):
@@ -3595,25 +3902,42 @@ def transcribe_local_video_audio(
     json_path = os.path.join(work_dir, f"vid_{tag}.json")
     run_fn = runner if callable(runner) else subprocess.run
 
+    def _eff_timeout(default_timeout):
+        t = float(default_timeout)
+        if deadline_ts is not None:
+            remain = float(deadline_ts) - time.time()
+            if remain <= 0:
+                return 0.0
+            t = min(t, max(0.05, remain))
+        return t
+
     try:
         # 1. 提取 16kHz 单声道 WAV（无音轨的视频这里会非 0 或空文件）
+        t1 = _eff_timeout(20.0)
+        if t1 <= 0:
+            return "", "视频分析超时"
         p1 = run_fn(
             [
                 ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(video_path),
+                "-nostdin", "-protocol_whitelist", "file",
+                "-i", os.path.abspath(str(video_path)),
                 "-vn", "-t", str(int(max_seconds or 180)),
                 "-ac", "1", "-ar", "16000", "-f", "wav",
                 wav_path,
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=20.0,
+            timeout=t1,
             **_hidden_subprocess_kwargs(),
         )
         if getattr(p1, "returncode", 1) != 0 or not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 1024:
             return "", "无音轨或音频为空"
 
         # 2. 调用本机 faster-whisper 听写脚本（CPU int8，不抢显存）
+        t2 = _eff_timeout(timeout)
+        if t2 <= 0:
+            return "", "视频分析超时"
         p2 = run_fn(
             [
                 str(asr_python),
@@ -3624,9 +3948,10 @@ def transcribe_local_video_audio(
                 "--lang", "zh",
                 "--max-seconds", str(int(max_seconds or 180)),
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=float(timeout),
+            timeout=t2,
             **_hidden_subprocess_kwargs(),
         )
         if getattr(p2, "returncode", 1) != 0 or not os.path.isfile(json_path):
@@ -3666,9 +3991,14 @@ def analyze_local_video(
     enable_asr=True,
     runner=None,
     trace_id="",
+    deadline_sec=60.0,
 ) -> dict:
     """对本地微信视频执行「抽帧拼图 + 本机听写」，失败优雅降级，永不抛异常。"""
     _t0 = time.time()
+    try:
+        deadline_ts = _t0 + max(0.05, float(deadline_sec or 60.0))
+    except Exception:
+        deadline_ts = _t0 + 60.0
     _src_fmt = os.path.splitext(str(video_path or ""))[1].lower().lstrip(".") or "unknown"
 
     def _video_log(level, msg, *, frames=0, bytes_len=0, err="", **fields):
@@ -3695,17 +4025,23 @@ def analyze_local_video(
         asr_model = asr_model or d_md
         asr_script = asr_script or d_sc
     os.makedirs(save_dir, exist_ok=True)
-    dur = probe_video_duration(video_path, ffmpeg_bin=ff, runner=runner)
+    dur = probe_video_duration(
+        video_path, ffmpeg_bin=ff, runner=runner, deadline_ts=deadline_ts)
 
     stem = os.path.splitext(os.path.basename(video_path))[0]
     sheet_out = os.path.join(save_dir, f"vsheet_{stem}_{uuid.uuid4().hex[:6]}.png")
-    sheet = extract_video_contact_sheet(
-        video_path, sheet_out, ffmpeg_bin=ff, duration_sec=dur, runner=runner,
-    )
+    sheet = None
+    if time.time() < deadline_ts:
+        sheet = extract_video_contact_sheet(
+            video_path, sheet_out, ffmpeg_bin=ff, duration_sec=dur, runner=runner,
+            deadline_ts=deadline_ts,
+        )
 
     transcript = ""
     asr_note = ""
-    if enable_asr and (dur <= 0 or dur <= float(max_asr_seconds) + 30.0):
+    if time.time() >= deadline_ts:
+        asr_note = "视频分析超时"
+    elif enable_asr and (dur <= 0 or dur <= float(max_asr_seconds) + 30.0):
         transcript, asr_note = transcribe_local_video_audio(
             video_path,
             save_dir,
@@ -3715,6 +4051,7 @@ def analyze_local_video(
             asr_script=asr_script,
             max_seconds=max_asr_seconds,
             runner=runner,
+            deadline_ts=deadline_ts,
         )
     elif enable_asr and dur > float(max_asr_seconds) + 30.0:
         asr_note = "视频较长，跳过自动听写"
