@@ -1,0 +1,1132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微信桥 · 独立表情包工作台</title>
+<style>
+  :root {
+    --bg: #f4f5f8; --surface: #ffffff; --surface-2: #f8f9fc; --border: #e1e4ee;
+    --text: #181a24; --muted: #666c7e; --accent: #4f6ef7; --accent-soft: rgba(79,110,247,.11);
+    --ok: #219653; --ok-soft: rgba(33,150,83,.12);
+    --warn: #d97706; --warn-soft: rgba(217,119,6,.13);
+    --err: #d64545; --err-soft: rgba(214,69,69,.12);
+    --shadow: 0 6px 24px rgba(15,23,42,.08);
+    --radius: 12px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12131a; --surface: #1b1d27; --surface-2: #222533; --border: #313549;
+      --text: #eceef7; --muted: #989fb6; --accent: #7b93ff; --accent-soft: rgba(123,147,255,.16);
+      --ok: #4cc38a; --ok-soft: rgba(76,195,138,.16);
+      --warn: #f5b942; --warn-soft: rgba(245,185,66,.16);
+      --err: #ff7373; --err-soft: rgba(255,115,115,.16);
+      --shadow: 0 10px 30px rgba(0,0,0,.38);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 12px; cursor: pointer; transition: .15s border-color, .15s background, .15s opacity;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: .48; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover:not(:disabled) { opacity: .9; color: #fff; }
+  button.danger { border-color: var(--err); color: var(--err); }
+  button.danger:hover:not(:disabled) { background: var(--err-soft); }
+  button.ghost { background: transparent; border-color: transparent; }
+  button.sm { padding: 4px 9px; font-size: 12px; }
+  input[type=text], input[type=search], select, textarea {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 10px; outline: none; width: 100%;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  textarea { resize: vertical; }
+
+  /* 顶部导航 */
+  .topbar {
+    position: sticky; top: 0; z-index: 30;
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 10px 20px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  }
+  .brand { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .brand small { font-size: 11px; font-weight: 500; padding: 2px 7px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); }
+  .tabs { display: flex; gap: 6px; background: var(--surface-2); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+  .tab { border: none; background: transparent; padding: 6px 14px; border-radius: 7px; font-weight: 600; color: var(--muted); }
+  .tab.active { background: var(--surface); color: var(--accent); box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .top-right { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill { font-size: 12px; padding: 4px 10px; border-radius: 99px; background: var(--surface-2); border: 1px solid var(--border); display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+
+  /* 横幅 */
+  .container { max-width: 1480px; margin: 0 auto; padding: 16px 20px 80px; }
+  .banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 12px 16px; border-radius: var(--radius); margin-bottom: 14px;
+    border: 1px solid var(--border); background: var(--surface);
+  }
+  .banner.info { border-color: var(--accent); background: var(--accent-soft); }
+  .banner.warn { border-color: var(--warn); background: var(--warn-soft); }
+  .banner.ok { border-color: var(--ok); background: var(--ok-soft); }
+  .banner.err { border-color: var(--err); background: var(--err-soft); }
+  .hidden { display: none !important; }
+
+  /* 图库胶囊栏与筛选条 */
+  .pack-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .pack-chip {
+    padding: 6px 12px; border-radius: 99px; border: 1px solid var(--border);
+    background: var(--surface); font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .pack-chip.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .badge { font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--surface-2); color: var(--muted); }
+  .badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .badge.err { background: var(--err-soft); color: var(--err); }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); }
+
+  .toolbar {
+    display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px 12px; margin-bottom: 12px;
+  }
+  .toolbar .grow { flex: 1; min-width: 180px; }
+  .seg-group { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .seg-btn { border: none; border-radius: 0; padding: 6px 10px; font-size: 12px; background: var(--surface); }
+  .seg-btn.active { background: var(--accent); color: #fff; }
+
+  /* 批量选择操作栏 */
+  .batch-bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 10px 14px; border-radius: var(--radius); margin-bottom: 12px;
+    background: var(--surface); border: 1px solid var(--accent); box-shadow: var(--shadow);
+  }
+
+  /* 卡片网格 */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 12px; }
+  .card {
+    position: relative; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column;
+    transition: .15s transform, .15s border-color, .15s box-shadow;
+  }
+  .card:hover { border-color: var(--accent); box-shadow: var(--shadow); transform: translateY(-1px); }
+  .card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .card-check { position: absolute; top: 8px; left: 8px; z-index: 2; width: 18px; height: 18px; cursor: pointer; accent-color: var(--accent); }
+  .card-qbadge { position: absolute; top: 8px; right: 8px; z-index: 2; font-size: 11px; padding: 2px 7px; border-radius: 99px; font-weight: 600; backdrop-filter: blur(4px); }
+  .card-qbadge.untagged { background: var(--err-soft); color: var(--err); border: 1px solid var(--err); }
+  .card-qbadge.suspect { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn); }
+  .thumb-wrap {
+    height: 152px; background: repeating-conic-gradient(var(--surface-2) 0% 25%, transparent 0% 50%) 50% / 16px 16px;
+    display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 8px;
+  }
+  .thumb-wrap img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; }
+  .card-body { padding: 9px 10px 10px; display: flex; flex-direction: column; gap: 5px; flex: 1; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .tag-pill { font-size: 11px; font-weight: 600; color: var(--accent); background: var(--accent-soft); padding: 1px 7px; border-radius: 99px; }
+  .card-cap { font-size: 13px; font-weight: 600; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 35px; }
+  .card-kw { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card-acts { display: flex; gap: 6px; margin-top: auto; padding-top: 4px; }
+  .card-acts button { flex: 1; justify-content: center; }
+
+  /* 右侧抽屉编辑器 */
+  .drawer-mask {
+    position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 60;
+    display: flex; justify-content: flex-end;
+  }
+  .drawer {
+    width: min(560px, 100vw); height: 100%; background: var(--surface);
+    border-left: 1px solid var(--border); display: flex; flex-direction: column;
+    overflow: hidden; box-shadow: -8px 0 32px rgba(0,0,0,.22);
+  }
+  .drawer-head { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .drawer-body { padding: 16px 18px 32px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+  .section { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .section-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .tag-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .tag-chip { font-size: 11px; padding: 3px 8px; border-radius: 99px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; }
+  .tag-chip.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .compare-box { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .compare-pane { border: 1px solid var(--border); border-radius: 10px; padding: 8px; background: var(--surface); text-align: center; }
+  .compare-pane img { width: 100%; height: 170px; object-fit: contain; border-radius: 6px; background: var(--surface-2); }
+  .diff-box { font-size: 12px; background: var(--surface); border: 1px dashed var(--accent); border-radius: 8px; padding: 9px 11px; display: flex; flex-direction: column; gap: 5px; }
+
+  /* Tab 3 批量造表情布局 */
+  .split-2 { display: grid; grid-template-columns: 420px 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 960px) { .split-2 { grid-template-columns: 1fr; } }
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .emo-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+  .emo-item {
+    border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; cursor: pointer;
+    background: var(--surface-2); font-size: 12px; display: flex; align-items: center; gap: 6px;
+  }
+  .emo-item.checked { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  .progress-bar { width: 100%; height: 8px; border-radius: 99px; background: var(--surface-2); overflow: hidden; border: 1px solid var(--border); }
+  .progress-fill { height: 100%; background: var(--accent); transition: width .25s ease; }
+  .pager { display: flex; justify-content: center; align-items: center; gap: 10px; margin-top: 18px; }
+  .empty { text-align: center; color: var(--muted); padding: 48px 16px; }
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; z-index: 90;
+    background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
+    border-radius: 10px; padding: 10px 16px; font-size: 13px; max-width: 420px;
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span>🐳 微信桥表情包工作台</span>
+    <small>独立自管 · AI重标 · 联动画图</small>
+  </div>
+  <nav class="tabs">
+    <button class="tab active" data-tab="library">图库与 AI 重标</button>
+    <button class="tab" data-tab="history">历史画图收图</button>
+    <button class="tab" data-tab="batch">人设批量造表情</button>
+  </nav>
+  <div class="top-right">
+    <span class="pill" id="drawStatusPill"><span class="dot" id="drawDot"></span><span id="drawStatusText">画图队列检测中…</span></span>
+    <button class="sm" id="uploadTriggerBtn">＋ 上传表情</button>
+    <input type="file" id="uploadInput" accept=".jpg,.jpeg,.png,.gif,.webp" multiple class="hidden">
+    <button class="sm" id="newPackBtn">＋ 新建图库</button>
+    <button class="sm" id="refreshBtn">刷新</button>
+  </div>
+</header>
+
+<main class="container">
+  <!-- 迁移引导横幅 -->
+  <div id="migrationBanner" class="banner info hidden">
+    <div>
+      <strong id="migrationTitle">发现旧版 dsh-meme 图库</strong>
+      <div id="migrationDesc" style="font-size:12px;color:var(--muted);margin-top:2px;"></div>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button class="primary" id="runMigrationBtn">一键无损迁入独立图库</button>
+    </div>
+  </div>
+
+  <!-- 画图验证暂停告警横幅 -->
+  <div id="authPauseBanner" class="banner warn hidden">
+    <div>
+      <strong>⚠ 画图专用 Chrome 需要人工确认（登录失效或人机验证）</strong>
+      <div id="authPauseReason" style="font-size:12px;margin-top:2px;"></div>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button id="focusChromeBtn">前置专用 Chrome</button>
+      <button class="primary" id="resumeDrawBtn">处理完毕 · 恢复队列</button>
+    </div>
+  </div>
+
+  <!-- 批量重标实时进度横幅 -->
+  <div id="retagJobBanner" class="banner hidden" style="flex-direction:column;align-items:stretch;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+      <strong id="retagJobTitle">正在执行 AI 批量重打标…</strong>
+      <button class="sm danger" id="cancelRetagBtn">停止任务</button>
+    </div>
+    <div class="progress-bar"><div class="progress-fill" id="retagProgressFill" style="width:0%"></div></div>
+    <div id="retagJobSub" style="font-size:12px;color:var(--muted);"></div>
+  </div>
+
+  <!-- ================= TAB 1：图库与 AI 重标 ================= -->
+  <section id="tab-library">
+    <div class="pack-bar" id="packBar"></div>
+
+    <div class="toolbar">
+      <input type="search" id="searchInput" class="grow" placeholder="搜索标题 / 关键词 / 图中文字 OCR…">
+      <select id="tagSelect" style="width:140px;"><option value="">全部情绪分类</option></select>
+      <div class="seg-group" id="qualityGroup">
+        <button class="seg-btn active" data-q="all">全部 <span id="qc-all">0</span></button>
+        <button class="seg-btn" data-q="untagged">未打标 <span id="qc-untagged">0</span></button>
+        <button class="seg-btn" data-q="suspect">疑似打歪 <span id="qc-suspect">0</span></button>
+        <button class="seg-btn" data-q="ok">正常 <span id="qc-ok">0</span></button>
+      </div>
+      <button class="primary" id="cleanSuspectBtn" title="对当前图库内所有未打标与疑似打歪的条目执行 AI 重标">✨ 一键清洗未标/疑似</button>
+      <button id="forceRetagPackBtn" title="无视已有打标时间，强行重标当前图库全部条目">全包强制重标</button>
+    </div>
+
+    <div id="selectBatchBar" class="batch-bar hidden">
+      <span>已选 <strong id="selectedCount">0</strong> 张</span>
+      <button class="sm" id="selectAllPageBtn">全选本页</button>
+      <button class="sm" id="clearSelectBtn">取消选择</button>
+      <input type="text" id="batchHintInput" placeholder="可选：给这批图附加人工语境提示（例如：这是小鲸鱼嘲讽表情）" style="flex:1;min-width:220px;">
+      <button class="primary sm" id="retagSelectedBtn">✨ AI 重打标勾选图</button>
+    </div>
+
+    <div class="grid" id="memeGrid"></div>
+    <div class="pager" id="memePager"></div>
+  </section>
+
+  <!-- ================= TAB 2：历史画图收图 ================= -->
+  <section id="tab-history" class="hidden">
+    <div class="toolbar">
+      <strong style="margin-right:6px;">出站画图历史（~/.dsh/wechat-outbound/draw/）</strong>
+      <span style="font-size:12px;color:var(--muted);">收入目标图库：</span>
+      <select id="historyPackSelect" style="width:220px;"></select>
+      <input type="text" id="historyHintInput" class="grow" placeholder="可选：收图时附带的打标提示词（留空则纯 AI 看图打标）">
+      <button id="refreshHistoryBtn">刷新历史成图</button>
+    </div>
+    <div class="grid" id="historyGrid"></div>
+  </section>
+
+  <!-- ================= TAB 3：人设批量造表情 ================= -->
+  <section id="tab-batch" class="hidden">
+    <div class="split-2">
+      <div class="panel">
+        <div class="section-title">配置一套人设专属表情包</div>
+        <div class="field">
+          <label>选择主角色人设（自动挂载立绘参考图）</label>
+          <select id="batchPersonaSelect"></select>
+        </div>
+        <div class="field">
+          <label>参考立绘变体</label>
+          <select id="batchVariantSelect">
+            <option value="chibi">优先 Q 版立绘（推荐，更贴合表情包）</option>
+            <option value="adult">优先常规立绘</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>存入目标表情包图库</label>
+          <select id="batchPackSelect"></select>
+        </div>
+        <div class="field">
+          <label>统一画风</label>
+          <input type="text" id="batchStyleInput" value="Q版二头身可爱二次元贴纸画风，粗细适中的柔和描边，干净纯白背景">
+        </div>
+        <div class="field">
+          <label>勾选情绪模板（可多选，单批最多 20 张）</label>
+          <div class="emo-grid" id="emotionGrid"></div>
+        </div>
+        <div class="field">
+          <label>自定义额外表情（每行一个，格式：动作描述 | 可选图中配字）</label>
+          <textarea id="batchCustomEmotions" rows="3" placeholder="例如：&#10;抱着大鱼干得意洋洋 | 暴富！&#10;躲在被窝里瑟瑟发抖 | 怕了"></textarea>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+          <input type="checkbox" id="batchAutoTag" checked> 每完成一张自动 AI 打标并立即可在微信发送
+        </label>
+        <button class="primary" id="startBatchGenBtn" style="justify-content:center;padding:10px;">🚀 开始串行生成整套表情包</button>
+        <div style="font-size:12px;color:var(--muted);">
+          共享单飞 Gemini 网页画图队列，带反饥饿节流保护，绝不阻塞微信群画图，且严禁自动发到任何微信群。
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="section-title">
+          <span>批量生成任务与实时成图流</span>
+          <button class="sm danger hidden" id="cancelBatchGenBtn">取消剩余任务</button>
+        </div>
+        <div id="batchMonitorEmpty" class="empty">尚未启动批量造表情任务，在左侧选好人设与情绪后即可开画。</div>
+        <div id="batchMonitorWrap" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;">
+            <strong id="batchMonitorTitle"></strong>
+            <span id="batchMonitorStat" class="badge"></span>
+          </div>
+          <div class="progress-bar"><div class="progress-fill" id="batchMonitorFill" style="width:0%"></div></div>
+          <div class="grid" id="batchResultGrid" style="grid-template-columns:repeat(auto-fill,minmax(160px,1fr));"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 右侧详情 / AI 重标 / 单张重画抽屉 -->
+<div id="editorMask" class="drawer-mask hidden">
+  <div class="drawer">
+    <div class="drawer-head">
+      <strong id="edTitle">编辑表情包</strong>
+      <button class="ghost" id="closeEditorBtn">✕ 关闭</button>
+    </div>
+    <div class="drawer-body">
+      <div style="display:flex;gap:12px;align-items:center;">
+        <img id="edPreview" src="" alt="" style="width:128px;height:128px;object-fit:contain;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);">
+        <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
+          <div id="edPath" style="font-size:12px;color:var(--muted);word-break:break-all;"></div>
+          <div id="edQualityInfo" style="font-size:12px;"></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="sm danger" id="edDeleteBtn">删除</button>
+            <button class="sm danger" id="edDeleteBlockBtn">删除并拉黑指纹</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 手工编辑区 -->
+      <div class="section">
+        <div class="section-title">元数据编辑（保存后标记为人工确认，不再被误判可疑）</div>
+        <div class="field">
+          <label>情绪分类（tag）</label>
+          <div class="tag-chips" id="edTagChips"></div>
+          <input type="text" id="edTag">
+        </div>
+        <div class="field">
+          <label>表情标题 / 梗名（caption）</label>
+          <input type="text" id="edCaption" placeholder="6~14字精炼梗名">
+        </div>
+        <div class="field">
+          <label>搜索关键词（keywords，空格分隔）</label>
+          <input type="text" id="edKeywords" placeholder="例如：嘲讽 斜眼 就这 猫猫">
+        </div>
+        <div class="field">
+          <label>图中文字（ocrText，可选）</label>
+          <input type="text" id="edOcrText" placeholder="图中原有文字">
+        </div>
+        <button class="primary" id="edSaveBtn" style="justify-content:center;">💾 保存修改</button>
+      </div>
+
+      <!-- AI 重新打标区 -->
+      <div class="section">
+        <div class="section-title">✨ AI 精准重新打标（1-Pass 强视觉直出，绕过旧缓存）</div>
+        <div class="field">
+          <label>补充人工语境提示词（可选，帮 AI 纠偏）</label>
+          <input type="text" id="edRetagHint" placeholder="例如：这是基米奈嘲讽猫猫，图中字是“就这？”">
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="edRetagPreviewBtn" style="flex:1;justify-content:center;">先预览对比</button>
+          <button class="primary" id="edRetagApplyBtn" style="flex:1;justify-content:center;">重标并直接保存</button>
+        </div>
+        <div id="edRetagDiff" class="diff-box hidden"></div>
+      </div>
+
+      <!-- 联动 wx_draw 单张重画二创 -->
+      <div class="section">
+        <div class="section-title">🎨 送去 Gemini 网页画图重绘二创</div>
+        <div class="field">
+          <label>修改意见 / 二创要求</label>
+          <textarea id="edRedrawPrompt" rows="2" placeholder="例如：保持这个角色，改成气鼓鼓抱着枕头，配字“不理你了”"></textarea>
+        </div>
+        <div class="field">
+          <label>目标画风（可选）</label>
+          <input type="text" id="edRedrawStyle" placeholder="留空默认干净 Q 版贴纸画风">
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+          <input type="checkbox" id="edRedrawKeepChar" checked> 尽量保留原图角色外貌特征
+        </label>
+        <button class="primary" id="edRedrawStartBtn" style="justify-content:center;">🎨 以此图为参考图发起重绘</button>
+        <div id="edRedrawArea" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+          <div id="edRedrawStatus" style="font-size:12px;color:var(--muted);"></div>
+          <div id="edRedrawCompare" class="compare-box hidden">
+            <div class="compare-pane"><div style="font-size:11px;color:var(--muted);margin-bottom:4px;">原图</div><img id="edRedrawOrigImg" src=""></div>
+            <div class="compare-pane"><div style="font-size:11px;color:var(--muted);margin-bottom:4px;">重绘成图</div><img id="edRedrawNewImg" src=""></div>
+          </div>
+          <div id="edRedrawCommitRow" class="hidden" style="display:flex;gap:8px;">
+            <button class="primary" id="edRedrawSaveNewBtn" style="flex:1;justify-content:center;">＋ 存为新表情</button>
+            <button id="edRedrawReplaceBtn" style="flex:1;justify-content:center;">↺ 覆盖替换原图</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+'use strict'
+const STD_TAGS = ['happy','angry','sad','shy','confused','surprised','speechless','sleep','work','like','see','meow','daily']
+const APP_BASE = (() => {
+  const p = location.pathname.replace(/\/+$/, '')
+  const suffix = '/dsh-wechat-bridge/memes-workbench'
+  return p.endsWith(suffix) ? p.slice(0, -suffix.length) : ''
+})()
+const API_PREFIX = APP_BASE + '/dsh-wechat-bridge'
+const URL_TOKEN = (() => {
+  const t = new URLSearchParams(location.search).get('token') || ''
+  if (t) try { sessionStorage.setItem('wx_bridge_token', t) } catch {}
+  try { return t || sessionStorage.getItem('wx_bridge_token') || '' } catch { return t }
+})()
+
+const $ = (id) => document.getElementById(id)
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]))
+const withToken = (u) => {
+  const full = String(u || '').startsWith('/') ? (APP_BASE + u) : String(u || '')
+  if (!URL_TOKEN || !full || full.includes('token=')) return full
+  return full + (full.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(URL_TOKEN)
+}
+
+async function apiGet(path, params) {
+  const qs = params ? '?' + new URLSearchParams(params).toString() : ''
+  const headers = URL_TOKEN ? { 'X-Bridge-Token': URL_TOKEN } : {}
+  const res = await fetch(API_PREFIX + path + qs, { headers })
+  return res.json()
+}
+async function apiPost(path, body) {
+  const headers = { 'Content-Type': 'application/json' }
+  if (URL_TOKEN) headers['X-Bridge-Token'] = URL_TOKEN
+  const res = await fetch(API_PREFIX + path, { method: 'POST', headers, body: JSON.stringify(body || {}) })
+  return res.json()
+}
+
+let toastTimer = null
+function toast(msg, kind) {
+  const el = $('toast')
+  el.textContent = msg
+  el.style.borderColor = kind === 'err' ? 'var(--err)' : kind === 'ok' ? 'var(--ok)' : 'var(--border)'
+  el.classList.remove('hidden')
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3600)
+}
+
+const state = {
+  tab: 'library',
+  packs: [],
+  activePackId: 'dsh-meme-user',
+  q: '',
+  tag: '',
+  quality: 'all',
+  page: 1,
+  pageSize: 60,
+  total: 0,
+  items: [],
+  selected: new Set(),
+  editing: null,
+  activeRetagJobId: '',
+  activeRedrawJobId: '',
+  activeBatchId: '',
+  personasData: null,
+  selectedEmotions: new Set(['happy','angry','sad','shy','speechless','surprised','confused','like']),
+}
+
+// ---------- 初始化与轮询 ----------
+async function boot() {
+  bindEvents()
+  await Promise.all([checkMigration(), loadPacks(), pollDrawStatus()])
+  await loadLibrary()
+  setInterval(pollBackground, 2500)
+}
+
+async function checkMigration() {
+  try {
+    const r = await apiGet('/memes/migration/status')
+    if (r && r.ok && r.hasPendingLegacy) {
+      $('migrationTitle').textContent = `发现旧版 dsh-meme 图库（${r.legacyPackCount} 个包 · 约 ${r.legacyMemeCount} 张图）`
+      const pendingNames = (r.legacyPacks || []).filter((p) => p.needsMigration).map((p) => `${p.name}(${p.count})`).slice(0, 6).join('、')
+      $('migrationDesc').textContent = `待迁入：${pendingNames}。迁入微信桥独立目录后全部变为可写本地包，彻底脱离 dsh-meme 依赖。`
+      $('migrationBanner').classList.remove('hidden')
+    } else {
+      $('migrationBanner').classList.add('hidden')
+    }
+  } catch {}
+}
+
+async function loadPacks() {
+  const r = await apiGet('/memes/packs')
+  if (!r || !r.ok) return
+  state.packs = r.packs || []
+  if (state.activePackId !== 'all' && !state.packs.some((p) => p.id === state.activePackId)) {
+    state.activePackId = (state.packs[0] && state.packs[0].id) || 'dsh-meme-user'
+  }
+  renderPackBar()
+  renderPackSelects()
+}
+
+function renderPackBar() {
+  const bar = $('packBar')
+  const totalAll = state.packs.reduce((a, p) => a + (p.count || 0), 0)
+  const chips = [
+    `<div class="pack-chip ${state.activePackId === 'all' ? 'active' : ''}" data-pack="all">全部图库 <span class="badge">${totalAll}</span></div>`,
+    ...state.packs.map((p) => {
+      const bad = (p.untaggedCount || 0) + (p.suspectCount || 0)
+      return `<div class="pack-chip ${state.activePackId === p.id ? 'active' : ''}" data-pack="${esc(p.id)}">`
+        + `${esc(p.name)} <span class="badge">${p.count}</span>`
+        + (bad > 0 ? `<span class="badge warn" title="未标 ${p.untaggedCount} / 疑似 ${p.suspectCount}">!${bad}</span>` : '')
+        + `</div>`
+    }),
+  ]
+  bar.innerHTML = chips.join('')
+  bar.querySelectorAll('.pack-chip').forEach((el) => {
+    el.onclick = () => {
+      state.activePackId = el.dataset.pack
+      state.page = 1
+      state.selected.clear()
+      renderPackBar()
+      updateBatchSelectBar()
+      loadLibrary()
+    }
+  })
+}
+
+function renderPackSelects() {
+  const opts = state.packs.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}（${esc(p.id)} · ${p.count}张）</option>`).join('')
+  $('historyPackSelect').innerHTML = opts
+  $('batchPackSelect').innerHTML = opts
+  if (state.activePackId && state.activePackId !== 'all') {
+    $('historyPackSelect').value = state.activePackId
+    $('batchPackSelect').value = state.activePackId
+  }
+}
+
+async function loadLibrary() {
+  const r = await apiGet('/memes/list', {
+    packId: state.activePackId,
+    q: state.q,
+    tag: state.tag,
+    quality: state.quality,
+    page: String(state.page),
+    pageSize: String(state.pageSize),
+  })
+  if (!r || !r.ok) { toast('加载图库失败：' + (r && r.error || ''), 'err'); return }
+  state.items = r.items || []
+  state.total = r.total || 0
+  const qc = r.qualityCounts || {}
+  $('qc-all').textContent = qc.all || 0
+  $('qc-untagged').textContent = qc.untagged || 0
+  $('qc-suspect').textContent = qc.suspect || 0
+  $('qc-ok').textContent = qc.ok || 0
+  const sel = $('tagSelect')
+  const cur = sel.value
+  sel.innerHTML = '<option value="">全部情绪分类</option>' + (r.tags || []).map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')
+  sel.value = cur
+  renderMemeGrid()
+  renderPager()
+}
+
+function renderMemeGrid() {
+  const grid = $('memeGrid')
+  if (!state.items.length) {
+    grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">当前筛选条件下没有表情包</div>'
+    return
+  }
+  grid.innerHTML = ''
+  for (const item of state.items) {
+    const key = `${item.packId}::${item.relPath}`
+    const card = document.createElement('div')
+    card.className = 'card' + (state.selected.has(key) ? ' selected' : '')
+    const qBadge = item.quality === 'untagged'
+      ? `<span class="card-qbadge untagged" title="${esc((item.qualityReasons || []).join('；'))}">未打标</span>`
+      : item.quality === 'suspect'
+        ? `<span class="card-qbadge suspect" title="${esc((item.qualityReasons || []).join('；'))}">疑似打歪</span>`
+        : ''
+    card.innerHTML = `
+      <input type="checkbox" class="card-check" ${state.selected.has(key) ? 'checked' : ''}>
+      ${qBadge}
+      <div class="thumb-wrap"><img src="${esc(withToken(item.url))}" alt="${esc(item.caption)}" loading="lazy"></div>
+      <div class="card-body">
+        <div class="card-head">
+          <span class="tag-pill">${esc(item.tag || 'wechat')}</span>
+          <span style="font-size:11px;color:var(--muted);">${esc(item.packId)}</span>
+        </div>
+        <div class="card-cap" title="${esc(item.caption)}">${esc(item.caption || item.fileName || '（无标题）')}</div>
+        <div class="card-kw" title="${esc(item.keywords)}">${esc(item.keywords || '无关键词')}</div>
+        <div class="card-acts">
+          <button class="sm edit-btn">编辑 / 重画</button>
+          <button class="sm retag-btn">✨ 重标</button>
+        </div>
+      </div>`
+    card.querySelector('.card-check').onchange = (e) => {
+      if (e.target.checked) state.selected.add(key)
+      else state.selected.delete(key)
+      card.classList.toggle('selected', e.target.checked)
+      updateBatchSelectBar()
+    }
+    card.querySelector('.thumb-wrap').onclick = () => openEditor(item)
+    card.querySelector('.edit-btn').onclick = () => openEditor(item)
+    card.querySelector('.retag-btn').onclick = async (e) => {
+      const btn = e.currentTarget
+      btn.disabled = true; btn.textContent = '打标中…'
+      try {
+        const res = await apiPost('/memes/retag/one', { packId: item.packId, relPath: item.relPath, apply: true })
+        if (res && res.ok) {
+          toast(`已重标：[${res.after.tag}] ${res.after.caption}`, 'ok')
+          await Promise.all([loadPacks(), loadLibrary()])
+        } else {
+          toast('重标失败：' + (res && res.error || ''), 'err')
+        }
+      } finally { btn.disabled = false; btn.textContent = '✨ 重标' }
+    }
+    grid.appendChild(card)
+  }
+}
+
+function renderPager() {
+  const totalPages = Math.max(1, Math.ceil(state.total / state.pageSize))
+  $('memePager').innerHTML = `
+    <button class="sm" id="prevPageBtn" ${state.page <= 1 ? 'disabled' : ''}>上一页</button>
+    <span style="font-size:12px;color:var(--muted);">第 ${state.page} / ${totalPages} 页（共 ${state.total} 张）</span>
+    <button class="sm" id="nextPageBtn" ${state.page >= totalPages ? 'disabled' : ''}>下一页</button>`
+  $('prevPageBtn').onclick = () => { if (state.page > 1) { state.page -= 1; loadLibrary() } }
+  $('nextPageBtn').onclick = () => { if (state.page < totalPages) { state.page += 1; loadLibrary() } }
+}
+
+function updateBatchSelectBar() {
+  const n = state.selected.size
+  $('selectedCount').textContent = n
+  $('selectBatchBar').classList.toggle('hidden', n === 0)
+}
+
+// ---------- 右侧编辑器抽屉 ----------
+function openEditor(item) {
+  state.editing = item
+  state.activeRedrawJobId = ''
+  $('edTitle').textContent = `编辑 · ${item.packId}`
+  $('edPreview').src = withToken(item.url)
+  $('edPath').textContent = `${item.packId}/${item.relPath}`
+  $('edQualityInfo').innerHTML = item.quality === 'ok'
+    ? '<span class="badge ok">质量正常</span>'
+    : `<span class="badge warn">${item.quality === 'untagged' ? '未打标' : '疑似打歪'}：${esc((item.qualityReasons || []).join('、'))}</span>`
+  $('edTag').value = item.tag || 'wechat'
+  $('edCaption').value = item.caption || ''
+  $('edKeywords').value = item.keywords || ''
+  $('edOcrText').value = item.ocrText || ''
+  $('edRetagHint').value = ''
+  $('edRetagDiff').classList.add('hidden')
+  $('edRedrawPrompt').value = ''
+  $('edRedrawArea').classList.add('hidden')
+  $('edRedrawCompare').classList.add('hidden')
+  $('edRedrawCommitRow').classList.add('hidden')
+  renderEditorTagChips(item.tag || '')
+  $('editorMask').classList.remove('hidden')
+}
+
+function renderEditorTagChips(activeTag) {
+  const wrap = $('edTagChips')
+  wrap.innerHTML = STD_TAGS.map((t) => `<span class="tag-chip ${t === activeTag ? 'active' : ''}" data-t="${t}">${t}</span>`).join('')
+  wrap.querySelectorAll('.tag-chip').forEach((el) => {
+    el.onclick = () => { $('edTag').value = el.dataset.t; renderEditorTagChips(el.dataset.t) }
+  })
+}
+
+// ---------- 历史画图收图 ----------
+async function loadHistoryDraws() {
+  const r = await apiGet('/draw/history', { limit: '48', offset: '0' })
+  if (!r || !r.ok) { toast('读取历史画图失败', 'err'); return }
+  const grid = $('historyGrid')
+  const list = r.items || []
+  if (!list.length) {
+    grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">出站画图目录暂无历史图片</div>'
+    return
+  }
+  grid.innerHTML = ''
+  for (const item of list) {
+    const card = document.createElement('div')
+    card.className = 'card'
+    const dt = new Date(item.mtimeMs).toLocaleString()
+    card.innerHTML = `
+      ${item.alreadyImported ? '<span class="card-qbadge" style="background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok);">已在库</span>' : ''}
+      <div class="thumb-wrap"><img src="${esc(withToken(item.previewUrl))}" loading="lazy"></div>
+      <div class="card-body">
+        <div class="card-cap" style="min-height:auto;font-size:12px;">${esc(item.fileName)}</div>
+        <div class="card-kw">${esc(dt)} · ${Math.round((item.bytes || 0) / 1024)}KB</div>
+        <div class="card-acts">
+          <button class="primary sm import-btn">✨ AI 打标收图</button>
+        </div>
+      </div>`
+    card.querySelector('.import-btn').onclick = async (e) => {
+      const btn = e.currentTarget
+      btn.disabled = true; btn.textContent = '打标收图中…'
+      try {
+        const res = await apiPost('/memes/import-from-draw', {
+          fileName: item.fileName,
+          packId: $('historyPackSelect').value || 'dsh-meme-user',
+          autoTag: true,
+          userHint: $('historyHintInput').value.trim(),
+        })
+        if (res && res.ok) {
+          toast(res.说 || '已收入图库', 'ok')
+          await Promise.all([loadPacks(), loadHistoryDraws()])
+        } else {
+          toast('收图失败：' + (res && res.error || ''), 'err')
+        }
+      } finally { btn.disabled = false; btn.textContent = '✨ AI 打标收图' }
+    }
+    grid.appendChild(card)
+  }
+}
+
+// ---------- Tab 3 人设批量造表情 ----------
+async function loadPersonasForBatch() {
+  const r = await apiGet('/memes/workbench/personas')
+  if (!r || !r.ok) return
+  state.personasData = r
+  const sel = $('batchPersonaSelect')
+  const list = r.personas || []
+  sel.innerHTML = list.map((p) => {
+    const refTag = p.hasChibi ? '含Q版立绘' : (p.hasAdult ? '含常规立绘' : '无立绘·纯文字')
+    return `<option value="${esc(p.id)}">${esc(p.name)}（${refTag}）</option>`
+  }).join('') + '<option value="">不使用人设（仅按描述生成）</option>'
+  if (r.defaultPersonaId) sel.value = r.defaultPersonaId
+
+  const emoGrid = $('emotionGrid')
+  const emos = r.defaultEmotions || []
+  emoGrid.innerHTML = ''
+  for (const e of emos) {
+    const checked = state.selectedEmotions.has(e.id)
+    const el = document.createElement('div')
+    el.className = 'emo-item' + (checked ? ' checked' : '')
+    el.innerHTML = `<span>${checked ? '☑' : '☐'}</span><span>${esc(e.label)}</span><span style="margin-left:auto;font-size:11px;opacity:.75;">${esc(e.textOnImage || '')}</span>`
+    el.onclick = () => {
+      if (state.selectedEmotions.has(e.id)) state.selectedEmotions.delete(e.id)
+      else state.selectedEmotions.add(e.id)
+      loadPersonasForBatch()
+    }
+    emoGrid.appendChild(el)
+  }
+}
+
+// ---------- 后台任务状态轮询 ----------
+async function pollDrawStatus() {
+  try {
+    const params = {}
+    if (state.activeRedrawJobId) params.jobId = state.activeRedrawJobId
+    if (state.activeBatchId) params.batchId = state.activeBatchId
+    const r = await apiGet('/memes/workbench/draw/status', params)
+    if (!r || !r.ok) return
+    const ds = r.drawStatus || {}
+    const dot = $('drawDot')
+    if (ds.pausedForAuth) {
+      dot.className = 'dot warn'
+      $('drawStatusText').textContent = '画图队列暂停（需验证）'
+      $('authPauseReason').textContent = ds.pausedReason || '请前往专用 Chrome 完成验证或登录'
+      $('authPauseBanner').classList.remove('hidden')
+    } else {
+      $('authPauseBanner').classList.add('hidden')
+      dot.className = ds.activeJob ? 'dot warn' : 'dot ok'
+      $('drawStatusText').textContent = ds.activeJob
+        ? `画图中（排队 ${ds.queueLength || 0}）`
+        : '画图队列空闲'
+    }
+
+    if (r.job && r.job.id === state.activeRedrawJobId) renderRedrawProgress(r.job)
+    const activeBatch = r.batch || (r.batches && r.batches[0]) || null
+    if (activeBatch && (!state.activeBatchId || activeBatch.id === state.activeBatchId)) {
+      state.activeBatchId = activeBatch.id
+      renderBatchMonitor(activeBatch)
+    }
+  } catch {}
+}
+
+function renderRedrawProgress(job) {
+  $('edRedrawArea').classList.remove('hidden')
+  if (job.status === 'queued' || job.status === 'running') {
+    $('edRedrawStatus').textContent = '⏳ 正在 Gemini 网页画图队列中绘制，请稍候（约 30~40 秒，绝不会发到微信）…'
+  } else if (job.status === 'ready' || job.status === 'committed') {
+    $('edRedrawStatus').textContent = job.status === 'committed'
+      ? '✅ 已确认入库！'
+      : '✨ 重绘完成！请对比原图与新成图后选择保存方式：'
+    $('edRedrawOrigImg').src = withToken(job.originalUrl)
+    $('edRedrawNewImg').src = withToken(job.previewUrl)
+    $('edRedrawCompare').classList.remove('hidden')
+    $('edRedrawCommitRow').classList.toggle('hidden', job.status === 'committed')
+    if (job.suggestedMeta && !job._filled) {
+      job._filled = true
+      $('edTag').value = job.suggestedMeta.tag || $('edTag').value
+      $('edCaption').value = job.suggestedMeta.caption || $('edCaption').value
+      $('edKeywords').value = job.suggestedMeta.keywords || $('edKeywords').value
+    }
+  } else if (job.status === 'paused_for_auth') {
+    $('edRedrawStatus').textContent = '⚠ 队列因登录/验证码暂停，请在顶部完成恢复。'
+  } else if (job.status === 'failed') {
+    $('edRedrawStatus').textContent = '✗ 重绘失败：' + (job.error || '')
+  }
+}
+
+function renderBatchMonitor(batch) {
+  $('batchMonitorEmpty').classList.add('hidden')
+  $('batchMonitorWrap').classList.remove('hidden')
+  $('batchMonitorTitle').textContent = `人设：${batch.personaName} → 图库「${batch.targetPackId}」`
+  const pct = batch.total ? Math.round((batch.done / batch.total) * 100) : 0
+  $('batchMonitorFill').style.width = pct + '%'
+  $('batchMonitorStat').textContent = `${batch.status} · 完成 ${batch.succeeded}/${batch.total}${batch.failed ? ` · 失败 ${batch.failed}` : ''}`
+  $('cancelBatchGenBtn').classList.toggle('hidden', batch.status !== 'running' && batch.status !== 'paused_for_auth')
+  const grid = $('batchResultGrid')
+  grid.innerHTML = (batch.items || []).map((it) => {
+    const labelMap = { queued: '排队中', running: '绘制中…', tagging: 'AI打标中…', done: '已入库', failed: '失败', cancelled: '已取消' }
+    return `<div class="card">
+      <div class="thumb-wrap" style="height:124px;">
+        ${it.url ? `<img src="${esc(withToken(it.url))}">` : `<span style="font-size:12px;color:var(--muted);">${esc(labelMap[it.status] || it.status)}</span>`}
+      </div>
+      <div class="card-body">
+        <div class="card-head"><span class="tag-pill">${esc(it.tag)}</span><span class="badge">${esc(labelMap[it.status] || it.status)}</span></div>
+        <div class="card-cap" style="min-height:auto;">${esc(it.caption || it.emotionLabel)}</div>
+        ${it.error ? `<div class="card-kw" style="color:var(--err);">${esc(it.error)}</div>` : ''}
+      </div>
+    </div>`
+  }).join('')
+}
+
+async function pollRetagStatus() {
+  if (!state.activeRetagJobId) return
+  try {
+    const r = await apiGet('/memes/retag/status', { jobId: state.activeRetagJobId })
+    if (!r || !r.ok || !r.job) return
+    const j = r.job
+    $('retagJobBanner').classList.remove('hidden')
+    const pct = j.total ? Math.round((j.done / j.total) * 100) : 100
+    $('retagProgressFill').style.width = pct + '%'
+    $('retagJobTitle').textContent = j.status === 'running'
+      ? `正在 AI 批量重打标（${j.packId} · ${j.done}/${j.total}）`
+      : `批量重打标${j.status === 'cancelled' ? '已取消' : '完成'}：成功 ${j.updated}，失败 ${j.failed}`
+    $('retagJobSub').textContent = j.currentPath ? `当前处理：${j.currentPath}` : ''
+    if (j.status !== 'running') {
+      state.activeRetagJobId = ''
+      await Promise.all([loadPacks(), loadLibrary()])
+      setTimeout(() => $('retagJobBanner').classList.add('hidden'), 4500)
+    }
+  } catch {}
+}
+
+async function pollBackground() {
+  await Promise.all([pollDrawStatus(), pollRetagStatus()])
+}
+
+// ---------- 事件绑定 ----------
+function bindEvents() {
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.onclick = () => {
+      state.tab = btn.dataset.tab
+      document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn))
+      $('tab-library').classList.toggle('hidden', state.tab !== 'library')
+      $('tab-history').classList.toggle('hidden', state.tab !== 'history')
+      $('tab-batch').classList.toggle('hidden', state.tab !== 'batch')
+      if (state.tab === 'history') loadHistoryDraws()
+      if (state.tab === 'batch' && !state.personasData) loadPersonasForBatch()
+    }
+  })
+
+  $('refreshBtn').onclick = () => { checkMigration(); loadPacks(); loadLibrary(); if (state.tab === 'history') loadHistoryDraws() }
+  $('searchInput').oninput = (() => {
+    let t = null
+    return () => { clearTimeout(t); t = setTimeout(() => { state.q = $('searchInput').value.trim(); state.page = 1; loadLibrary() }, 220) }
+  })()
+  $('tagSelect').onchange = () => { state.tag = $('tagSelect').value; state.page = 1; loadLibrary() }
+  $('qualityGroup').querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.onclick = () => {
+      state.quality = btn.dataset.q
+      state.page = 1
+      $('qualityGroup').querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn))
+      loadLibrary()
+    }
+  })
+
+  $('runMigrationBtn').onclick = async () => {
+    $('runMigrationBtn').disabled = true; $('runMigrationBtn').textContent = '迁移中…'
+    try {
+      const r = await apiPost('/memes/migration/run', {})
+      if (r && r.ok) {
+        toast(`迁移完成：${r.migratedPacks} 个包，复制 ${r.copiedFiles} 张图`, 'ok')
+        await Promise.all([checkMigration(), loadPacks(), loadLibrary()])
+      } else {
+        toast('迁移失败：' + (r && r.error || ''), 'err')
+      }
+    } finally { $('runMigrationBtn').disabled = false; $('runMigrationBtn').textContent = '一键无损迁入独立图库' }
+  }
+
+  $('newPackBtn').onclick = async () => {
+    const id = prompt('输入新图库英文 ID（仅字母/数字/-/_，如 xiaojiangyu-q）：')
+    if (!id) return
+    const name = prompt('输入图库中文名称（如 小鲸鱼Q版表情）：', id)
+    const r = await apiPost('/memes/packs/create', { id: id.trim(), name: (name || id).trim() })
+    if (r && r.ok) { toast('已创建图库 ' + id, 'ok'); state.activePackId = id.trim(); await loadPacks(); await loadLibrary() }
+    else toast('创建失败：' + (r && r.error || ''), 'err')
+  }
+
+  $('uploadTriggerBtn').onclick = () => $('uploadInput').click()
+  $('uploadInput').onchange = async (e) => {
+    const files = Array.from(e.target.files || [])
+    e.target.value = ''
+    if (!files.length) return
+    const targetPack = state.activePackId === 'all' ? 'dsh-meme-user' : state.activePackId
+    let okCount = 0
+    for (const f of files) {
+      const b64 = await new Promise((resolve) => {
+        const rd = new FileReader()
+        rd.onload = () => resolve(String(rd.result || '').split(',')[1] || '')
+        rd.onerror = () => resolve('')
+        rd.readAsDataURL(f)
+      })
+      if (!b64) continue
+      const r = await apiPost('/memes/import-one', { packId: targetPack, fileName: f.name, dataBase64: b64, autoTag: true })
+      if (r && r.ok) okCount += 1
+    }
+    toast(`上传完成：成功入库 ${okCount}/${files.length} 张`, 'ok')
+    await Promise.all([loadPacks(), loadLibrary()])
+  }
+
+  $('cleanSuspectBtn').onclick = async () => {
+    if (state.activePackId === 'all') { toast('请先选择具体图库再批量清洗', 'err'); return }
+    const r = await apiPost('/memes/retag/batch', { packId: state.activePackId, mode: 'suspect', limit: 80 })
+    if (r && r.ok && r.jobId) { state.activeRetagJobId = r.jobId; pollRetagStatus(); toast(`已启动清洗任务（共 ${r.total} 张）`, 'ok') }
+    else toast((r && (r.message || r.error)) || '没有待清洗条目')
+  }
+
+  $('forceRetagPackBtn').onclick = async () => {
+    if (state.activePackId === 'all') { toast('请先选择具体图库', 'err'); return }
+    if (!confirm(`确定要对图库「${state.activePackId}」全部条目强制重新 AI 打标吗？`)) return
+    const r = await apiPost('/memes/retag/batch', { packId: state.activePackId, mode: 'force', limit: 120 })
+    if (r && r.ok && r.jobId) { state.activeRetagJobId = r.jobId; pollRetagStatus(); toast(`已启动全包重标（共 ${r.total} 张）`, 'ok') }
+  }
+
+  $('selectAllPageBtn').onclick = () => {
+    for (const it of state.items) state.selected.add(`${it.packId}::${it.relPath}`)
+    renderMemeGrid(); updateBatchSelectBar()
+  }
+  $('clearSelectBtn').onclick = () => { state.selected.clear(); renderMemeGrid(); updateBatchSelectBar() }
+  $('retagSelectedBtn').onclick = async () => {
+    const byPack = new Map()
+    for (const key of state.selected) {
+      const [pid, ...rest] = key.split('::')
+      const rel = rest.join('::')
+      if (!byPack.has(pid)) byPack.set(pid, [])
+      byPack.get(pid).push(rel)
+    }
+    const first = [...byPack.entries()][0]
+    if (!first) return
+    const r = await apiPost('/memes/retag/batch', {
+      packId: first[0],
+      mode: 'selected',
+      paths: first[1],
+      userHint: $('batchHintInput').value.trim(),
+    })
+    if (r && r.ok && r.jobId) {
+      state.activeRetagJobId = r.jobId
+      state.selected.clear()
+      updateBatchSelectBar()
+      pollRetagStatus()
+      toast(`已启动勾选重标（${r.total} 张）`, 'ok')
+    }
+  }
+  $('cancelRetagBtn').onclick = async () => {
+    if (state.activeRetagJobId) await apiPost('/memes/retag/cancel', { jobId: state.activeRetagJobId })
+  }
+
+  // 编辑器事件
+  $('closeEditorBtn').onclick = () => $('editorMask').classList.add('hidden')
+  $('editorMask').onclick = (e) => { if (e.target === $('editorMask')) $('editorMask').classList.add('hidden') }
+  $('edSaveBtn').onclick = async () => {
+    if (!state.editing) return
+    const r = await apiPost('/memes/update', {
+      packId: state.editing.packId,
+      relPath: state.editing.relPath,
+      tag: $('edTag').value.trim(),
+      caption: $('edCaption').value.trim(),
+      keywords: $('edKeywords').value.trim(),
+      ocrText: $('edOcrText').value.trim(),
+    })
+    if (r && r.ok) { toast('已保存人工标注', 'ok'); await Promise.all([loadPacks(), loadLibrary()]) }
+    else toast('保存失败：' + (r && r.error || ''), 'err')
+  }
+
+  const runSingleRetag = async (apply) => {
+    if (!state.editing) return
+    const r = await apiPost('/memes/retag/one', {
+      packId: state.editing.packId,
+      relPath: state.editing.relPath,
+      userHint: $('edRetagHint').value.trim(),
+      apply,
+    })
+    if (!r || !r.ok) { toast('AI 重标失败：' + (r && r.error || ''), 'err'); return }
+    $('edTag').value = r.after.tag
+    $('edCaption').value = r.after.caption
+    $('edKeywords').value = r.after.keywords
+    $('edOcrText').value = r.after.ocrText || ''
+    renderEditorTagChips(r.after.tag)
+    $('edRetagDiff').innerHTML = `
+      <div><strong>旧：</strong>[${esc(r.before.tag)}] ${esc(r.before.caption)} <span style="color:var(--muted);">(${esc(r.before.keywords)})</span></div>
+      <div><strong>新：</strong>[${esc(r.after.tag)}] ${esc(r.after.caption)} <span style="color:var(--ok);">(${esc(r.after.keywords)})</span></div>`
+    $('edRetagDiff').classList.remove('hidden')
+    if (apply) { toast('AI 重标已写回图库', 'ok'); await Promise.all([loadPacks(), loadLibrary()]) }
+    else toast('已生成重标建议，确认后点击「保存修改」')
+  }
+  $('edRetagPreviewBtn').onclick = () => runSingleRetag(false)
+  $('edRetagApplyBtn').onclick = () => runSingleRetag(true)
+
+  const doDelete = async (block) => {
+    if (!state.editing) return
+    if (!confirm(`确定删除「${state.editing.caption || state.editing.relPath}」${block ? '并永久拉黑指纹' : ''}吗？`)) return
+    const r = await apiPost('/memes/delete', { packId: state.editing.packId, relPath: state.editing.relPath, block })
+    if (r && r.ok) {
+      toast(block ? '已删除并拉黑指纹' : '已删除', 'ok')
+      $('editorMask').classList.add('hidden')
+      await Promise.all([loadPacks(), loadLibrary()])
+    } else toast('删除失败：' + (r && r.error || ''), 'err')
+  }
+  $('edDeleteBtn').onclick = () => doDelete(false)
+  $('edDeleteBlockBtn').onclick = () => doDelete(true)
+
+  // 单张重绘
+  $('edRedrawStartBtn').onclick = async () => {
+    if (!state.editing) return
+    const r = await apiPost('/memes/redraw/start', {
+      packId: state.editing.packId,
+      relPath: state.editing.relPath,
+      prompt: $('edRedrawPrompt').value.trim(),
+      style: $('edRedrawStyle').value.trim(),
+      keepCharacter: $('edRedrawKeepChar').checked,
+      stickerFriendly: true,
+    })
+    if (r && r.ok) {
+      state.activeRedrawJobId = r.jobId
+      $('edRedrawArea').classList.remove('hidden')
+      $('edRedrawStatus').textContent = `⏳ 已入单飞画图队列第 #${r.position} 位…`
+      toast('已送去 Gemini 网页画图队列重绘', 'ok')
+    } else {
+      toast('发起重绘失败：' + (r && r.error || ''), 'err')
+    }
+  }
+  const commitRedraw = async (mode) => {
+    if (!state.activeRedrawJobId) return
+    const r = await apiPost('/memes/redraw/commit', {
+      jobId: state.activeRedrawJobId,
+      mode,
+      targetPackId: state.editing ? state.editing.packId : 'dsh-meme-user',
+      tag: $('edTag').value.trim(),
+      caption: $('edCaption').value.trim(),
+      keywords: $('edKeywords').value.trim(),
+      ocrText: $('edOcrText').value.trim(),
+    })
+    if (r && r.ok) {
+      toast(r.说 || '重绘已入库', 'ok')
+      await Promise.all([loadPacks(), loadLibrary()])
+      pollDrawStatus()
+    } else toast('入库失败：' + (r && r.error || ''), 'err')
+  }
+  $('edRedrawSaveNewBtn').onclick = () => commitRedraw('new')
+  $('edRedrawReplaceBtn').onclick = () => commitRedraw('replace')
+
+  // Tab 2 & Tab 3 & Chrome 控制
+  $('refreshHistoryBtn').onclick = loadHistoryDraws
+  $('focusChromeBtn').onclick = () => apiPost('/draw/focus', {}).then(() => toast('已尝试前置专用 Chrome'))
+  $('resumeDrawBtn').onclick = async () => {
+    const r = await apiPost('/draw/resume', {})
+    toast((r && r.message) || (r && r.ok ? '已恢复队列' : '恢复失败'), r && r.ok ? 'ok' : 'err')
+    pollDrawStatus()
+  }
+  $('startBatchGenBtn').onclick = async () => {
+    const presetMap = new Map(((state.personasData && state.personasData.defaultEmotions) || []).map((e) => [e.id, e]))
+    const emotions = [...state.selectedEmotions].map((id) => presetMap.get(id)).filter(Boolean)
+    const customLines = $('batchCustomEmotions').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+    for (const line of customLines) {
+      const [p, t] = line.split(/[|｜]/)
+      emotions.push({ label: (p || '').trim().slice(0, 12), prompt: (p || '').trim(), textOnImage: (t || '').trim() })
+    }
+    if (!emotions.length) { toast('请至少勾选或输入 1 个情绪', 'err'); return }
+    const r = await apiPost('/memes/batch-generate/start', {
+      personaId: $('batchPersonaSelect').value,
+      refVariant: $('batchVariantSelect').value,
+      targetPackId: $('batchPackSelect').value || 'dsh-meme-user',
+      style: $('batchStyleInput').value.trim(),
+      emotions,
+      autoTag: $('batchAutoTag').checked,
+    })
+    if (r && r.ok) {
+      state.activeBatchId = r.batchId
+      toast(`已启动批量造表情（共 ${r.total} 张）`, 'ok')
+      pollDrawStatus()
+    } else toast('启动失败：' + (r && r.error || ''), 'err')
+  }
+  $('cancelBatchGenBtn').onclick = async () => {
+    if (!state.activeBatchId) return
+    await apiPost('/memes/batch-generate/cancel', { batchId: state.activeBatchId })
+    toast('已取消剩余待生成条目')
+    pollDrawStatus()
+  }
+}
+
+boot()
+</script>
+</body>
+</html>

@@ -28,6 +28,7 @@ __all__ = [
     "HealthTracker",
     "PopoutAutoGuard",
     "notify_windows",
+    "resolve_fullscreen_media_action",
 ]
 
 # 因打字 / 输入法 / 全屏护航延后的渐进退避：3s → 4s → 5s → 6s → 8s 封顶。
@@ -880,7 +881,7 @@ def extract_heartbeat_commands(resp):
 
 
 _RE_MASTER_ROTATE_CMD = re.compile(
-    r"^(?:@[^\s/／]{1,32}[\s\u2005]+)?[/／](?:新会话|换房|new|rotate)"
+    r"^(?:@[^\r\n/／]{1,32}?[\s\u2005]+)?[/／](?:新会话|换房|new|rotate)"
     r"(?:\s+(?:清空|干净|不带记忆|纯新|无记忆|clean|fresh|全部|全换|所有|all)){0,2}$",
     re.IGNORECASE,
 )
@@ -905,12 +906,14 @@ class PopoutAutoGuard:
         绝不和主人对着干无限重开。
     """
 
-    def __init__(self, cooldown_sec=120.0):
+    def __init__(self, cooldown_sec=120.0, retry_cooldown_sec=180.0):
         self._lock = threading.Lock()
         self.cooldown_sec = max(0.0, float(cooldown_sec or 0.0))
+        self.retry_cooldown_sec = max(0.0, float(retry_cooldown_sec or 0.0))
         self.last_main_pid = None
         self.last_pids = frozenset()
         self.last_done_ts = 0.0
+        self.last_fail_ts = 0.0
         self.in_flight = False
 
     @staticmethod
@@ -950,6 +953,9 @@ class PopoutAutoGuard:
             if not pset:
                 return False, "no_wechat"
             if not self.last_pids and self.last_main_pid is None:
+                if self.retry_cooldown_sec > 0 and self.last_fail_ts > 0 \
+                        and (ts - self.last_fail_ts) < self.retry_cooldown_sec:
+                    return False, "retry_cooldown"
                 self.in_flight = True
                 return True, "startup"
 
@@ -985,6 +991,40 @@ class PopoutAutoGuard:
                 if pset:
                     self.last_pids = pset
                 self.last_done_ts = ts
+                self.last_fail_ts = 0.0
+            elif not succeeded:
+                self.last_fail_ts = ts
 
+
+def resolve_fullscreen_media_action(text_sent, has_images, is_sticker=False, fs_app=""):
+    """全屏护航下独立子窗纯后台发完文字后的媒体处置决策。
+
+    - 已发文字且仅附带表情图（``is_sticker=True``）：直接降级为纯文字已送达，
+      跳过需要抢焦点的贴图操作，避免整条超时丢失及堵塞后续群聊队列。
+    - 已发文字但附带正式图片（如画图成图，``is_sticker=False``）：保留图片
+      走全屏延后重试（带 ``text_sent=True``），仅暂缓抢焦点发图。
+    - 文字未发或无图片时：按常规全屏延后处理。
+    """
+    app_label = str(fs_app or "").strip() or "全屏"
+    if text_sent and has_images and is_sticker:
+        return {
+            "ok": True,
+            "sticker_skipped_fullscreen": True,
+            "说": "全屏应用运行中（%s），已纯后台发出文字并跳过表情图" % app_label,
+        }
+    if text_sent and has_images:
+        return {
+            "ok": False,
+            "defer": True,
+            "defer_kind": "fullscreen",
+            "text_sent": True,
+            "说": "全屏应用运行中（%s），文字已发，仅暂缓抢焦点发图" % app_label,
+        }
+    return {
+        "ok": False,
+        "defer": True,
+        "defer_kind": "fullscreen",
+        "说": "全屏应用运行中（%s），暂缓抢焦点发送" % app_label,
+    }
 
 

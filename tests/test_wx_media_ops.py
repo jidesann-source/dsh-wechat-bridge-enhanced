@@ -36,6 +36,19 @@ T0 = 1700000000.0
 # 小工具
 # ---------------------------------------------------------------------------
 
+_BRIDGE_SOURCE_FILES = (
+    "wechat_bridge.py", "wx_config.py", "wx_db_reader.py",
+    "wx_outbox.py", "wx_inbound.py",
+)
+
+
+def _read_bridge_combined_source():
+    return "\n".join(
+        open(os.path.join(BRIDGE, n), "r", encoding="utf-8").read()
+        for n in _BRIDGE_SOURCE_FILES
+    )
+
+
 def _write(path, data=b"x"):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "wb") as f:
@@ -4775,8 +4788,7 @@ def test_put_file_hdrop_payload_structure():
 
 
 def test_bridge_sent_image_types_include_animated_emoji():
-    bridge_path = os.path.join(BRIDGE, "wechat_bridge.py") if "BRIDGE" in globals() else os.path.join(os.path.dirname(os.path.dirname(__file__)), "bridge", "wechat_bridge.py")
-    src = open(bridge_path, "r", encoding="utf-8").read()
+    src = _read_bridge_combined_source()
     assert '_SENT_IMAGE_TYPES = ("图片", "动画表情")' in src
     assert "return put_image_for_paste(path, log" in src
     # 确认全部落库确认与引用登记均已统一走 is_sent_image_message（含动画表情与 appmsg type=8）
@@ -4844,8 +4856,7 @@ def test_bili_opus_and_cv_url_normalization_and_short_resolve():
     assert wx_media.resolve_bili_short_url("https://b23.tv/evilTest", opener=_opener_evil) == "https://b23.tv/evilTest"
 
     # 4) 确认 wechat_bridge.py 展开B站短链放行 opus 与 read/cv，且引用卡片保留链接并展开短链
-    bridge_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bridge", "wechat_bridge.py")
-    src = open(bridge_path, "r", encoding="utf-8").read()
+    src = _read_bridge_combined_source()
     assert '"bilibili.com/opus/"' in src
     assert '"bilibili.com/read/cv"' in src
     assert "ref_card = parse_appmsg_xml(code)" in src
@@ -4924,8 +4935,7 @@ def test_chatrecord_type19_restores_recorditem_messages():
 
 
 def test_keepalive_parks_popouts_even_when_main_window_hidden():
-    bridge_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "bridge", "wechat_bridge.py")
-    src = open(bridge_path, "r", encoding="utf-8").read()
+    src = _read_bridge_combined_source()
     start = src.index("def _uia_保活线程():")
     end = src.index("def _框里的字():", start)
     fn_src = src[start:end]
@@ -5243,8 +5253,7 @@ def test_bg_clear_edit_box_never_sends_esc_to_chat_window():
 
 def test_main_window_image_send_allows_recent_self_input_grace():
     """回归防线：主窗发图前复检必须允许 _可动键盘(允许自身=True)，防止 open_chat 重置 idle 后自锁。"""
-    bridge_path = os.path.join(BRIDGE, "wechat_bridge.py")
-    src = open(bridge_path, "r", encoding="utf-8").read()
+    src = _read_bridge_combined_source()
     assert "not (_用户已停手() or _可动键盘(允许自身=True))" in src
     # 回归防线：send_one 查群名片映射必须用 chat_id(@chatroom) 而非中文群名 chat
     assert "card_map = 群名片映射(room_key)" in src
@@ -5312,6 +5321,7 @@ def test_ensure_popout_windows_skip_defer_open_park_and_restore():
         cfg={"优先独立子窗": True, "全屏护航": True},
         enum_fn=lambda _l=None: [],
         fullscreen_fn=lambda _l=None: (True, "game.exe"),
+        locked_fn=lambda _l=None: False,
         snapshot_fn=lambda _l=None: (snap_called.append(1), {})[1],
     )
     assert res_fs["ok"] is False and res_fs["defer"] is True and res_fs["defer_kind"] == "fullscreen"
@@ -5323,6 +5333,7 @@ def test_ensure_popout_windows_skip_defer_open_park_and_restore():
         cfg={"优先独立子窗": True, "全屏护航": False, "用户活跃避让": True},
         enum_fn=lambda _l=None: [],
         idle_wait_fn=lambda **_k: (12.0, False),
+        locked_fn=lambda _l=None: False,
     )
     assert res_typing["ok"] is False and res_typing["defer"] is True and res_typing["defer_kind"] == "typing"
 
@@ -5344,7 +5355,10 @@ def test_ensure_popout_windows_skip_defer_open_park_and_restore():
         cfg={"优先独立子窗": True, "副屏常驻": True, "全屏护航": False, "用户活跃避让": False},
         enum_fn=lambda _l=None: [{"hwnd": 1001, "title": "示例群A", "automation_id": "ChatSingleWindow100@chatroom"}],
         snapshot_fn=lambda _l=None: {"hwnd": 9000, "visible": False, "iconic": False, "foreground": 8888},
+        locked_fn=lambda _l=None: False,
         reveal_fn=lambda h, _l=None: events.append(("reveal", h)),
+        verify_reveal=False,
+        user_resumed_fn=lambda: (False, ""),
         popout_one_fn=fake_popout,
         park_one_fn=lambda h, **k: events.append(("park_one", h, k.get("fg_hwnd"))),
         park_all_fn=lambda _c, _l=None: events.append(("park_all",)),
@@ -5570,8 +5584,7 @@ def test_classify_main_draft_gate_separates_uia_unready_from_typing():
 
 
 def test_fastpath_requires_matched_popout_and_main_lock_guards():
-    bridge_path = os.path.join(BRIDGE, "wechat_bridge.py")
-    src = open(bridge_path, "r", encoding="utf-8").read()
+    src = _read_bridge_combined_source()
     idx_match = src.index("_快窗, _快原因 = match_popout_window(")
     idx_guard = src.index("if _快窗 is not None:")
     idx_defer = src.index("should_defer_fastpath(")
@@ -5859,8 +5872,7 @@ def test_cleanup_old_files_exempts_protected_dirs_and_temp_cleanup():
 def test_wechat_bridge_static_regression_fixes():
     """静态回归：无未定义 k32、有可替换 send_lock_box、跳过沉默不误记发言、_记发言保留乒乓标签、清空框守前台。"""
     import re
-    bridge_path = os.path.join(BRIDGE, "wechat_bridge.py")
-    src = open(bridge_path, "r", encoding="utf-8").read()
+    src = _read_bridge_combined_source()
     assert "k32.keybd_event" not in src
     assert "send_lock_box" in src
     assert not re.search(r"(?m)^\s*with\s+send_lock\b", src)
@@ -6090,7 +6102,7 @@ def test_send_via_popout_window_aborts_immediately_on_cancel_check():
 
 def test_wechat_bridge_deep_audit_regressions():
     """深审回归：超时取消透传与全阶段拦截、部分子窗@回退不重发、微信退出重启强重建 DB、wx_vision UUID 临时名。"""
-    bridge_src = open(os.path.join(BRIDGE, "wechat_bridge.py"), "r", encoding="utf-8").read()
+    bridge_src = _read_bridge_combined_source()
     vision_src = open(os.path.join(BRIDGE, "wx_vision.py"), "r", encoding="utf-8").read()
     assert bridge_src.count("cancel_check=_cancelled") == 2
     assert 'if _cancelled() or (独立结果 or {}).get("cancelled"):' in bridge_src
@@ -6130,12 +6142,413 @@ def test_parse_appmsg_xml_transfer_and_redpacket_strip_upgrade_url():
 
 
 def test_batch_thumb_image_skips_prewarm_and_upgrades_before_send():
-    bridge_src = open(os.path.join(BRIDGE, "wechat_bridge.py"), "r", encoding="utf-8").read()
+    bridge_src = _read_bridge_combined_source()
     assert "def _保存图片(msg, username, wait_retry=True):" in bridge_src
     assert "缩略待升级" in bridge_src
     assert "_跳过预热图" in bridge_src
     assert "_保存图片(_up[\"msg\"], _up[\"username\"], wait_retry=False)" in bridge_src
     assert "图片出池前已升级为高清图" in bridge_src
+
+
+def test_fastpath_zero_non_wechat_defer_and_mid_restore_uses_attach_helper():
+    # 1) max_non_wechat_defer_sec=0.0 时：非微信前台 + 无 IME 即使 idle=0 也不避让（0 秒直发）
+    assert wx_window.should_defer_fastpath(
+        False, 0, False, fast_idle_ms=4000, wechat_idle_ms=4000,
+        defer_elapsed_sec=0.0, max_non_wechat_defer_sec=0.0,
+    ) == (False, "")
+    # 2) 但 IME 组合中 / 前台是微信且在打字时，仍然严格避让
+    assert wx_window.should_defer_fastpath(
+        True, 0, False, fast_idle_ms=4000, wechat_idle_ms=4000,
+        defer_elapsed_sec=0.0, max_non_wechat_defer_sec=0.0,
+    )[0] is True
+    assert wx_window.should_defer_fastpath(
+        False, 100, True, fast_idle_ms=4000, wechat_idle_ms=4000,
+        defer_elapsed_sec=0.0, max_non_wechat_defer_sec=0.0,
+    )[0] is True
+
+    # 3) wechat_bridge 快通道默认使用 0.0 非微信避让上限，且 wx_window _restore_foreground_now 复用 restore_foreground_safely
+    bridge_src = _read_bridge_combined_source()
+    assert "_非微上限 = 0.0" in bridge_src
+
+    class FakeVP:
+        def __init__(self, value=""):
+            self.Value = value
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+        def __init__(self, value=""):
+            self.pattern = FakeVP(value)
+        def GetValuePattern(self):
+            return self.pattern
+        def Exists(self, *_a, **_k):
+            return True
+
+    edit = FakeEdit("")
+    fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit, auto_foreground=1111)
+    # 模拟 SetValue / post_enter 后微信把独立子窗(888)顶到前台：
+    # 必须在 post_enter_fn 之后才调 restore_foreground_safely(1111)，绝不能在回车前提前抢走焦点
+    fg_seq = [1111, 888, 1111, 1111]
+    def _next_fg():
+        return fg_seq.pop(0) if fg_seq else 1111
+    fake_ctypes.windll.user32.GetForegroundWindow = _next_fg
+    events = []
+
+    def _post_enter(_hwnd, ed):
+        events.append(("post_enter", fg_seq[0] if fg_seq else 1111))
+        ed.pattern.Value = ""
+        return True
+
+    def _fake_restore(tgt, **kw):
+        events.append(("restore", tgt, kw.get("current_hwnd")))
+        return True
+
+    with mock.patch.dict(sys.modules, {
+        "uiautomation": fake_auto,
+        "win32con": fake_win32con,
+        "win32gui": fake_win32gui,
+        "ctypes": fake_ctypes,
+    }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None), \
+        mock.patch.object(wx_window, "window_belongs_to_wechat", lambda h: int(h or 0) == 888), \
+        mock.patch.object(wx_window, "restore_foreground_safely", _fake_restore):
+        res = wx_window.send_via_popout_window(
+            {"hwnd": 888, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+            "测试零避让", [], "示例测试群", "",
+            allow_focus_fallback=False,
+            cfg={"副屏常驻": False},
+            split_text=lambda _t: ["测试零避让"],
+            wait_text_landed=lambda _s, _t: True,
+            post_enter_fn=_post_enter,
+            ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 0,
+            foreground_fn=lambda _h: False,
+            fg_wechat_fn=lambda: False,
+            draft_fn=lambda _e: False,
+            defer_elapsed_sec=0.0,
+            max_non_wechat_defer_sec=0.0,
+            sleep=lambda _s: None,
+            log=lambda *_a: None,
+        )
+    assert res["ok"] is True and not res.get("defer")
+    assert events[0][0] == "post_enter"
+    assert ("restore", 1111, 888) in events[1:]
+
+
+def test_resolve_fullscreen_media_action():
+    # 全屏下纯后台已发完文字 + 附带表情包：直接降级放行，不丢字也不堵队列
+    sticker_res = wx_ops.resolve_fullscreen_media_action(
+        text_sent=True, has_images=True, is_sticker=True, fs_app="KRWebClient.exe"
+    )
+    assert sticker_res["ok"] is True
+    assert sticker_res.get("sticker_skipped_fullscreen") is True
+    assert not sticker_res.get("defer")
+    assert "KRWebClient.exe" in sticker_res["说"]
+
+    # 全屏下纯后台已发完文字 + 正式图片（如 wx_draw 成图）：保留图片延后并带 text_sent=True
+    img_res = wx_ops.resolve_fullscreen_media_action(
+        text_sent=True, has_images=True, is_sticker=False, fs_app="Client-Win64-Shipping.exe"
+    )
+    assert img_res["ok"] is False
+    assert img_res.get("defer") is True and img_res.get("defer_kind") == "fullscreen"
+    assert img_res.get("text_sent") is True
+    assert "Client-Win64-Shipping.exe" in img_res["说"]
+
+    # 未发文字（如纯图消息或无独立子窗）：走常规全屏延后
+    pure_img = wx_ops.resolve_fullscreen_media_action(
+        text_sent=False, has_images=True, is_sticker=True, fs_app=""
+    )
+    assert pure_img["ok"] is False
+    assert pure_img.get("defer") is True and pure_img.get("defer_kind") == "fullscreen"
+    assert not pure_img.get("text_sent")
+
+
+def test_is_video_path_and_prepare_video_passthrough():
+    assert wx_media.is_video_path("clip.mp4") is True
+    assert wx_media.is_video_path("C:\\tmp\\CLIP.MOV") is True
+    assert wx_media.is_video_path("a.webm") is True
+    assert wx_media.is_video_path("a.mkv") is True
+    assert wx_media.is_video_path("a.m4v") is True
+    assert wx_media.is_video_path("a.png") is False
+    assert wx_media.is_video_path("") is False
+    assert wx_media.is_video_path(None) is False
+
+    with tempfile.TemporaryDirectory() as td:
+        video = _write(os.path.join(td, "demo.mp4"), b"\x00\x00\x00\x18ftypmp42")
+        got_path, cleanup = wx_media.prepare_image_for_paste(video)
+        assert got_path == os.path.abspath(video)
+        assert cleanup is None
+
+        empty = _write(os.path.join(td, "empty.mp4"), b"")
+        assert wx_media.prepare_image_for_paste(empty) == (None, None)
+
+        with mock.patch.object(
+            wx_media.os.path, "getsize",
+            return_value=wx_media.MAX_OUTBOUND_VIDEO_BYTES + 1,
+        ):
+            assert wx_media.prepare_image_for_paste(video) == (None, None)
+
+
+def test_is_sent_video_message():
+    assert wx_media.is_sent_video_message({"type": "视频", "content": ""}) is True
+    assert wx_media.is_sent_video_message({"type": "文本", "local_type": 43}) is True
+    assert wx_media.is_sent_video_message({"type": "文本", "local_type": "43"}) is True
+    assert wx_media.is_sent_video_message({
+        "type": "文件/链接/卡片", "local_type": 49,
+        "content": "<msg><videomsg></videomsg></msg>",
+    }) is True
+    assert wx_media.is_sent_video_message({
+        "type": "文件/链接/卡片", "local_type": 49,
+        "content": "<msg><appmsg><type>6</type><title>x</title></appmsg></msg>",
+    }) is True
+    assert wx_media.is_sent_video_message({
+        "type": "文件/链接/卡片", "local_type": 49,
+        "content": "<msg><appmsg><type>6</type><title>clip.MP4</title></appmsg></msg>",
+    }) is True
+    assert wx_media.is_sent_video_message({"type": "文本", "content": "hello"}) is False
+    assert wx_media.is_sent_video_message({
+        "type": "文件/链接/卡片", "local_type": 49,
+        "content": "<msg><appmsg><type>5</type><url>https://example.com/a</url></appmsg></msg>",
+    }) is False
+    assert wx_media.is_sent_video_message(None) is False
+    assert wx_media.is_sent_media_message({"type": "视频"}) is True
+    assert wx_media.is_sent_media_message({"type": "图片"}) is True
+    assert wx_media.is_sent_media_message({"type": "文本", "content": "x"}) is False
+
+
+def test_put_image_for_paste_routes_video_to_hdrop():
+    path = "C:\\tmp\\clip.mp4"
+    with mock.patch.object(wx_window, "put_file_hdrop", return_value=True) as hdrop, \
+            mock.patch.object(wx_window, "put_image_dib") as dib:
+        assert wx_window.put_image_for_paste(path) is True
+        assert hdrop.call_count == 1
+        assert hdrop.call_args[0][0] == path
+        assert dib.call_count == 0
+
+    with mock.patch.object(wx_window, "put_file_hdrop", return_value=False) as hdrop, \
+            mock.patch.object(wx_window, "put_image_dib") as dib:
+        assert wx_window.put_image_for_paste("C:\\tmp\\clip.MOV") is False
+        assert hdrop.call_count == 1
+        assert dib.call_count == 0
+
+
+def test_write_mentions_and_text_bg_posts_non_bmp_emoji_as_utf16_units():
+    import types
+
+    posted = []
+    state = {"value": "", "popup": False}
+    body_text = "你好😂测试"
+
+    class FakeUser32:
+        def ClientToScreen(self, hwnd, pt_ref):
+            return 1
+
+        def PostMessageW(self, hwnd, msg, wp, lp):
+            posted.append((hwnd, msg, wp, lp))
+            if msg == 0x0102 and wp == 0x40:
+                state["popup"] = True
+            elif msg == 0x0100 and wp == 0x0D:
+                state["popup"] = False
+                state["value"] = "\ufffc" + body_text
+            return 1
+
+    fake_ctypes = types.ModuleType("ctypes")
+    fake_ctypes.windll = types.SimpleNamespace(user32=FakeUser32())
+    fake_ctypes.byref = lambda obj: obj
+    fake_wt = types.ModuleType("ctypes.wintypes")
+    fake_wt.POINT = lambda x, y: types.SimpleNamespace(x=x, y=y)
+    fake_ctypes.wintypes = fake_wt
+
+    class FakeRect:
+        left = 10
+        top = 10
+        right = 110
+        bottom = 40
+
+    class FakeEdit:
+        BoundingRectangle = FakeRect()
+
+    def fake_popups():
+        return [8888] if state["popup"] else []
+
+    with mock.patch.dict(sys.modules, {"ctypes": fake_ctypes, "ctypes.wintypes": fake_wt}), \
+            mock.patch.object(wx_window, "_find_at_popup_hwnds", fake_popups), \
+            mock.patch.object(wx_window, "_read_at_popup_items", lambda _h: [{"name": "小鱼"}]), \
+            mock.patch.object(wx_window, "pick_mention_candidate_index", lambda _items, _names: 0), \
+            mock.patch.object(wx_window, "read_control_value", lambda _e: state["value"]):
+        ok = wx_window.write_mentions_and_text_bg(
+            777, FakeEdit(), ["小鱼"], body_text,
+            log=lambda *_a: None, sleep=lambda _s: None,
+        )
+
+    assert ok is True
+    char_posts = [wp for (h, msg, wp, _lp) in posted if h == 777 and msg == 0x0102]
+    assert 0xD83D in char_posts and 0xDE02 in char_posts, "😂 应拆成 UTF-16 代理对逐 unit 投递"
+    assert 0x1F602 not in char_posts, "超出 BMP 的码点不能直接塞进 WM_CHAR"
+    assert all(0 <= wp <= 0xFFFF for wp in char_posts)
+    idx = char_posts.index(0xD83D)
+    assert char_posts[idx + 1] == 0xDE02
+
+
+def test_wechat_bridge_outbox_timeout_no_lock_swap_and_uses_cooldown_guard():
+    import re
+
+    src = _read_bridge_combined_source()
+    assert "send_lock_box[0] = threading.Lock()" not in src
+    assert "_send_guard_wait_seconds" in src
+    assert "send_guard" in src and "cooldown_until" in src
+    assert "健康告警：发送超时" in src
+    timeout_sec = re.search(r"if 线\.is_alive\(\):[\s\S]{0,900}", src)
+    assert timeout_sec is not None
+    block = timeout_sec.group(0)
+    assert "_cancel_ev.set()" in block
+    assert 'gui_box["gui"] = None' in block
+    assert "send_lock_box[0] =" not in block
+    assert "stuck_thread" in block and "cooldown_until" in block
+
+
+def test_inbound_image_detail_never_preappends_sticker_ref():
+    """普通图片入站：不再在 Python 侧提前贴 [表情包#...]，只输出 图片明细 供宿主 VLM 裁决。"""
+    import wechat_bridge as wb
+
+    assert wb.wx_kind_for_image_type("图片") == "image"
+    assert wb.wx_kind_for_image_type("表情包") == "sticker"
+    assert wb.wx_kind_for_image_type("文档扫描页") == "doc_page"
+    assert wb.wx_kind_for_image_type("视频画面拼图") == "video_grid"
+    assert wb.wx_kind_for_image_type("视频封面") == "video_cover"
+    assert wb.wx_kind_for_image_type("视频号封面") == "finder_cover"
+    assert wb.wx_kind_for_image_type("卡片封面") == "card_cover"
+
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "普通图片.png")
+        with open(p, "wb") as f:
+            f.write(b"not-a-real-png-but-detail-does-not-care")
+        item = wb.build_image_detail(p, "image", sender="群友甲")
+        assert item["path"] == p
+        assert item["wxKind"] == "image"
+        assert item["handle"] == ""
+        assert item["sender"] == "群友甲"
+        assert isinstance(item["staticMemeCandidate"], bool)
+
+        sticker = wb.build_image_detail(p, "sticker", sender="群友乙", raw="")
+        assert sticker["wxKind"] == "sticker"
+        assert len(sticker["handle"]) == 8
+        assert sticker["staticMemeCandidate"] is False
+
+    bridge_src = _read_bridge_combined_source()
+    # 旧的「普通图片尺寸命中即早升格」代码必须彻底移除
+    assert '_表情引用条目(p, raw, kind="image")' not in bridge_src
+    assert '_表情引用条目(_p_hd, _up["msg"].get("content") or "", kind="image")' not in bridge_src
+    assert 'CFG.get("静态梗图可偷", True) and is_static_meme_candidate(p)' not in bridge_src
+    # 单条与批量 /receive 都带逐图结构化字段
+    assert '"图片明细": 图片明细[:3]' in bridge_src
+    assert '"图片明细": _包明细' in bridge_src
+    assert '"图片明细": 图片明细' in bridge_src
+
+
+def test_build_image_detail_quote_marker_optional_and_batch_preserved():
+    import wechat_bridge as wb
+
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "引用图.png")
+        with open(p, "wb") as f:
+            f.write(b"not-a-real-png-but-detail-does-not-care")
+        quote_img = wb.build_image_detail(p, "image", sender="甲", is_quote=True)
+        assert quote_img.get("isQuote") is True
+        plain_img = wb.build_image_detail(p, "image", sender="甲")
+        assert not plain_img.get("isQuote")
+        quote_sticker = wb.build_image_detail(p, "sticker", sender="乙", raw="", is_quote=True)
+        assert quote_sticker.get("isQuote") is True
+
+        rows = [{
+            "谁": "甲", "图": [p], "图型": "图片",
+            "图明细": [quote_img], "表情引用": [],
+        }]
+        batch = wb.build_batch_image_details(rows, limit=3)
+        assert len(batch) == 1
+        assert batch[0].get("isQuote") is True
+
+    bridge_src = _read_bridge_combined_source()
+    assert 'is_quote=True' in bridge_src
+    assert 'CFG.get("批静默秒") if CFG.get("批静默秒") is not None else 7' in bridge_src
+    assert 'CFG.get("批最短秒") if CFG.get("批最短秒") is not None else 30' in bridge_src
+
+
+def test_outbox_guard_cooldown_defers_registers_group_chat_and_blocks_fallback():
+    src = _read_bridge_combined_source()
+    start = src.index("_guard_wait = _send_guard_wait_seconds()")
+    end = src.index("_cancel_ev = threading.Event()", start)
+    guard_block = src[start:end]
+    assert "_now_guard = time.time()" in guard_block
+    assert "_until = _now_guard + min(30.0, max(2.0, _guard_wait))" in guard_block
+    assert '"until": _until,' in guard_block
+    assert "本轮延后组[gid] = {\"until\": _until}" in guard_block
+    assert "本轮延后聊天[item_chat] = max(" in guard_block
+    assert 'not item.get("urgent")' in guard_block
+
+    fb = src.index('if (not FALLBACK_OFF and not r.get("消息") and not 延迟待发')
+    fb_block = src[fb:fb + 260]
+    assert "_send_guard_wait_seconds() <= 0" in fb_block
+
+
+def test_build_image_detail_single_pillow_metadata_passthrough():
+    import wechat_bridge as wb
+
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "体检透传.png")
+        with open(p, "wb") as f:
+            f.write(b"x" * 128)
+        calls = {"inspect": 0, "static": 0}
+        old_inspect = wb._图片体检
+        old_static = wb.is_static_meme_candidate
+        try:
+            def _fake_inspect(_path):
+                calls["inspect"] += 1
+                return {
+                    "ok": True, "blank": False,
+                    "width": 120, "height": 80,
+                }
+
+            def _fake_static(_path):
+                calls["static"] += 1
+                return False
+
+            wb._图片体检 = _fake_inspect
+            wb.is_static_meme_candidate = _fake_static
+            wb._图片体检缓存.pop(p, None)
+
+            detail = wb.build_image_detail(p, "image", sender="群友甲")
+            assert detail["blank"] is False
+            assert detail["width"] == 120 and detail["height"] == 80
+            assert detail["staticMemeCandidate"] is True
+            assert calls["inspect"] == 1, "只允许一次 Pillow 体检"
+            assert calls["static"] == 0, "已有尺寸时不应再调 is_static_meme_candidate"
+
+            # 调用方显式透传时零次体检
+            calls["inspect"] = 0
+            explicit = wb.build_image_detail(
+                p, "sticker", sender="群友乙", raw="", blank=False,
+                width=64, height=64)
+            assert explicit["blank"] is False
+            assert explicit["width"] == 64 and explicit["height"] == 64
+            assert calls["inspect"] == 0
+        finally:
+            wb._图片体检 = old_inspect
+            wb.is_static_meme_candidate = old_static
+            wb._图片体检缓存.pop(p, None)
+
+
+def test_on_message_quote_sticker_branch_single_ref_lookup():
+    import re
+
+    src = _read_bridge_combined_source()
+    m = re.search(r"def on_message\(.*?(?=\n    def |\n\ndef |\Z)", src, re.S)
+    assert m is not None
+    body = m.group(0)
+    assert body.count("_表情引用条目(引用图路径)") == 1
+    assert "elif _引用是表情:" in body
+    assert '_d["wxKind"] = "sticker"' in body
+    assert '_d["isQuote"] = True' in body
 
 
 if __name__ == "__main__":

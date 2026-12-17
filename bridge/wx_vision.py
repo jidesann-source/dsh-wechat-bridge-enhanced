@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 # Pillow 延迟导入：桥接启动阶段不装/没装 Pillow 时也不影响其它功能。
@@ -34,6 +35,30 @@ except Exception:  # noqa: BLE001
     ImageDraw = None
     ImageOps = None
     ImageStat = None
+
+# 兼容包导入与直接脚本运行（python bridge/wx_vision.py）。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+try:
+    from . import wx_wxgf
+except ImportError:
+    import wx_wxgf
+try:
+    from . import wx_logger
+except ImportError:
+    import wx_logger
+
+
+def _vlog(level, msg, *, trace_id="", event="vision.prep", **fields):
+    """wx_vision 日志只允许写 stderr/文件，绝不向 stdout 输出非 JSON 行。"""
+    try:
+        return wx_logger.emit(
+            msg, level=level, mod="vision", trace=trace_id, event=event,
+            to_stderr=True, **fields,
+        )
+    except Exception:
+        return ""
 
 
 MIME = {
@@ -78,34 +103,38 @@ _AVIF_BRANDS = {b"avif", b"avis"}
 
 def sniff(data: bytes) -> str:
     """按文件头（魔数）认格式，返回小写格式名；认不出返回空串。"""
+    _t0 = time.time()
     b = bytes(data or b"")
+    fmt = ""
     if len(b) >= 3 and b[:3] == b"\xff\xd8\xff":
-        return "jpeg"
-    if len(b) >= 8 and b[:8] == b"\x89PNG\r\n\x1a\n":
-        return "png"
-    if len(b) >= 6 and b[:6] in (b"GIF87a", b"GIF89a"):
-        return "gif"
-    if len(b) >= 12 and b[:4] == b"RIFF" and b[8:12] == b"WEBP":
-        return "webp"
-    if len(b) >= 2 and b[:2] == b"BM":
-        return "bmp"
-    if len(b) >= 4 and b[:4] in (b"II*\x00", b"MM\x00*"):
-        return "tiff"
-    if len(b) >= 12 and b[4:8] == b"ftyp":
+        fmt = "jpeg"
+    elif len(b) >= 8 and b[:8] == b"\x89PNG\r\n\x1a\n":
+        fmt = "png"
+    elif len(b) >= 6 and b[:6] in (b"GIF87a", b"GIF89a"):
+        fmt = "gif"
+    elif len(b) >= 12 and b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        fmt = "webp"
+    elif len(b) >= 2 and b[:2] == b"BM":
+        fmt = "bmp"
+    elif len(b) >= 4 and b[:4] in (b"II*\x00", b"MM\x00*"):
+        fmt = "tiff"
+    elif len(b) >= 12 and b[4:8] == b"ftyp":
         brands = [b[8:12]]
         for i in range(16, min(len(b), 64) - 3, 4):
             brands.append(b[i:i + 4])
         if any(x in _AVIF_BRANDS for x in brands):
-            return "avif"
-        if any(x in _HEIC_BRANDS for x in brands):
-            return "heic"
-    if len(b) >= 4 and b[:4] == b"\x00\x00\x01\x00":
-        return "ico"
-    if b.startswith(b"\xff\x0a") or b[4:12] == b"JXL \r\n\x87\n":
-        return "jxl"
-    if len(b) >= 4 and b[:4] == b"wxgf":
-        return "wxgf"
-    return ""
+            fmt = "avif"
+        elif any(x in _HEIC_BRANDS for x in brands):
+            fmt = "heic"
+    elif len(b) >= 4 and b[:4] == b"\x00\x00\x01\x00":
+        fmt = "ico"
+    elif b.startswith(b"\xff\x0a") or b[4:12] == b"JXL \r\n\x87\n":
+        fmt = "jxl"
+    elif len(b) >= 4 and b[:4] == b"wxgf":
+        fmt = "wxgf"
+    _vlog("DEBUG", "sniff 完成", bytes=len(b), srcFmt=fmt or "unknown",
+          costMs=round((time.time() - _t0) * 1000.0, 1))
+    return fmt
 
 
 def sniff_file(path: str) -> str:
@@ -122,57 +151,87 @@ def _pil_open(path: str):
 
 
 def _ffmpeg_exe():
+    _t0 = time.time()
     exe = shutil.which("ffmpeg")
     if exe:
+        _vlog("DEBUG", "ffmpeg 可用", source="PATH", costMs=round((time.time() - _t0) * 1000.0, 1))
         return exe
     try:
         import imageio_ffmpeg  # type: ignore
 
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        _vlog("DEBUG", "ffmpeg 可用", source="imageio_ffmpeg",
+              costMs=round((time.time() - _t0) * 1000.0, 1))
+        return exe
     except Exception:  # noqa: BLE001
+        _vlog("WARN", "缺少 ffmpeg，特殊格式解码不可用", err="ffmpeg_not_found",
+              costMs=round((time.time() - _t0) * 1000.0, 1))
         return None
 
 
 def _ffmpeg_frames(src: str, workdir: str, limit: int = 24):
     """用 ffmpeg 把不支持的容器/裸流解成逐帧 PNG；失败返回空列表。"""
+    _t0 = time.time()
     exe = _ffmpeg_exe()
     if not exe:
+        _vlog("WARN", "ffmpeg 抽帧跳过：缺少 ffmpeg", frames=0)
         return []
     out_pat = os.path.join(workdir, "f_%03d.png")
     cmd = [exe, "-y", "-v", "error", "-i", src, "-vsync", "0",
            "-frames:v", str(int(limit)), out_pat]
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=30)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _vlog("WARN", "ffmpeg 抽帧异常", frames=0, errType=type(exc).__name__,
+              err=str(exc)[:160], costMs=round((time.time() - _t0) * 1000.0, 1))
         return []
     if r.returncode != 0:
+        _vlog("WARN", "ffmpeg 抽帧失败", frames=0, rc=r.returncode,
+              err="ffmpeg_returncode", costMs=round((time.time() - _t0) * 1000.0, 1))
         return []
     frames = []
     for i in range(1, int(limit) + 1):
         p = os.path.join(workdir, "f_%03d.png" % i)
         if os.path.isfile(p) and os.path.getsize(p) > 0:
             frames.append(p)
+    _cost = round((time.time() - _t0) * 1000.0, 1)
+    if frames:
+        _vlog("DEBUG", "ffmpeg 抽帧完成", frames=len(frames), costMs=_cost)
+    else:
+        _vlog("WARN", "ffmpeg 未产出可用帧", frames=0, err="no_frames", costMs=_cost)
     return frames
 
 
-def _extract_hevc(data: bytes) -> bytes:
-    start = data.find(b"\x00\x00\x00\x01")
-    return data[start:] if start >= 0 else b""
-
-
 def _decode_special(src: str, fmt: str, workdir: str):
-    """HEIC/AVIF/WXGF 先交给 ffmpeg 解成 PNG 帧；返回图片路径列表。"""
-    if fmt == "wxgf":
-        with open(src, "rb") as f:
-            raw = f.read()
-        hevc = _extract_hevc(raw)
-        if not hevc:
-            return []
-        hevc_path = os.path.join(workdir, "in.hevc")
-        with open(hevc_path, "wb") as f:
-            f.write(hevc)
-        return _ffmpeg_frames(hevc_path, workdir)
-    return _ffmpeg_frames(src, workdir)
+    """HEIC/AVIF/WXGF 解成逐帧 PNG；返回图片路径列表。"""
+    _t0 = time.time()
+    try:
+        if fmt == "wxgf":
+            with open(src, "rb") as f:
+                raw = f.read()
+            res = wx_wxgf.decode_wxgf(raw, limit=ANIM_SAMPLE_LIMIT, ffmpeg_exe=_ffmpeg_exe())
+            out_paths = []
+            for idx, im in enumerate(res.frames, start=1):
+                p = os.path.join(workdir, f"wxgf_{idx:03d}.png")
+                im.save(p, format="PNG")
+                out_paths.append(p)
+            _cost = round((time.time() - _t0) * 1000.0, 1)
+            if out_paths:
+                _vlog("DEBUG", "wxgf 解码完成", srcFmt=fmt, wxgf=True,
+                      frames=len(out_paths), costMs=_cost)
+            else:
+                _vlog("WARN", "wxgf 解码无可用帧", srcFmt=fmt, wxgf=True,
+                      frames=0, err="no_frames", costMs=_cost)
+            return out_paths
+        frames = _ffmpeg_frames(src, workdir)
+        _vlog("DEBUG" if frames else "WARN", "特殊格式解码完成" if frames else "特殊格式解码失败",
+              srcFmt=fmt, frames=len(frames), costMs=round((time.time() - _t0) * 1000.0, 1))
+        return frames
+    except Exception as exc:  # noqa: BLE001
+        _vlog("WARN", "特殊格式解码异常", srcFmt=fmt, wxgf=(fmt == "wxgf"),
+              frames=0, errType=type(exc).__name__, err=str(exc)[:160],
+              costMs=round((time.time() - _t0) * 1000.0, 1))
+        raise
 
 
 def _alpha_stats(rgba):
@@ -219,6 +278,7 @@ def _frame_info(rgba):
 
 ANIM_SAMPLE_LIMIT = 24
 ANIM_STORYBOARD_MAX_FRAMES = 6
+MIN_EDGE = 32
 ANIM_DIFF_THRESHOLD = 10.0
 ANIM_SEQUENTIAL_DECODE_MAX = 240
 
@@ -413,6 +473,45 @@ def _choose_frame(im):
     return best[1], n, best[2], best[3], valid_frames
 
 
+def _ensure_min_edge(rgb, min_edge: int = MIN_EDGE, max_edge: int = 2048):
+    """确保图片宽高均不低于 min_edge（规避 Qwen3-VL 等模型宽高 <=28 报 400）。
+
+    优先在不超过 max_edge 的前提下等比放大以提升细长文字条可读性；
+    若等比放大将突破 max_edge（极端细长图），则用自适应纯色背景居中补边至 min_edge。
+    """
+    if rgb is None or Image is None:
+        return rgb, False
+    w, h = rgb.size
+    if w <= 0 or h <= 0 or (w >= min_edge and h >= min_edge):
+        return rgb, False
+    im = rgb.convert("RGB") if rgb.mode != "RGB" else rgb
+    min_dim = min(w, h)
+    scale = float(min_edge) / float(min_dim)
+    scaled_w = max(min_edge, int(round(w * scale)))
+    scaled_h = max(min_edge, int(round(h * scale)))
+    if max(scaled_w, scaled_h) <= max_edge:
+        return im.resize((scaled_w, scaled_h), Image.LANCZOS), True
+    # 极端长宽比无法等比放大至 min_edge：保持不超 max_edge 后居中补边
+    if max(w, h) > max_edge:
+        im = im.copy()
+        im.thumbnail((max_edge, max_edge), Image.LANCZOS)
+        w, h = im.size
+    pad_w = max(w, min_edge)
+    pad_h = max(h, min_edge)
+    # 按原图平均亮度选深/浅中性补边色，避免吞没边缘文字
+    bg = (245, 245, 245)
+    try:
+        if ImageStat is not None:
+            luma = float(ImageStat.Stat(im.convert("L")).mean[0])
+            if luma < 128.0:
+                bg = (24, 24, 24)
+    except Exception:  # noqa: BLE001
+        pass
+    canvas = Image.new("RGB", (pad_w, pad_h), bg)
+    canvas.paste(im, ((pad_w - w) // 2, (pad_h - h) // 2))
+    return canvas, True
+
+
 def _save_jpeg(rgb, out_path, max_edge=2048, max_bytes=4 * 1024 * 1024):
     im = rgb
     if max(im.size) > max_edge:
@@ -471,12 +570,13 @@ def image_info(path: str) -> dict:
 
 
 def prepare(src: str, out_dir: str, max_edge: int = 2048,
-            max_bytes: int = 4 * 1024 * 1024) -> dict:
+            max_bytes: int = 4 * 1024 * 1024, trace_id: str = "") -> dict:
     """把任意微信图片整理成视觉接口友好的 JPEG/PNG。
 
     返回 dict：ok / path / mime / source_format / converted / blank /
     extension_mismatch / width / height / bytes / frames / chosen_frame / reason
     """
+    _t0 = time.time()
     p = os.path.abspath(str(src or ""))
     result = {
         "ok": False, "path": "", "mime": "", "source_format": "",
@@ -487,12 +587,18 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
     }
     if not os.path.isfile(p):
         result["reason"] = "图片文件不在了"
+        _vlog("WARN", "图片预处理失败", trace_id=trace_id, costMs=round((time.time() - _t0) * 1000.0, 1),
+              err="file_missing")
         return result
     if os.path.getsize(p) <= 0:
         result["reason"] = "图片是空的"
+        _vlog("WARN", "图片预处理失败", trace_id=trace_id, costMs=round((time.time() - _t0) * 1000.0, 1),
+              err="empty_file")
         return result
     if Image is None:
         result["reason"] = "没有 Pillow，无法解码图片"
+        _vlog("WARN", "图片预处理失败", trace_id=trace_id, costMs=round((time.time() - _t0) * 1000.0, 1),
+              err="no_pillow")
         return result
 
     fmt = sniff_file(p)
@@ -516,10 +622,15 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
         if im is None:
             if not fmt:
                 result["reason"] = "不是能认的图片格式（文件头无法识别）"
+                _vlog("WARN", "图片预处理失败", trace_id=trace_id, srcFmt="",
+                      costMs=round((time.time() - _t0) * 1000.0, 1), err="unknown_format")
                 return result
             frames = _decode_special(p, fmt, workdir)
             if not frames:
                 result["reason"] = "图片解码失败（%s 容器/编码不受本机解码器支持）" % fmt
+                _vlog("WARN", "图片预处理失败", trace_id=trace_id, srcFmt=fmt,
+                      wxgf=(fmt == "wxgf"), frames=0,
+                      costMs=round((time.time() - _t0) * 1000.0, 1), err="decode_failed")
                 return result
             im = _pil_open(frames[0])
             owned.append(im)
@@ -543,7 +654,11 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
             "RGBA", "LA", "PA", "P",
         )
         animated = nframes > 1
-        small = max(rgba.size) <= max_edge and os.path.getsize(p) <= max_bytes
+        small = (
+            min(rgba.size) >= MIN_EDGE
+            and max(rgba.size) <= max_edge
+            and os.path.getsize(p) <= max_bytes
+        )
         if (fmt in ("jpeg", "png") and not animated and not alpha
                 and str(getattr(im, "mode", "")).upper() in ("RGB", "L")
                 and small and chosen == 0 and not result["extension_mismatch"]):
@@ -552,6 +667,11 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
                 "converted": False, "bytes": os.path.getsize(p),
                 "reason": "原生 JPEG/PNG，直接使用",
             })
+            _cost = round((time.time() - _t0) * 1000.0, 1)
+            _vlog("WARN" if result.get("blank") else "DEBUG", "图片预处理完成",
+                  trace_id=trace_id, srcFmt=fmt, dstFmt=fmt, wxgf=False,
+                  frames=nframes, blank=bool(result.get("blank")), storyboard=False,
+                  costMs=_cost)
             return result
 
         picked_story = _pick_storyboard_frames(valid_frames) if animated else []
@@ -564,6 +684,7 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
             result["blank"] = False
         else:
             rgb = _composite(rgba)
+        rgb, min_edge_adjusted = _ensure_min_edge(rgb, min_edge=MIN_EDGE, max_edge=max_edge)
         h = hashlib.sha1()
         with open(p, "rb") as src_f:
             for chunk in iter(lambda: src_f.read(65536), b""):
@@ -589,6 +710,8 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
             reasons.append("%s 已转 JPEG" % fmt.upper())
         if max(rgba.size) > max_edge:
             reasons.append("最长边压到 %d" % max_edge)
+        if min_edge_adjusted:
+            reasons.append("短边不足 %d 已补齐" % MIN_EDGE)
         if result["blank"]:
             reasons.append("解码后是纯白/全透明")
         result.update({
@@ -596,10 +719,156 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
             "converted": True, "width": dims[0], "height": dims[1],
             "bytes": size, "reason": "；".join(reasons) or "已转码",
         })
+        _cost = round((time.time() - _t0) * 1000.0, 1)
+        _vlog("WARN" if result.get("blank") else "DEBUG", "图片预处理完成",
+              trace_id=trace_id, srcFmt=fmt, dstFmt="jpeg", wxgf=(fmt == "wxgf"),
+              frames=nframes, blank=bool(result.get("blank")),
+              storyboard=bool(result.get("storyboard")), costMs=_cost)
         return result
     except Exception as exc:  # noqa: BLE001
         result["reason"] = "图片解码失败：%s" % str(exc)[:120]
+        _vlog("WARN", "图片预处理异常", trace_id=trace_id, srcFmt=fmt,
+              frames=0, errType=type(exc).__name__, err=str(exc)[:160],
+              costMs=round((time.time() - _t0) * 1000.0, 1))
         return result
+    finally:
+        for x in owned:
+            try:
+                x.close()
+            except Exception:  # noqa: BLE001
+                pass
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def prepare_batch(paths, out_dir: str, max_edge: int = 2048,
+                  max_bytes: int = 4 * 1024 * 1024, trace_id: str = "") -> list:
+    """单进程批量预处理：逐张创建子目录并复用 prepare，返回与输入等长的结果数组。"""
+    _t0 = time.time()
+    root = os.path.abspath(str(out_dir or tempfile.gettempdir()))
+    items = paths if isinstance(paths, list) else []
+    results = []
+    for idx, raw in enumerate(items):
+        src = str(raw or "")
+        sub_dir = os.path.join(root, "img_%d" % idx)
+        try:
+            os.makedirs(sub_dir, exist_ok=True)
+            r = prepare(src, sub_dir, max_edge, max_bytes, trace_id=trace_id)
+        except Exception as exc:  # noqa: BLE001
+            r = {"ok": False, "reason": str(exc)[:160]}
+        results.append({
+            "src": src,
+            "ok": bool(r.get("ok")),
+            "path": r.get("path", ""),
+            "mime": r.get("mime", ""),
+            "source_format": r.get("source_format", ""),
+            "converted": bool(r.get("converted")),
+            "blank": bool(r.get("blank")),
+            "chosen_frame": int(r.get("chosen_frame", 0) or 0),
+            "frames": int(r.get("frames", 1) or 1),
+            "storyboard": bool(r.get("storyboard")),
+            "storyboard_frames": list(r.get("storyboard_frames") or []),
+            "reason": r.get("reason", ""),
+        })
+    _cost = round((time.time() - _t0) * 1000.0, 1)
+    _ok_count = sum(1 for x in results if x.get("ok"))
+    _fail_count = len(results) - _ok_count
+    if _fail_count:
+        _vlog("WARN", "批量图片预处理有失败", trace_id=trace_id,
+              count=len(results), okCount=_ok_count, failCount=_fail_count, costMs=_cost)
+    else:
+        _vlog("DEBUG", "批量图片预处理完成", trace_id=trace_id,
+              count=len(results), okCount=_ok_count, failCount=0, costMs=_cost)
+    return results
+
+
+def _to_hex64(bits) -> str:
+    val = 0
+    for b in bits:
+        val = (val << 1) | (1 if b else 0)
+    return "%016x" % (val & 0xFFFFFFFFFFFFFFFF)
+
+
+def visual_hash(path: str) -> dict:
+    """计算图片的 64-bit dHash / aHash 视觉感知指纹。
+
+    与 prepare 使用同一套解码/选帧/铺底逻辑：动图取第一张有效非空白帧，
+    非动图先按 EXIF 方向校正，再统一铺底转灰度，保证微信原图与转码图
+    （JPEG/GIF 多帧等）得到近似指纹。
+    """
+    p = os.path.abspath(str(path or ""))
+    if not os.path.isfile(p):
+        return {"ok": False, "reason": "图片文件不在了"}
+    if os.path.getsize(p) <= 0:
+        return {"ok": False, "reason": "图片是空的"}
+    if Image is None:
+        return {"ok": False, "reason": "没有 Pillow，无法解码图片"}
+
+    workdir = tempfile.mkdtemp(prefix="wxvhash_")
+    owned = []
+    try:
+        try:
+            fmt = sniff_file(p)
+        except Exception:  # noqa: BLE001
+            fmt = ""
+        im = None
+        try:
+            im = _pil_open(p)
+            if im is not None:
+                owned.append(im)
+        except Exception:
+            im = None
+        if im is None:
+            if not fmt:
+                return {"ok": False, "reason": "不是能认的图片格式（文件头无法识别）"}
+            frames = _decode_special(p, fmt, workdir)
+            if not frames:
+                return {"ok": False, "reason": "图片解码失败（%s 容器/编码不受本机解码器支持）" % fmt}
+            im = _pil_open(frames[0])
+            owned.append(im)
+
+        try:
+            n_frames = int(getattr(im, "n_frames", 1) or 1)
+        except Exception:  # noqa: BLE001
+            n_frames = 1
+        animated = bool(getattr(im, "is_animated", False)) or n_frames > 1
+        if not animated:
+            try:
+                im = ImageOps.exif_transpose(im)
+                if im is not None:
+                    owned.append(im)
+            except Exception:  # noqa: BLE001
+                pass
+
+        _chosen, nframes, rgba, _info, _valid_frames = _choose_frame(im)
+        gray = _composite(rgba).convert("L")
+
+        resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", None)
+        if resampling is None:
+            resampling = getattr(Image, "LANCZOS", None)
+
+        d_im = gray.resize((9, 8), resampling)
+        dp = list(d_im.getdata())
+        dbits = []
+        for y in range(8):
+            row = dp[y * 9:(y + 1) * 9]
+            for x in range(8):
+                dbits.append(row[x] > row[x + 1])
+
+        a_im = gray.resize((8, 8), resampling)
+        ap = list(a_im.getdata())
+        avg = sum(ap) / float(len(ap) or 1)
+        abits = [v >= avg for v in ap]
+
+        return {
+            "ok": True,
+            "dhash": _to_hex64(dbits),
+            "ahash": _to_hex64(abits),
+            "width": int(rgba.width),
+            "height": int(rgba.height),
+            "frames": int(nframes),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "reason": "图片解码失败：%s" % str(exc)[:120]}
     finally:
         for x in owned:
             try:
@@ -611,14 +880,47 @@ def prepare(src: str, out_dir: str, max_edge: int = 2048,
 
 def _main(argv=None):
     ap = argparse.ArgumentParser(description="微信看图统一预处理")
-    ap.add_argument("--src", required=True)
+    ap.add_argument("--src", required=False, default="")
     ap.add_argument("--out-dir", default=tempfile.gettempdir())
     ap.add_argument("--max-edge", type=int, default=2048)
     ap.add_argument("--max-bytes", type=int, default=4 * 1024 * 1024)
     ap.add_argument("--info", action="store_true", help="只体检，不转码")
+    ap.add_argument("--vhash", action="store_true", help="只计算单张视觉感知指纹")
+    ap.add_argument("--vhash-batch", default="", help="读取 JSON 路径数组并批量计算视觉感知指纹")
+    ap.add_argument("--prep-batch", default="", help="读取 JSON 路径数组并单进程批量预处理图片")
     a = ap.parse_args(argv)
+    is_list_out = False
     try:
-        if a.info:
+        if a.prep_batch:
+            with open(a.prep_batch, "r", encoding="utf-8") as f:
+                paths = json.loads(f.read().replace("\ufeff", ""))
+            if not isinstance(paths, list):
+                out = {"ok": False, "reason": "批量路径清单必须是 JSON 数组"}
+            else:
+                out = prepare_batch(paths, a.out_dir, a.max_edge, a.max_bytes)
+                is_list_out = True
+        elif a.vhash_batch:
+            with open(a.vhash_batch, "r", encoding="utf-8") as f:
+                paths = json.loads(f.read().replace("\ufeff", ""))
+            if not isinstance(paths, list):
+                out = {"ok": False, "reason": "批量路径清单必须是 JSON 数组"}
+            else:
+                results = {}
+                for raw_path in paths:
+                    key = str(raw_path or "")
+                    try:
+                        results[key] = visual_hash(key)
+                    except Exception as exc:  # noqa: BLE001
+                        results[key] = {"ok": False, "reason": str(exc)[:160]}
+                out = {"ok": True, "results": results}
+        elif a.vhash:
+            if not a.src:
+                out = {"ok": False, "reason": "缺少 --src"}
+            else:
+                out = visual_hash(a.src)
+        elif not a.src:
+            out = {"ok": False, "reason": "缺少 --src"}
+        elif a.info:
             out = image_info(a.src)
         else:
             out = prepare(a.src, a.out_dir, a.max_edge, a.max_bytes)
@@ -626,6 +928,8 @@ def _main(argv=None):
         out = {"ok": False, "reason": str(exc)[:160]}
     sys.stdout.write(json.dumps(out, ensure_ascii=False))
     sys.stdout.write("\n")
+    if is_list_out:
+        return 0
     return 0 if out.get("ok") else 1
 
 

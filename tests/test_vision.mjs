@@ -21,7 +21,11 @@ if (existsSync(运行版Python)) process.env.DSH_WECHAT_PYTHON = 运行版Python
 
 const 有Python = existsSync(运行版Python)
 const 预处理脚本 = fileURLToPath(new URL('../bridge/wx_vision.py', import.meta.url))
-const { 检测图片类型, 准备图片, 看图详情, 描述图片们, 预热图片们, buildVisionPrompt } = await import('../lib/vision.js')
+const {
+  检测图片类型, 准备图片, 看图详情, 描述图片们, 描述图片明细们, 预热图片们, buildVisionPrompt,
+  计算图片视觉指纹, 批量计算图片视觉指纹,
+  readJpegDimensions, flushVisionCacheSync, _resetVisionCacheForTest,
+} = await import('../lib/vision.js')
 
 const 夹具 = mkdtempSync(join(tmpdir(), 'dsh-vision-fixture-'))
 const 输出 = join(夹具, 'out')
@@ -85,6 +89,7 @@ function info(path) {
 }
 
 after(() => {
+  _resetVisionCacheForTest()
   rmSync(临时家, { recursive: true, force: true })
   rmSync(夹具, { recursive: true, force: true })
 })
@@ -170,6 +175,7 @@ test('看图详情：纯白图给模型明确提示，不静默当正常图', { 
   writeFileSync(join(临时家, 'wechat-vision-cache.json'), JSON.stringify({
     [hash]: { 描述: '画面纯白，无可见内容', 时间: Date.now() },
   }), 'utf8')
+  _resetVisionCacheForTest()
   const cfg = { 看图: true, 反重力看图: false, 视觉走宿主账号: true }
   const d = await 看图详情(join(夹具, 'blank.jpg'), '图片', cfg, { hostVision })
   assert.equal(d.空白, true)
@@ -209,7 +215,7 @@ test('准备图片与看图详情：有明显变化的动图自动拼 3x2 关键
   assert.match(prompt, /不要描述成多格拼图/)
 })
 
-test('看图详情：v2 缓存自动淘汰旧 v1 缓存，agyVision 优先且失败无缝回落 hostVision', { skip: !有Python }, async () => {
+test('看图详情：v3 缓存自动淘汰旧 v1 缓存，agyVision 优先且失败无缝回落 hostVision', { skip: !有Python }, async () => {
   makeFixtures()
   const p = join(夹具, 'big.png')
   const buf = readFileSync(p)
@@ -218,6 +224,7 @@ test('看图详情：v2 缓存自动淘汰旧 v1 缓存，agyVision 优先且失
   writeFileSync(join(临时家, 'wechat-vision-cache.json'), JSON.stringify({
     [hash]: { 描述: '旧版看歪的缓存描述', 时间: Date.now() },
   }), 'utf8')
+  _resetVisionCacheForTest()
 
   let agyCalls = 0
   let hostCalls = 0
@@ -251,6 +258,7 @@ test('看图详情：v2 缓存自动淘汰旧 v1 缓存，agyVision 优先且失
 
   // 清除缓存再测 agyVision 报错/触发保底 → 无缝回落 hostVision
   writeFileSync(join(临时家, 'wechat-vision-cache.json'), '{}', 'utf8')
+  _resetVisionCacheForTest()
   const d3 = await 看图详情(p, '图片', cfg, {
     agyVision: async () => ({ ok: false, skipped: true, 说: '触发保底' }),
     hostVision: async () => {
@@ -276,6 +284,7 @@ test('看图详情与预热图片们：单飞去重不重复调用模型，预�
   makeFixtures()
   const p = join(夹具, 'a.webp')
   writeFileSync(join(临时家, 'wechat-vision-cache.json'), '{}', 'utf8')
+  _resetVisionCacheForTest()
 
   let calls = 0
   const opts = {
@@ -287,10 +296,10 @@ test('看图详情与预热图片们：单飞去重不重复调用模型，预�
   }
   const cfg = { 看图: true, 反重力看图: true, 视觉走宿主账号: false }
 
-  // 先发起预热，20ms 后（尚未落盘缓存）并发触发看图详情（且场景名不同以验证纯哈希单飞）
+  // 先发起预热，20ms 后（尚未落盘缓存）以同场景并发触发看图详情，验证精确单飞复用
   const pWarm = 预热图片们([p], '表情包', cfg, null, opts)
   await new Promise((r) => setTimeout(r, 20))
-  const dJoin = await 看图详情(p, '图片', cfg, opts)
+  const dJoin = await 看图详情(p, '表情包', cfg, opts)
   const warmRes = await pWarm
 
   assert.equal(calls, 1)
@@ -310,6 +319,7 @@ test('描述图片们：2 路并发提速、严格保序且并发写缓存不丢
   makeFixtures()
   const files = [join(夹具, 'a.webp'), join(夹具, 'fade.gif'), join(夹具, 'big.png')]
   writeFileSync(join(临时家, 'wechat-vision-cache.json'), '{}', 'utf8')
+  _resetVisionCacheForTest()
 
   let active = 0
   let maxActive = 0
@@ -328,6 +338,7 @@ test('描述图片们：2 路并发提速、严格保序且并发写缓存不丢
   }
   const cfg = { 看图: true, 反重力看图: true, 视觉走宿主账号: false }
   const out = await 描述图片们(files, '表情包', cfg, () => {}, opts)
+  flushVisionCacheSync()
 
   assert.equal(maxActive, 2, '应实际达到 2 路并发')
 
@@ -336,8 +347,483 @@ test('描述图片们：2 路并发提速、严格保序且并发写缓存不丢
   const cacheObj = JSON.parse(readFileSync(join(临时家, 'wechat-vision-cache.json'), 'utf8'))
   const expected = files.map((f, idx) => {
     const h = createHash('sha256').update(readFileSync(f)).digest('hex')
-    assert.ok(cacheObj[h] && cacheObj[h].描述, `缓存缺失 ${f}`)
-    return `第${idx + 1}张：${cacheObj[h].描述}`
+    const entry = cacheObj[`${h}|sticker`]
+    assert.ok(entry && entry.描述, `缓存缺失 ${f}`)
+    return `第${idx + 1}张：${entry.描述}`
   }).join('；')
   assert.equal(out, expected)
+})
+
+test('计算图片视觉指纹：返回 dHash/aHash/尺寸/帧数，缺失或坏图返回 null', { skip: !有Python }, async () => {
+  makeFixtures()
+  const fp = await 计算图片视觉指纹(join(夹具, 'a.webp'))
+  assert.ok(fp, '应返回视觉指纹')
+  assert.match(fp.dhash, /^[0-9a-f]{16}$/)
+  assert.match(fp.ahash, /^[0-9a-f]{16}$/)
+  assert.ok(fp.width > 0 && fp.height > 0)
+  assert.ok(fp.frames >= 1)
+  assert.equal(await 计算图片视觉指纹(join(夹具, 'missing.png')), null)
+  assert.equal(await 计算图片视觉指纹(join(夹具, 'broken.jpg')), null)
+})
+
+test('批量计算图片视觉指纹：单进程批量返回对象，自动去重并忽略失败项', { skip: !有Python }, async () => {
+  makeFixtures()
+  const a = join(夹具, 'a.webp')
+  const big = join(夹具, 'big.png')
+  const missing = join(夹具, 'missing.png')
+  const singleA = await 计算图片视觉指纹(a)
+  const singleBig = await 计算图片视觉指纹(big)
+  const all = await 批量计算图片视觉指纹([a, big, missing, a])
+  assert.ok(all && typeof all === 'object')
+  assert.deepEqual(Object.keys(all).sort(), [a, big].sort())
+  assert.deepEqual(all[a], singleA)
+  assert.deepEqual(all[big], singleBig)
+  assert.equal(Object.prototype.hasOwnProperty.call(all, missing), false)
+  assert.deepEqual(await 批量计算图片视觉指纹([]), {})
+})
+
+test('buildVisionPrompt：普通图片带图类前缀指令，表情包与文档扫描页保持原样', () => {
+  const pImg = buildVisionPrompt({ 类型: '图片' })
+  for (const tag of ['[图类:梗图]', '[图类:截图]', '[图类:照片]', '[图类:插画]', '[图类:其他]']) {
+    assert.ok(pImg.includes(tag), `普通图片提示词缺少 ${tag}`)
+  }
+  assert.match(pImg, /带吐槽配字.*熊猫头.*归为\[图类:梗图\]/)
+  assert.match(pImg, /软件\/网页\/聊天\/游戏界面.*\[图类:截图\]/)
+  assert.match(pImg, /原样抄录.*160字/)
+
+  const pSticker = buildVisionPrompt({ 类型: '表情包' })
+  assert.doesNotMatch(pSticker, /\[图类:/)
+  assert.match(pSticker, /配文.*100字/)
+
+  const pDoc = buildVisionPrompt({ 类型: '文档扫描页' })
+  assert.doesNotMatch(pDoc, /\[图类:/)
+  assert.match(pDoc, /文档\/PDF扫描页.*500字/)
+})
+
+test('描述图片明细们：逐图按 wxKind 分流并剥离类别标签，旧缓存缺图类零重调降级 other', { skip: !有Python }, async () => {
+  makeFixtures()
+  const pImage = join(夹具, 'a.webp')
+  const pSticker = join(夹具, 'fade.gif')
+  const pLegacy = join(夹具, 'big.png')
+  writeFileSync(join(临时家, 'wechat-vision-cache.json'), '{}', 'utf8')
+  _resetVisionCacheForTest()
+
+  const prompts = {}
+  const opts = {
+    agyVision: async ({ prompt, fileName }) => {
+      prompts[fileName] = prompt
+      if (prompt.includes('[图类:')) {
+        return { ok: true, 描述: '[图类:截图] 聊天窗口里显示报错信息' }
+      }
+      return { ok: true, 描述: '红色方块表情包' }
+    },
+  }
+  const cfg = { 看图: true, 反重力看图: true, 视觉走宿主账号: false }
+  const out = await 描述图片明细们([
+    { path: pImage, wxKind: 'image', staticMemeCandidate: true },
+    { path: pSticker, wxKind: 'sticker' },
+  ], cfg, () => {}, opts)
+  flushVisionCacheSync()
+  assert.equal(out.length, 2)
+  assert.equal(out[0].path, pImage)
+  assert.equal(out[0].wxKind, 'image')
+  assert.equal(out[0].ok, true)
+  assert.equal(out[0].category, 'screenshot')
+  assert.equal(out[0].desc, '聊天窗口里显示报错信息')
+  assert.doesNotMatch(out[0].desc, /图类/)
+  assert.equal(out[1].path, pSticker)
+  assert.equal(out[1].wxKind, 'sticker')
+  assert.equal(out[1].ok, true)
+  assert.equal(out[1].category, 'other')
+  assert.equal(out[1].desc, '红色方块表情包')
+  // 两张图各自收到了对应场景的提示词，互不串用
+  assert.ok(Object.values(prompts).some((p) => p.includes('[图类:')))
+  assert.ok(Object.values(prompts).some((p) => p.includes('这是微信聊天里对方发来的表情包')))
+
+  const cacheObj = JSON.parse(readFileSync(join(临时家, 'wechat-vision-cache.json'), 'utf8'))
+  const hImage = createHash('sha256').update(readFileSync(pImage)).digest('hex')
+  assert.equal(cacheObj[`${hImage}|image`].场景, 'image')
+  assert.equal(cacheObj[`${hImage}|image`].图类, 'screenshot')
+  const hSticker = createHash('sha256').update(readFileSync(pSticker)).digest('hex')
+  assert.equal(cacheObj[`${hSticker}|sticker`].场景, 'sticker')
+
+  // 旧缓存（v2，缺 场景/图类）不得误命中 image 场景：必须重新识图并写入带图类的新缓存
+  writeFileSync(join(临时家, 'wechat-vision-cache.json'), JSON.stringify({
+    [createHash('sha256').update(readFileSync(pLegacy)).digest('hex')]: {
+      版本: 2, 描述: '旧缓存里的一张照片描述', 时间: Date.now(),
+    },
+  }), 'utf8')
+  _resetVisionCacheForTest()
+  let legacyCalls = 0
+  const legacyD = await 描述图片明细们([
+    { path: pLegacy, wxKind: 'image', staticMemeCandidate: true },
+  ], cfg, () => {}, {
+    agyVision: async () => {
+      legacyCalls += 1
+      return { ok: true, 描述: '[图类:照片] 重新识图结果' }
+    },
+  })
+  assert.equal(legacyCalls, 1)
+  assert.equal(legacyD[0].ok, true)
+  assert.equal(legacyD[0].category, 'photo')
+  assert.equal(legacyD[0].desc, '重新识图结果')
+})
+
+test('看图详情：同 SHA256 先 sticker 后 image 不跨场景污染，image 独立持久化图类', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p = join(夹具, 'a.webp')
+  writeFileSync(join(临时家, 'wechat-vision-cache.json'), '{}', 'utf8')
+  _resetVisionCacheForTest()
+  const cfg = { 看图: true, 反重力看图: true, 视觉走宿主账号: false }
+  let calls = 0
+  const prompts = []
+  const opts = {
+    agyVision: async ({ prompt }) => {
+      calls += 1
+      prompts.push(prompt)
+      if (prompt.includes('表情包')) return { ok: true, 描述: '红方块表情包' }
+      return { ok: true, 描述: '[图类:截图] 红方块聊天截图' }
+    },
+  }
+  const dSticker = await 看图详情(p, '表情包', cfg, opts)
+  assert.equal(dSticker.场景, 'sticker')
+  assert.equal(dSticker.图类, '')
+  assert.equal(dSticker.描述, '红方块表情包')
+
+  const dImage = await 看图详情(p, '图片', cfg, opts)
+  assert.equal(dImage.缓存, false)
+  assert.equal(dImage.场景, 'image')
+  assert.equal(dImage.图类, 'screenshot')
+  assert.match(dImage.描述, /红方块聊天截图/)
+  assert.equal(calls, 2)
+  assert.ok(prompts.some((x) => x.includes('这是微信聊天里对方发来的表情包')))
+  assert.ok(prompts.some((x) => x.includes('[图类:')))
+  flushVisionCacheSync()
+
+  const h = createHash('sha256').update(readFileSync(p)).digest('hex')
+  const cacheObj = JSON.parse(readFileSync(join(临时家, 'wechat-vision-cache.json'), 'utf8'))
+  assert.equal(cacheObj[`${h}|sticker`].描述, '红方块表情包')
+  assert.equal(cacheObj[`${h}|sticker`].图类, '')
+  assert.equal(cacheObj[`${h}|image`].描述, '[图类:截图] 红方块聊天截图')
+  assert.equal(cacheObj[`${h}|image`].图类, 'screenshot')
+  assert.equal(cacheObj[h], undefined)
+
+  // 旧 v2 缓存（即便有 场景=image 但缺 图类）也不得误命中 image 场景
+  writeFileSync(join(临时家, 'wechat-vision-cache.json'), JSON.stringify({
+    [`${h}|image`]: { 版本: 2, 场景: 'image', 描述: '旧 v2 无图类', 时间: Date.now() },
+    [h]: { 版本: 2, 场景: 'image', 描述: '旧哈希键无图类', 时间: Date.now() },
+  }), 'utf8')
+  _resetVisionCacheForTest()
+  let calls2 = 0
+  const dAgain = await 看图详情(p, '图片', cfg, {
+    agyVision: async () => {
+      calls2 += 1
+      return { ok: true, 描述: '[图类:照片] 重新识图照片' }
+    },
+  })
+  assert.equal(calls2, 1)
+  assert.equal(dAgain.缓存, false)
+  assert.equal(dAgain.图类, 'photo')
+})
+
+test('看图详情：跨场景单飞严格隔离，sticker 进行中时 image 不复用其 Promise', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p = join(夹具, 'a.webp')
+  writeFileSync(join(临时家, 'wechat-vision-cache.json'), '{}', 'utf8')
+  _resetVisionCacheForTest()
+  const cfg = { 看图: true, 反重力看图: true, 视觉走宿主账号: false }
+  let calls = 0
+  let 放行贴纸
+  const 贴纸门 = new Promise((resolve) => { 放行贴纸 = resolve })
+  const opts = {
+    agyVision: async ({ prompt }) => {
+      calls += 1
+      if (prompt.includes('表情包')) {
+        await 贴纸门
+        return { ok: true, 描述: '贴纸结果' }
+      }
+      return { ok: true, 描述: '[图类:插画] 图片结果' }
+    },
+  }
+  const 贴纸任务 = 看图详情(p, '表情包', cfg, opts)
+  await new Promise((r) => setTimeout(r, 10))
+  const 图片结果 = await 看图详情(p, '图片', cfg, opts)
+  assert.equal(图片结果.描述, '[图类:插画] 图片结果')
+  assert.equal(图片结果.复用单飞, false)
+  assert.equal(图片结果.图类, 'illustration')
+  assert.equal(calls, 2)
+  放行贴纸()
+  const 贴纸结果 = await 贴纸任务
+  assert.equal(贴纸结果.描述, '贴纸结果')
+  assert.equal(贴纸结果.复用单飞, false)
+})
+
+function makeMinimalJpeg(width, height, sofMarker = 0xc0) {
+  const head = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00])
+  const sof = Buffer.alloc(19)
+  sof[0] = 0xff
+  sof[1] = sofMarker
+  sof.writeUInt16BE(17, 2)
+  sof[4] = 8
+  sof.writeUInt16BE(height, 5)
+  sof.writeUInt16BE(width, 7)
+  sof[9] = 3
+  return Buffer.concat([head, sof, Buffer.from([0xff, 0xd9])])
+}
+
+test('readJpegDimensions：解析 SOF0~SOF3 尺寸并拒绝坏数据', () => {
+  assert.deepEqual(readJpegDimensions(makeMinimalJpeg(640, 480)), { width: 640, height: 480 })
+  assert.deepEqual(readJpegDimensions(makeMinimalJpeg(2048, 1024, 0xc2)), { width: 2048, height: 1024 })
+  assert.equal(readJpegDimensions(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), null)
+  assert.equal(readJpegDimensions(Buffer.from('not jpeg')), null)
+  assert.equal(readJpegDimensions(null), null)
+})
+
+test('准备图片：洁净小 JPEG 走纯 Node 快路径跳过 Python', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-vision-fast-'))
+  try {
+    const p = join(dir, 'clean.jpg')
+    writeFileSync(p, makeMinimalJpeg(800, 600))
+    const r = await 准备图片(p, { knownBlank: false })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    assert.equal(r.path, p)
+    assert.equal(r.mime, 'image/jpeg')
+    assert.equal(r.临时, '')
+    assert.equal(r.源格式, 'JPEG')
+    assert.equal(r.转码, false)
+    assert.equal(r.空白, false)
+    assert.equal(r.帧, 0)
+    assert.equal(r.帧数, 1)
+    assert.equal(r.拼图, false)
+    assert.deepEqual(r.拼图帧, [])
+    assert.equal(r.说明, 'node-fastpath')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('看图缓存：内存缓存 O(1) 命中，不再重复读盘', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p = join(夹具, 'a.webp')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+  let calls = 0
+  const cfg = { 看图: true, 反重力看图: false, 视觉走宿主账号: true }
+  const d1 = await 看图详情(p, '图片', cfg, {
+    hostVision: async () => {
+      calls += 1
+      return { ok: true, 描述: '内存缓存描述' }
+    },
+  })
+  assert.equal(d1.缓存, false)
+  flushVisionCacheSync()
+  // 直接篡改磁盘缓存为 {}，但不调用 reset：仍应直接命中进程内缓存，不再调模型
+  writeFileSync(cacheFile, '{}', 'utf8')
+  const d2 = await 看图详情(p, '图片', cfg, {
+    hostVision: async () => {
+      calls += 1
+      return { ok: true, 描述: '不应调用' }
+    },
+  })
+  assert.equal(d2.缓存, true)
+  assert.equal(d2.描述, '内存缓存描述')
+  assert.equal(calls, 1)
+  _resetVisionCacheForTest()
+})
+
+test('看图缓存：500ms 防抖落盘并支持 flushVisionCacheSync 立即刷盘', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p1 = join(夹具, 'a.webp')
+  const p2 = join(夹具, 'fade.gif')
+  const p3 = join(夹具, 'big.png')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+  let calls = 0
+  const cfg = { 看图: true, 反重力看图: true, 视觉走宿主账号: false }
+  const opts = {
+    agyVision: async () => {
+      calls += 1
+      return { ok: true, 描述: '防抖测试描述' }
+    },
+  }
+  await 看图详情(p1, '表情包', cfg, opts)
+  // 写入后立即读盘：仍为空表，尚未落盘
+  assert.deepEqual(JSON.parse(readFileSync(cacheFile, 'utf8')), {})
+  await 看图详情(p2, '表情包', cfg, opts)
+  assert.equal(calls, 2)
+  // 等待超过防抖窗口，定时器自动落盘
+  await new Promise((r) => setTimeout(r, 650))
+  const disk = JSON.parse(readFileSync(cacheFile, 'utf8'))
+  const h1 = createHash('sha256').update(readFileSync(p1)).digest('hex')
+  const h2 = createHash('sha256').update(readFileSync(p2)).digest('hex')
+  assert.ok(disk[`${h1}|sticker`] && disk[`${h1}|sticker`].描述)
+  assert.ok(disk[`${h2}|sticker`] && disk[`${h2}|sticker`].描述)
+  // 再写一张后立即 flushVisionCacheSync，无需等待
+  await 看图详情(p3, '表情包', cfg, opts)
+  flushVisionCacheSync()
+  const disk2 = JSON.parse(readFileSync(cacheFile, 'utf8'))
+  const h3 = createHash('sha256').update(readFileSync(p3)).digest('hex')
+  assert.ok(disk2[`${h3}|sticker`] && disk2[`${h3}|sticker`].描述)
+  _resetVisionCacheForTest()
+})
+
+test('缓存单向复用：sticker 复用 image 缓存并剥 [图类:...]，image 绝不复用 sticker', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p = join(夹具, 'a.webp')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+  const cfg = { 看图: true, 反重力看图: true, 视觉走宿主账号: false }
+  let calls = 0
+  const opts = {
+    agyVision: async ({ prompt }) => {
+      calls += 1
+      return {
+        ok: true,
+        描述: prompt.includes('[图类:') ? '[图类:截图] 聊天窗口报错截图' : '贴纸描述',
+      }
+    },
+  }
+  const dImg = await 看图详情(p, '图片', cfg, opts)
+  assert.equal(dImg.描述, '[图类:截图] 聊天窗口报错截图')
+  const dSticker = await 看图详情(p, '表情包', cfg, opts)
+  assert.equal(calls, 1)
+  assert.equal(dSticker.缓存, true)
+  assert.equal(dSticker.场景, 'sticker')
+  assert.equal(dSticker.图类, '')
+  assert.equal(dSticker.描述, '聊天窗口报错截图')
+  assert.doesNotMatch(dSticker.描述, /图类/)
+
+  // 反向：清空缓存后先 sticker 再 image，image 必须重新识图
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+  calls = 0
+  const s1 = await 看图详情(p, '表情包', cfg, opts)
+  assert.equal(s1.描述, '贴纸描述')
+  assert.equal(calls, 1)
+  const i1 = await 看图详情(p, '图片', cfg, opts)
+  assert.equal(calls, 2)
+  assert.equal(i1.缓存, false)
+  assert.equal(i1.描述, '[图类:截图] 聊天窗口报错截图')
+  _resetVisionCacheForTest()
+})
+
+test('单飞单向复用：sticker 复用进行中的 image 任务并剥 [图类:...]', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p = join(夹具, 'a.webp')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+  const cfg = { 看图: true, 反重力看图: true, 视觉走宿主账号: false }
+  let calls = 0
+  let 放行
+  const 门 = new Promise((resolve) => { 放行 = resolve })
+  let 已开始
+  const 开始 = new Promise((resolve) => { 已开始 = resolve })
+  const opts = {
+    agyVision: async () => {
+      calls += 1
+      已开始()
+      await 门
+      return { ok: true, 描述: '[图类:照片] 一张实拍照片' }
+    },
+  }
+  const imgTask = 看图详情(p, '图片', cfg, opts)
+  await 开始
+  const stickerTask = 看图详情(p, '表情包', cfg, opts)
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(calls, 1)
+  放行()
+  const [dImg, dSticker] = await Promise.all([imgTask, stickerTask])
+  assert.equal(dImg.描述, '[图类:照片] 一张实拍照片')
+  assert.equal(dSticker.复用单飞, true)
+  assert.equal(dSticker.描述, '一张实拍照片')
+  assert.equal(dSticker.场景, 'sticker')
+  assert.equal(dSticker.图类, '')
+  _resetVisionCacheForTest()
+})
+
+test('准备图片：极窄 JPEG（高度 27）绕开快路径并补齐至最小边 >= 32', { skip: !有Python }, async () => {
+  const narrowJpg = join(夹具, 'narrow_27.jpg')
+  py(`
+import sys
+from PIL import Image, ImageDraw
+im = Image.new('RGB', (470, 27), (245, 245, 245))
+ImageDraw.Draw(im).rectangle((12, 5, 458, 22), fill=(30, 90, 200))
+im.save(sys.argv[1], 'JPEG', quality=90)
+`, [narrowJpg])
+  const r = await 准备图片(narrowJpg, { knownBlank: false })
+  assert.equal(r.ok, true, JSON.stringify(r))
+  assert.equal(r.转码, true)
+  assert.notEqual(r.说明, 'node-fastpath')
+  const dims = readJpegDimensions(readFileSync(r.path))
+  assert.ok(dims && dims.width >= 32 && dims.height >= 32, JSON.stringify(dims))
+  if (r.临时) rmSync(r.临时, { recursive: true, force: true })
+})
+
+test('看图详情：bypassCache/customPrompt 跳过缓存查写且不覆写常规聊天缓存', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p = join(夹具, 'a.webp')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+  const cfg = { 看图: true, 反重力看图: false, 视觉走宿主账号: true }
+  const prompts = []
+  let calls = 0
+
+  // 1) 常规调用写入聊天缓存
+  const normal = await 看图详情(p, '表情包', cfg, {
+    hostVision: async ({ prompt }) => {
+      calls += 1
+      prompts.push(prompt)
+      return { ok: true, 描述: '常规聊天描述' }
+    },
+  })
+  assert.equal(normal.缓存, false)
+  flushVisionCacheSync()
+
+  // 2) customPrompt（隐式 bypassCache）：绕过缓存、覆盖默认 Prompt、不覆写缓存
+  const custom = await 看图详情(p, '表情包', cfg, {
+    customPrompt: '请直接输出表情包打标 JSON',
+    hostVision: async ({ prompt }) => {
+      calls += 1
+      prompts.push(prompt)
+      return { ok: true, 描述: '{"tag":"happy"}' }
+    },
+  })
+  assert.equal(custom.缓存, false)
+  assert.equal(custom.描述, '{"tag":"happy"}')
+  assert.match(prompts.at(-1), /请直接输出表情包打标 JSON/)
+  assert.doesNotMatch(prompts.at(-1), /这是微信聊天里对方发来的表情包/)
+  assert.equal(calls, 2)
+
+  // 3) 显式 bypassCache：同样绕过缓存并跳过写缓存
+  const bypassed = await 看图详情(p, '表情包', cfg, {
+    bypassCache: true,
+    hostVision: async ({ prompt }) => {
+      calls += 1
+      prompts.push(prompt)
+      return { ok: true, 描述: '绕过缓存的新描述' }
+    },
+  })
+  assert.equal(bypassed.缓存, false)
+  assert.equal(bypassed.描述, '绕过缓存的新描述')
+  assert.equal(calls, 3)
+
+  // 4) 常规调用仍命中旧缓存，确认 bypass 调用未污染/覆写聊天缓存
+  const again = await 看图详情(p, '表情包', cfg, {
+    hostVision: async () => {
+      calls += 1
+      return { ok: true, 描述: '不应再次调用' }
+    },
+  })
+  assert.equal(again.缓存, true)
+  assert.equal(again.描述, '常规聊天描述')
+  assert.equal(calls, 3)
+  const h = createHash('sha256').update(readFileSync(p)).digest('hex')
+  const cacheObj = JSON.parse(readFileSync(cacheFile, 'utf8'))
+  assert.equal(cacheObj[`${h}|sticker`].描述, '常规聊天描述')
+  _resetVisionCacheForTest()
 })

@@ -13,7 +13,7 @@ BRIDGE = os.path.abspath(os.path.join(HERE, "..", "bridge"))
 sys.path.insert(0, BRIDGE)
 
 from wx_batch import split_by_owner, batch_text, hint_for, plan_packages, strip_silence, image_paths_for, clean_text, translate_at_names, parse_room_ext, build_name_map, merge_room_names, prune_room_names, name_map_from_table, at_names, resolve_takeover, chat_target_matches, validate_image_file, match_popout_window, should_defer_for_user, is_placeholder_chat_title, pick_chat_title, resolve_mention_aliases, build_self_names, detect_account_mention  # noqa: E402
-from wx_batch import (is_master_persona_command, normalize_chat_mention_map, resolve_chat_mention_aliases)  # noqa: E402
+from wx_batch import (is_master_persona_command, is_fast_command, normalize_chat_mention_map, resolve_chat_mention_aliases, has_mention_alias)  # noqa: E402
 from wx_batch import (load_bridge_cursor, save_bridge_cursor, summarize_db_row_for_context,  # noqa: E402
                       format_startup_gap_context, diary_tail_has_entry)
 from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,  # noqa: E402
@@ -21,7 +21,8 @@ from wx_batch import (batch_pacing, recent_stats, backoff_after, backoff_active,
                      TIER_SLOW, TIER_FLOOD, TIER_HOT, TIER_COOLDOWN, TIER_MENTION,
                      BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC,
                      HOT_WINDOW_SEC, HOT_COOLDOWN_STREAK, HINT_PLAIN,
-                     AI_PINGPONG_LIMIT, SOLO_PINGPONG_LIMIT, AI_PINGPONG_COOL_SEC,
+                     HINT_MIXED_OWNER,
+                     AI_PINGPONG_LIMIT, AI_PINGPONG_COOL_SEC,
                      normalize_ai_accounts, classify_batch_senders,
                      check_pingpong_gate, record_pingpong_reply)
 from wx_window import (draft_has_content, draft_has_content_ignoring_image,  # noqa: E402
@@ -37,6 +38,19 @@ ROW_MASTER = {"t": T0, "谁": "主人A", "文": "把驱动装上", "at": False, 
 ROW_MASTER_IMG = {"t": T0 + 5, "谁": "主人A", "文": "", "at": False, "sid": "wxid_master"}
 ROW_CAT = {"t": T0 + 10, "谁": "群友甲", "文": "你主人又使唤你", "at": False, "sid": "wxid_cat"}
 ROW_CAT_AT = {"t": T0 + 20, "谁": "群友甲", "文": "@小鲸鱼 你说呢", "at": True, "sid": "wxid_cat"}
+
+
+_BRIDGE_SOURCE_FILES = (
+    "wechat_bridge.py", "wx_config.py", "wx_db_reader.py",
+    "wx_outbox.py", "wx_inbound.py",
+)
+
+
+def _read_bridge_combined_source():
+    return "\n".join(
+        open(os.path.join(BRIDGE, n), "r", encoding="utf-8").read()
+        for n in _BRIDGE_SOURCE_FILES
+    )
 
 
 def is_master(sid, name):
@@ -74,6 +88,37 @@ def test_is_master_persona_command():
     assert is_master_persona_command("猫猫，帮我看看") is False
 
 
+def test_is_fast_command():
+    # 群友 / 主人：用量问句不限身份
+    for txt in ("用量", "/用量", "／用量", "花费", "花了多少钱", "消耗", "用了多少", "token", "tokens", "Tokens"):
+        assert is_fast_command(txt, is_master=False) is True
+        assert is_fast_command(txt, is_master=True) is True
+    assert is_fast_command("@小鲸鱼\u2005用量", is_master=False) is True
+    assert is_fast_command("@Fish Rice /用量", is_master=False) is True
+    assert is_fast_command("@Fish Rice 用量", is_master=False) is True
+
+    # 主人：帮助 / 状态 / 静音 / 换房 / 人设
+    for txt in ("/?", "/？", "/help", "/帮助", "/命令", "/指令", "/状态", "/status",
+                "/静音", "/静音 30m", "/静音 1.5h", "/静音 恢复", "/闭嘴 10", "/免打扰 off",
+                "/mute 0", "/新会话", "/换房 清空", "/new 全部", "/人设", "/人设 猫猫 全局"):
+        assert is_fast_command(txt, is_master=True) is True, txt
+        assert is_fast_command(txt, is_master=False) is False, txt
+
+    # 带空格 @ 昵称
+    assert is_fast_command("@小鲸鱼\u2005/?", is_master=True) is True
+    assert is_fast_command("@Fish Rice /状态", is_master=True) is True
+    assert is_fast_command("@Fish Rice /静音 15分钟", is_master=True) is True
+    assert is_fast_command("@Fish Rice /新会话", is_master=True) is True
+    assert is_fast_command("@Fish Rice /人设 猫猫", is_master=True) is True
+
+    # 非命令文本不误触
+    for txt in ("", "   ", "你好", "@小鲸鱼 你说呢", "用量很高怎么办", "/? 这是什么意思",
+                "/静音 10 20", "/静音 1441", "/静音 你好", "/静音恢复", "/状态怎么样",
+                "/人设 怎么用 啊", "/新会话 未知参数", "@Fish Rice 今天吃啥"):
+        assert is_fast_command(txt, is_master=True) is False, txt
+    assert is_fast_command("你好", is_master=False) is False
+
+
 def test_resolve_chat_mention_aliases_isolation():
     mm = normalize_chat_mention_map({
         "byChat": {
@@ -106,6 +151,17 @@ def test_resolve_chat_mention_aliases_isolation():
 
     # 脏映射容错
     assert resolve_chat_mention_aliases(["全局词"], None, chat="任意群", is_master_sender=False) == ["全局词"]
+
+
+def test_has_mention_alias_case_insensitive():
+    aliases = ["基米", "Gemini", "deepseek"]
+    assert has_mention_alias("gemini 帮我看下", aliases) is True
+    assert has_mention_alias("GEMINI 你好", aliases) is True
+    assert has_mention_alias("DeepSeek 怎么样", aliases) is True
+    assert has_mention_alias("叫一下基米", aliases) is True
+    assert has_mention_alias("今天吃啥", aliases) is False
+    assert has_mention_alias("", aliases) is False
+    assert has_mention_alias("gemini", []) is False
 
 
 def test_split_pure_master():
@@ -169,7 +225,11 @@ def test_hint_for_mention_wins():
 
 def test_hint_for_mixed_owner():
     pkg = {"rows": [ROW_MASTER], "owner": True, "at_me": False}
-    assert hint_for(pkg, True) == "（主人在这批里说了话；这几句是他说的。）"
+    hint = hint_for(pkg, True)
+    assert hint == HINT_MIXED_OWNER
+    assert "[不回]" in hint
+    assert "没点名你" in hint
+    assert "别抢话" in hint
 
 
 def test_hint_for_plain():
@@ -191,6 +251,52 @@ def test_detect_account_mention_variants():
     assert detect_account_mention("普通消息", ["鱼干拌白饭"]) is False
     assert detect_account_mention("@鱼干拌白饭", ["", "  "]) is False
     assert detect_account_mention("普通消息", [""], pat_at_me=False) is False
+
+
+def test_quote_refermsg_name_and_self_prefix():
+    os.environ.setdefault("DSH_WECHAT_BRIDGE_LOG_FILE", "null")
+    import wechat_bridge as wb
+
+    old_cache = dict(wb._本机身份缓存)
+    try:
+        wb._记录本机身份("wxid_me", ["本机昵称"])
+        raw_other = (
+            "<msg><appmsg><type>57</type><refermsg><type>1</type>"
+            "<chatusr>wxid_other</chatusr><displayname>群友甲</displayname>"
+            "<content>原话内容</content></refermsg></appmsg></msg>"
+        )
+        text, fps = wb.引用正文(raw_other)
+        assert text == "引用 群友甲：原话内容"
+        assert fps == []
+
+        raw_self = (
+            "<msg><appmsg><type>57</type><refermsg><type>1</type>"
+            "<chatusr>wxid_me</chatusr><displayname>本机昵称</displayname>"
+            "<content>我刚刚说的</content></refermsg></appmsg></msg>"
+        )
+        text2, _ = wb.引用正文(raw_self)
+        assert text2 == "引用你：我刚刚说的"
+
+        # 没有 displayname / chatusr 的纯文字引用保持旧输出
+        raw_plain = (
+            "<msg><appmsg><type>57</type><refermsg><type>1</type>"
+            "<content>纯文字引用</content></refermsg></appmsg></msg>"
+        )
+        text3, _ = wb.引用正文(raw_plain)
+        assert text3 == "纯文字引用"
+    finally:
+        wb._本机身份缓存.clear()
+        wb._本机身份缓存.update(old_cache)
+
+
+def test_refermsg_trigger_word_does_not_trigger_at_me():
+    """@点名与触发词只看新消息正文 content，绝不扫整段 raw / refermsg 引用里的旧词。"""
+    src = _read_bridge_combined_source()
+    assert "detect_account_mention(raw, account_names)" not in src
+    assert "has_mention_alias(raw, _chat_aliases)" not in src
+    assert "detect_account_mention(content, account_names)" in src
+    assert "has_mention_alias(content, _chat_aliases)" in src
+    assert "对方正在 @别人说话，没叫你默认回 [不回]。" in src
 
 
 def test_plan_packages_and_hint_for_account_mention():
@@ -877,6 +983,34 @@ def test_parse_host_version_enhanced_suffix():
     assert wechat_bridge._parse_version_tuple("坏版本") == (1, 1, 0)
 
 
+def test_refresh_config_syncs_five_switches():
+    import wechat_bridge as wb
+
+    switches = ["看图", "外人人物卡", "静态梗图可偷", "表情包转GIF发送", "表情包GIF双帧兼容"]
+    old_http = wb.http_json
+    old_disk = wb._读磁盘配置
+    old_cfg = wb.CFG
+    old_ts = wb.CFG_TS
+    old_aliases = wb.ALIASES
+    try:
+        wb._读磁盘配置 = lambda: {}
+        wb.http_json = lambda _path: {"配置": {}}
+        assert wb.refresh_config() is True
+        for k in switches:
+            assert wb.CFG.get(k) is True, k
+
+        wb.http_json = lambda _path: {"配置": {k: False for k in switches}}
+        assert wb.refresh_config() is True
+        for k in switches:
+            assert wb.CFG.get(k) is False, k
+    finally:
+        wb.http_json = old_http
+        wb._读磁盘配置 = old_disk
+        wb.CFG = old_cfg
+        wb.CFG_TS = old_ts
+        wb.ALIASES = old_aliases
+
+
 def test_readback_match_short_word_does_not_swallow_long_reply():
     import wechat_bridge as wb
 
@@ -962,11 +1096,11 @@ def test_ai_pingpong_normalize_and_classify():
     ai_set = normalize_ai_accounts([" wxid_BOT_1 ", "狗蛋AI, 铁蛋AI\nwxid_bot_1"])
     assert ai_set == frozenset({"wxid_bot_1", "狗蛋ai", "铁蛋ai"})
     c1 = classify_batch_senders([ROW_AI_1, ROW_AI_2], ai_set, is_master)
-    assert c1["only_ai"] is True and c1["has_other_human"] is False and c1["solo_key"] == ""
+    assert c1["only_ai"] is True and c1["has_other_human"] is False
     c2 = classify_batch_senders([ROW_AI_1, ROW_HUMAN], ai_set, is_master)
     assert c2["only_ai"] is False and c2["has_ai"] is True and c2["has_other_human"] is True
     c3 = classify_batch_senders([ROW_HUMAN], ai_set, is_master)
-    assert c3["only_ai"] is False and c3["solo_key"] == "wxid_human_1"
+    assert c3["only_ai"] is False and c3["has_other_human"] is True
     # 主人哪怕被误写进 AI 名单也永远按主人放行
     c4 = classify_batch_senders([ROW_MASTER], normalize_ai_accounts(["wxid_master"]), is_master)
     assert c4["has_master"] is True and c4["only_ai"] is False
@@ -993,7 +1127,7 @@ def test_ai_pingpong_mutes_after_limit_even_when_at_me():
 def test_ai_pingpong_released_by_human_master_or_cooldown():
     ai_set = normalize_ai_accounts(["wxid_bot_1"])
     locked = {
-        "ai_streak": 2, "solo_sid": "", "solo_streak": 0,
+        "ai_streak": 2,
         "last_reply_at": T0 + 20, "muted_until": T0 + 320, "mute_kind": "ai_list",
     }
     # 任意真人插话（哪怕和 AI 同批）→ 立即解冻清零
@@ -1019,24 +1153,21 @@ def test_ai_pingpong_human_takeover_with_group_never_counts():
         assert st["ai_streak"] == 0 and st["muted_until"] == 0.0
 
 
-def test_ai_pingpong_unknown_solo_fallback_and_zero_disables():
-    # 未知第 5 个 AI（不在 ai_set 里）纯 1v1 连续互回满 4 轮 → 自动兜底停火
+def test_ai_pingpong_non_ai_solo_never_mutes_and_zero_disables():
+    # 未列入 ai_set 的普通群友哪怕纯 1v1 连续互聊 10 轮也绝不停火、绝不拦截
     st = None
-    for i in range(SOLO_PINGPONG_LIMIT):
+    for i in range(10):
         t = T0 + i * 15
-        blk, _, _, st, tag = check_pingpong_gate(st, [ROW_HUMAN], t, frozenset(), is_master, ai_limit=2, solo_limit=4, cool_sec=300)
-        assert blk is False
-        st = record_pingpong_reply(st, tag, t + 2, ai_limit=2, solo_limit=4, cool_sec=300)
-    assert st["mute_kind"] == "solo_1v1" and st["muted_until"] > 0
-    # 同一个人继续 @ 也被拦
-    row_human_at = dict(ROW_HUMAN, at=True)
-    blk, reason, _, _, _ = check_pingpong_gate(st, [row_human_at], T0 + 80, frozenset(), is_master, ai_limit=2, solo_limit=4, cool_sec=300)
-    assert (blk, reason) == (True, "solo_1v1")
-    # 第三个群友插话 → 立即解冻
-    blk, reason, _, _, _ = check_pingpong_gate(st, [ROW_HUMAN_2], T0 + 85, frozenset(), is_master, ai_limit=2, solo_limit=4, cool_sec=300)
-    assert (blk, reason) == (False, "other_release")
-    # ai_limit=0 完全关闭防线
-    blk, reason, _, _, _ = check_pingpong_gate(st, [row_human_at], T0 + 80, frozenset(), is_master, ai_limit=0, solo_limit=4, cool_sec=300)
+        blk, reason, _, st, tag = check_pingpong_gate(st, [ROW_HUMAN], t, frozenset(), is_master, ai_limit=2, cool_sec=300)
+        assert (blk, reason) == (False, "")
+        assert tag["only_ai"] is False and tag["wrapup"] is False
+        st = record_pingpong_reply(st, tag, t + 2, ai_limit=2, cool_sec=300)
+        assert st["muted_until"] == 0.0 and st["mute_kind"] == ""
+    # ai_limit=0 完全关闭防线（连标记 AI 号也不拦）
+    ai_set = normalize_ai_accounts(["wxid_bot_1"])
+    blk, reason, _, _, _ = check_pingpong_gate(
+        {"ai_streak": 5, "last_reply_at": T0 + 20, "muted_until": T0 + 320, "mute_kind": "ai_list"},
+        [ROW_AI_1_AT], T0 + 80, ai_set, is_master, ai_limit=0, cool_sec=300)
     assert (blk, reason) == (False, "")
 
 
@@ -1789,6 +1920,762 @@ def test_sink_window_does_not_call_sw_shownoactivate_when_iconic():
     assert shown == []
     assert len(setpos) == 1
     assert setpos[0][0] == 9002 and setpos[0][1] == 1
+
+
+def test_show_no_activate_and_enum_popout_com_safety():
+    import types
+    from unittest import mock
+
+    shown = []
+    revealed = []
+
+    class FakeWin32Gui:
+        @staticmethod
+        def IsIconic(_h):
+            return True
+
+        @staticmethod
+        def IsWindowVisible(_h):
+            return True
+
+        @staticmethod
+        def ShowWindow(h, cmd):
+            shown.append((h, cmd))
+
+    with mock.patch.dict(sys.modules, {"win32gui": FakeWin32Gui}), \
+            mock.patch.object(wx_window, "_reveal_hidden_main_window",
+                              lambda h, _l=None: revealed.append(h) or True):
+        assert wx_window._show_no_activate(9101, log=lambda *_: None) is True
+    assert revealed == [9101]
+    assert shown == []
+
+    com_events = []
+
+    class FakeComCtx:
+        def __enter__(self):
+            com_events.append("enter")
+            return self
+
+        def __exit__(self, *_a):
+            com_events.append("exit")
+
+    fake_auto = types.SimpleNamespace(UIAutomationInitializerInThread=FakeComCtx)
+    fake_win32gui_enum = types.SimpleNamespace(EnumWindows=lambda *_a: com_events.append("enum"))
+    with mock.patch.dict(sys.modules, {
+        "psutil": types.SimpleNamespace(),
+        "uiautomation": fake_auto,
+        "win32gui": fake_win32gui_enum,
+        "win32process": types.SimpleNamespace(),
+    }):
+        out = wx_window.enum_popout_windows(log=lambda *_: None)
+    assert out == []
+    assert com_events == ["enter", "enum", "exit"]
+
+    # ensure_popout_windows 在 iconic=True 时必须走 reveal_fn，不走 _show_no_activate
+    rev_calls = []
+    wx_window.ensure_popout_windows(
+        [{"chat": "示例群X", "chat_id": "999@chatroom"}],
+        cfg={"优先独立子窗": True, "全屏护航": False, "用户活跃避让": False, "副屏常驻": False},
+        enum_fn=lambda _l=None: [],
+        snapshot_fn=lambda _l=None: {"hwnd": 9200, "visible": True, "iconic": True},
+        reveal_fn=lambda h, _l=None: rev_calls.append(h) or True,
+        locked_fn=lambda _l=None: False,
+        verify_reveal=False,
+        popout_one_fn=lambda *_a, **_k: {"ok": True, "hwnd": 9201, "already": False},
+        restore_fn=lambda *_a, **_k: None,
+        sleep=lambda _s: None,
+    )
+    assert rev_calls == [9200]
+
+
+def test_resolve_hidden_main_popout_policy():
+    fn = wx_window.resolve_hidden_main_popout_policy
+    p = fn({"最小化自动弹子窗": True, "托盘隐藏自动弹子窗": True}, True, False)
+    assert p["action"] == "proceed" and p["state"] == "visible"
+    assert p["need_strict_idle"] is False
+
+    p = fn({}, True, True, manual=False)
+    assert p["action"] == "reveal_safe" and p["state"] == "minimized"
+    assert p["need_strict_idle"] is True
+
+    p = fn({}, False, False, manual=False)
+    assert p["action"] == "reveal_safe" and p["state"] == "tray_hidden"
+    assert p["need_strict_idle"] is True
+
+    p = fn({"最小化自动弹子窗": False}, True, True, manual=False)
+    assert p["action"] == "defer_hidden" and p["state"] == "minimized"
+    p = fn({"最小化自动弹子窗": False}, True, True, manual=True)
+    assert p["action"] == "reveal_safe" and p["need_strict_idle"] is False
+
+    p = fn({"托盘隐藏自动弹子窗": False}, False, False, manual=False)
+    assert p["action"] == "defer_hidden" and p["state"] == "tray_hidden"
+    p = fn({"托盘隐藏自动弹子窗": False}, False, False, manual=True)
+    assert p["action"] == "reveal_safe" and p["need_strict_idle"] is False
+
+
+def test_reveal_hidden_main_window_verify_ready_aborts_on_hung_or_unready():
+    import types
+    from unittest import mock
+    import wx_win.process_main as process_main
+
+    # 场景 A：唤起前探活判挂起 → 返回 False，且绝不调用 ShowWindow
+    shown = []
+
+    class FakeGuiA:
+        @staticmethod
+        def IsWindow(_h):
+            return True
+
+        @staticmethod
+        def IsWindowVisible(_h):
+            return False
+
+        @staticmethod
+        def IsIconic(_h):
+            return True
+
+        @staticmethod
+        def ShowWindow(h, cmd):
+            shown.append((h, cmd))
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=types.SimpleNamespace(
+            GetForegroundWindow=lambda: 5555,
+            SendMessageTimeoutW=lambda *a: 1,
+        )))
+    fake_win32con = types.SimpleNamespace(SW_RESTORE=9, SW_SHOWMINNOACTIVE=7)
+    with mock.patch.dict(sys.modules, {
+        "ctypes": fake_ctypes,
+        "win32gui": FakeGuiA,
+        "win32con": fake_win32con,
+    }), mock.patch.object(wx_window, "sanitize_normal_position", lambda *a: True), \
+            mock.patch.object(wx_window, "window_belongs_to_wechat", lambda _h: False):
+        ok = wx_window._reveal_hidden_main_window(
+            9001, log=lambda *_: None, verify_ready=True,
+            responsive_fn=lambda _h, timeout_ms=400: False)
+    assert ok is False
+    assert shown == []
+
+    # 场景 B：SW_RESTORE 后仍最小化/离屏 → 收回原态（7）并归还焦点
+    shown.clear()
+    restored = []
+    sunk = []
+    rect = [(-25600, -25600, -25441, -25573)]
+
+    class FakeGuiB:
+        @staticmethod
+        def IsWindow(_h):
+            return True
+
+        @staticmethod
+        def IsWindowVisible(_h):
+            return True
+
+        @staticmethod
+        def IsIconic(_h):
+            return True
+
+        @staticmethod
+        def GetWindowRect(_h):
+            return rect[0]
+
+        @staticmethod
+        def ShowWindow(h, cmd):
+            shown.append((h, cmd))
+
+    clock = {"v": 0.0}
+
+    def _fake_time():
+        clock["v"] += 1.0
+        return clock["v"]
+
+    fake_time_mod = types.SimpleNamespace(time=_fake_time, sleep=lambda *_a: None)
+    with mock.patch.dict(sys.modules, {
+        "ctypes": fake_ctypes,
+        "win32gui": FakeGuiB,
+        "win32con": fake_win32con,
+    }), mock.patch.object(wx_window, "time", fake_time_mod), \
+            mock.patch.object(wx_window, "list_active_monitors", lambda: []), \
+            mock.patch.object(wx_window, "sanitize_normal_position", lambda *a: True), \
+            mock.patch.object(wx_window, "window_belongs_to_wechat", lambda _h: False), \
+            mock.patch.object(wx_window, "sink_window",
+                              lambda h, *_a: sunk.append(h) or True), \
+            mock.patch.object(wx_window, "restore_foreground_safely",
+                              lambda *a, **k: restored.append((a, k)) or True):
+        ok = wx_window._reveal_hidden_main_window(
+            9001, log=lambda *_: None, verify_ready=True,
+            responsive_fn=lambda _h, timeout_ms=400: True)
+    assert ok is False
+    cmds = [c for _h, c in shown]
+    assert 9 in cmds and 7 in cmds
+    assert 4 not in cmds
+    assert sunk == []
+    assert restored and restored[-1][0][0] == 5555
+
+
+def test_ensure_popout_windows_defers_when_desktop_locked():
+    reveal_calls = []
+    gui_calls = []
+    res = wx_window.ensure_popout_windows(
+        [{"chat": "示例群X", "chat_id": "999@chatroom"}],
+        cfg={"优先独立子窗": True},
+        enum_fn=lambda _l=None: [],
+        locked_fn=lambda _l=None: True,
+        reveal_fn=lambda h, _l=None: reveal_calls.append(h),
+        gui_factory=lambda: gui_calls.append(1),
+        snapshot_fn=lambda _l=None: (_ for _ in ()).throw(
+            AssertionError("锁屏时不应快照/触碰主窗")),
+    )
+    assert res["ok"] is False and res["defer"] is True
+    assert res["defer_kind"] == "locked"
+    assert reveal_calls == [] and gui_calls == []
+
+
+def test_ensure_popout_windows_minimized_safe_reveal_and_lazy_gui_restore_on_error():
+    from unittest import mock
+
+    events = []
+    cursors = []
+
+    def _common(**overrides):
+        kw = dict(
+            cfg={"优先独立子窗": True, "副屏常驻": True,
+                 "全屏护航": False, "用户活跃避让": False},
+            enum_fn=lambda _l=None: [],
+            snapshot_fn=lambda _l=None: {
+                "hwnd": 9001, "visible": True, "iconic": True, "foreground": 5555},
+            responsive_fn=lambda h, timeout_ms=400: events.append(("responsive", h)) or True,
+            reveal_fn=lambda h, _l=None: events.append(("reveal", h)) or True,
+            ready_fn=lambda h: events.append(("ready", h)) or True,
+            popout_one_fn=lambda chat, **_k: events.append(("popout", chat)) or {
+                "ok": True, "hwnd": 9101, "already": False},
+            park_one_fn=lambda h, **k: events.append(("park_one", h)),
+            park_all_fn=lambda _c, _l=None: events.append(("park_all",)),
+            restore_fn=lambda snap, **_k: events.append(("restore", snap["hwnd"])),
+            locked_fn=lambda _l=None: False,
+            sleep=lambda _s: None,
+        )
+        kw.update(overrides)
+        return kw
+
+    with mock.patch.object(wx_window, "remember_cursor", lambda: (10, 10)), \
+            mock.patch.object(wx_window, "restore_cursor",
+                              lambda pos: cursors.append(pos)):
+        res = wx_window.ensure_popout_windows(
+            [{"chat": "示例群A", "chat_id": "100@chatroom"}],
+            **_common(
+                gui_factory=lambda: events.append(("gui_factory",)) or object(),
+                uia_factory=lambda: events.append(("uia_factory",)) or object(),
+            )
+        )
+    assert res["ok"] is True
+    keys = [e[0] for e in events]
+    for a, b in (("responsive", "reveal"), ("reveal", "ready"), ("ready", "gui_factory"),
+                 ("gui_factory", "uia_factory"), ("uia_factory", "popout"),
+                 ("popout", "park_one"), ("park_one", "restore")):
+        assert keys.index(a) < keys.index(b), (a, b, keys)
+    assert cursors
+
+    # 异常路径：gui_factory 抛错，restore_fn 与 restore_cursor 仍在 finally 中执行
+    events.clear()
+    cursors.clear()
+
+    def _boom_gui():
+        events.append(("gui_factory",))
+        raise RuntimeError("gui boom")
+
+    with mock.patch.object(wx_window, "remember_cursor", lambda: (10, 10)), \
+            mock.patch.object(wx_window, "restore_cursor",
+                              lambda pos: cursors.append(pos)):
+        try:
+            wx_window.ensure_popout_windows(
+                [{"chat": "示例群A", "chat_id": "100@chatroom"}],
+                **_common(gui_factory=_boom_gui, uia_factory=lambda: object())
+            )
+            raised = False
+        except RuntimeError:
+            raised = True
+    assert raised is True
+    keys = [e[0] for e in events]
+    assert "gui_factory" in keys and "restore" in keys
+    assert "popout" not in keys
+    assert cursors
+
+    # 未就绪路径：ready_fn False → defer main_unready，绝不调用 gui/popout，仍还原
+    events.clear()
+    cursors.clear()
+    with mock.patch.object(wx_window, "remember_cursor", lambda: (10, 10)), \
+            mock.patch.object(wx_window, "restore_cursor",
+                              lambda pos: cursors.append(pos)):
+        res = wx_window.ensure_popout_windows(
+            [{"chat": "示例群A", "chat_id": "100@chatroom"}],
+            **_common(
+                ready_fn=lambda h: False,
+                gui_factory=lambda: events.append(("gui_factory",)) or object(),
+                uia_factory=lambda: events.append(("uia_factory",)) or object(),
+            )
+        )
+    assert res["ok"] is False and res["defer"] is True
+    assert res["defer_kind"] == "main_unready"
+    keys = [e[0] for e in events]
+    assert "gui_factory" not in keys and "popout" not in keys
+    assert "restore" in keys
+    assert cursors
+
+
+def test_ensure_popout_windows_stops_mid_batch_when_user_resumes():
+    from unittest import mock
+
+    calls = []
+    restored = []
+    cursors = []
+    with mock.patch.object(wx_window, "remember_cursor", lambda: (10, 10)), \
+            mock.patch.object(wx_window, "restore_cursor",
+                              lambda pos: cursors.append(pos)), \
+            mock.patch("wx_win.popout._capture_input_baseline",
+                       lambda sleep=None: {"tick": 1, "cursor": (10, 10)}):
+        res = wx_window.ensure_popout_windows(
+            [
+                {"chat": "群1", "chat_id": "1@chatroom"},
+                {"chat": "群2", "chat_id": "2@chatroom"},
+                {"chat": "群3", "chat_id": "3@chatroom"},
+            ],
+            cfg={"优先独立子窗": True, "全屏护航": False,
+                 "用户活跃避让": False, "副屏常驻": False},
+            enum_fn=lambda _l=None: [],
+            snapshot_fn=lambda _l=None: {
+                "hwnd": 9001, "visible": True, "iconic": False, "foreground": 5555},
+            locked_fn=lambda _l=None: False,
+            popout_one_fn=lambda chat, **_k: calls.append(chat) or {
+                "ok": True, "hwnd": 9100 + len(calls), "already": False},
+            user_resumed_fn=lambda: (True, "cursor_moved"),
+            restore_fn=lambda snap, **k: restored.append(snap["hwnd"]),
+            sleep=lambda _s: None,
+        )
+    assert calls == ["群1"]
+    assert res["defer"] is True and res["defer_kind"] == "user_resumed"
+    assert [x["chat"] for x in res["opened"]] == ["群1"]
+    assert restored == [9001]
+    assert cursors
+
+
+def test_ensure_popout_windows_circuit_breaks_on_main_not_ready_or_two_failures():
+    # 第 1 个返回 main_window_not_ready → 立即止损，只调用 1 次
+    calls = []
+    res = wx_window.ensure_popout_windows(
+        [{"chat": "群%d" % i, "chat_id": "%d@chatroom" % i} for i in range(1, 5)],
+        cfg={"优先独立子窗": True, "全屏护航": False,
+             "用户活跃避让": False, "副屏常驻": False},
+        check_idle=False,
+        enum_fn=lambda _l=None: [],
+        snapshot_fn=lambda _l=None: {"hwnd": 9001, "visible": True, "iconic": False},
+        popout_one_fn=lambda chat, **_k: calls.append(chat) or {
+            "ok": False, "reason": "main_window_not_ready"},
+        restore_fn=lambda *_a, **_k: None,
+    )
+    assert len(calls) == 1
+    assert res["defer"] is False and res["ok"] is False
+
+    # 连续失败 2 次 → 止损，只调用 2 次
+    calls = []
+    res = wx_window.ensure_popout_windows(
+        [{"chat": "群%d" % i, "chat_id": "%d@chatroom" % i} for i in range(1, 5)],
+        cfg={"优先独立子窗": True, "全屏护航": False,
+             "用户活跃避让": False, "副屏常驻": False},
+        check_idle=False,
+        enum_fn=lambda _l=None: [],
+        snapshot_fn=lambda _l=None: {"hwnd": 9001, "visible": True, "iconic": False},
+        popout_one_fn=lambda chat, **_k: calls.append(chat) or {
+            "ok": False, "reason": "menu_item_not_found"},
+        restore_fn=lambda *_a, **_k: None,
+    )
+    assert len(calls) == 2
+    assert res["defer"] is False and res["ok"] is False
+
+
+def test_restore_main_window_after_popout_uses_showminnoactive_and_respects_user_focus():
+    import types
+    from unittest import mock
+
+    shown = []
+    events = []
+    fg_state = {"hwnd": 7777}
+
+    class FakeWin32Gui:
+        @staticmethod
+        def ShowWindow(h, cmd):
+            shown.append((h, cmd))
+            events.append(("show", cmd))
+
+    fake_ctypes = types.SimpleNamespace(
+        windll=types.SimpleNamespace(user32=types.SimpleNamespace(
+            GetForegroundWindow=lambda: fg_state["hwnd"],
+        )))
+
+    def _patches():
+        return (
+            mock.patch.dict(sys.modules, {
+                "ctypes": fake_ctypes, "win32gui": FakeWin32Gui}),
+            mock.patch.object(
+                wx_window, "sink_window",
+                lambda h, *_a: events.append(("sink", h)) or True),
+            mock.patch.object(
+                wx_window, "restore_foreground_safely",
+                lambda h, *_a, **_k: events.append(("restore_fg", h)) or True),
+            mock.patch.object(wx_window, "window_belongs_to_wechat", lambda _h: False),
+            mock.patch.object(
+                wx_window, "_snapshot_restore_foreground",
+                lambda s: events.append(("snapshot_restore",)) or True),
+        )
+
+    # 原最小化：sink → 还焦点 → ShowWindow(7)（非 6）
+    ps = _patches()
+    for p in ps:
+        p.start()
+    try:
+        wx_window._restore_main_window_after_popout(
+            {"hwnd": 9001, "visible": True, "iconic": True, "foreground": 5555},
+            log=lambda *_: None)
+    finally:
+        for p in reversed(ps):
+            p.stop()
+    assert [c for _h, c in shown] == [7]
+    ev = [e[0] for e in events]
+    assert ev.index("sink") < ev.index("restore_fg") < ev.index("show")
+
+    # 原托盘隐藏：ShowWindow(0)
+    shown.clear()
+    events.clear()
+    ps = _patches()
+    for p in ps:
+        p.start()
+    try:
+        wx_window._restore_main_window_after_popout(
+            {"hwnd": 9001, "visible": False, "iconic": False, "foreground": 5555},
+            log=lambda *_: None)
+    finally:
+        for p in reversed(ps):
+            p.stop()
+    assert [c for _h, c in shown] == [0]
+
+    # 用户中途切回主窗：不强制藏回
+    shown.clear()
+    events.clear()
+    fg_state["hwnd"] = 9001
+    ps = _patches()
+    for p in ps:
+        p.start()
+    try:
+        wx_window._restore_main_window_after_popout(
+            {"hwnd": 9001, "visible": True, "iconic": True, "foreground": 5555},
+            log=lambda *_: None, user_interrupted=True)
+    finally:
+        for p in reversed(ps):
+            p.stop()
+    assert shown == []
+    assert events == []
+
+
+def test_popout_chat_window_precheck_blocks_unready_uia():
+    from unittest import mock
+
+    class FakeUia:
+        def __getattr__(self, name):
+            raise AssertionError("主窗未就绪时绝不能访问 UIA: %s" % name)
+
+    with mock.patch.object(wx_window, "find_main_window", lambda _l=None: 9001):
+        res = wx_window.popout_chat_window(
+            "示例群A", chat_id="100@chatroom", uia=FakeUia(),
+            enum_fn=lambda _l=None: [], ready_fn=lambda _h: False,
+            log=lambda *_: None, sleep=lambda _s: None)
+    assert res["ok"] is False and res["reason"] == "main_window_not_ready"
+
+
+def test_popout_auto_guard_retry_cooldown_after_failure():
+    import wx_ops
+
+    guard = wx_ops.PopoutAutoGuard(cooldown_sec=120.0, retry_cooldown_sec=180.0)
+    assert guard.try_begin(main_pid=5000, pids=[5000], now=100.0) == (True, "startup")
+    guard.finish(main_pid=5000, pids=[5000], succeeded=False, now=110.0)
+    assert guard.last_main_pid is None
+    assert guard.try_begin(main_pid=5000, pids=[5000], now=140.0) == (
+        False, "retry_cooldown")
+    assert guard.try_begin(main_pid=5000, pids=[5000], now=300.0) == (
+        True, "startup")
+
+
+def test_refresh_config_auto_cleanup_default_60_and_retired_split_key():
+    import wechat_bridge as wb
+
+    old_http = wb.http_json
+    old_disk = wb._读磁盘配置
+    old_cfg = wb.CFG
+    old_ts = wb.CFG_TS
+    old_aliases = wb.ALIASES
+    try:
+        assert wb.CFG.get("自动清理天数") == 60
+        wb._读磁盘配置 = lambda: {}
+        wb.http_json = lambda _path: {"配置": {}}
+        assert wb.refresh_config() is True
+        assert wb.CFG.get("自动清理天数") == 60
+        assert "拆条上限" not in wb.CFG
+
+        wb.http_json = lambda _path: {"配置": {"自动清理天数": 15, "拆条上限": 26}}
+        assert wb.refresh_config() is True
+        assert wb.CFG.get("自动清理天数") == 15
+        assert "拆条上限" not in wb.CFG, "退役键 拆条上限 不应再被读取"
+    finally:
+        wb.http_json = old_http
+        wb._读磁盘配置 = old_disk
+        wb.CFG = old_cfg
+        wb.CFG_TS = old_ts
+        wb.ALIASES = old_aliases
+
+
+def test_batch_rows_cap_and_retired_split_limit_source():
+    src = _read_bridge_combined_source()
+    assert 'b["rows"] = b["rows"][-100:]' in src
+    assert 'CFG.get("拆条上限' not in src
+    assert '"拆条上限":' not in src
+    assert 'max_age_days=CFG.get("自动清理天数", 60)' in src
+
+
+def test_build_batch_image_details_mixed_image_and_sticker_keeps_order():
+    """混批 1 张普通图片 + 1 个原生表情包：图片明细按原始顺序保留各自 wxKind。"""
+    import tempfile
+    import wechat_bridge as wb
+
+    with tempfile.TemporaryDirectory() as td:
+        p_img = os.path.join(td, "截图.png")
+        p_stk = os.path.join(td, "表情包.gif")
+        for p, data in ((p_img, b"image-bytes"), (p_stk, b"gif-bytes")):
+            with open(p, "wb") as f:
+                f.write(data)
+        d_img = wb.build_image_detail(p_img, "image", sender="群友甲")
+        d_stk = wb.build_image_detail(p_stk, "sticker", sender="群友乙")
+        rows = [
+            {
+                "谁": "群友甲",
+                "图": [p_img],
+                "图型": "图片",
+                "图明细": [d_img],
+                "表情引用": [],
+            },
+            {
+                "谁": "群友乙",
+                "图": [p_stk],
+                "图型": "表情包",
+                "图明细": [d_stk],
+                "表情引用": [{
+                    "handle": d_stk["handle"], "path": p_stk,
+                    "md5": d_stk["md5"], "kind": "sticker",
+                }],
+            },
+        ]
+        details = wb.build_batch_image_details(rows, limit=3)
+        assert [d["path"] for d in details] == [p_img, p_stk]
+        assert [d["wxKind"] for d in details] == ["image", "sticker"]
+        assert details[0]["handle"] == ""
+        assert isinstance(details[0]["staticMemeCandidate"], bool)
+        assert details[1]["handle"] == d_stk["handle"]
+        assert details[1]["sender"] == "群友乙"
+
+        # 即便同批标量 图片类型 被归为表情包，逐图明细也不能互相覆盖
+        mixed = wb.build_batch_image_details(rows, limit=1)
+        assert len(mixed) == 1 and mixed[0]["wxKind"] == "image"
+
+
+def test_refresh_config_preserves_explicit_zero_batch_and_group_config():
+    import wechat_bridge as wb
+
+    keys = ["群回复间隔秒", "群每小时上限", "群过期秒", "批最短秒", "批静默秒", "批最长秒", "批过期秒"]
+    old_http = wb.http_json
+    old_disk = wb._读磁盘配置
+    old_cfg = wb.CFG
+    old_ts = wb.CFG_TS
+    old_aliases = wb.ALIASES
+    try:
+        wb._读磁盘配置 = lambda: {}
+        wb.http_json = lambda _path: {"配置": {k: 0 for k in keys}}
+        assert wb.refresh_config() is True
+        for k in keys:
+            assert wb.CFG.get(k) == 0.0, k
+    finally:
+        wb.http_json = old_http
+        wb._读磁盘配置 = old_disk
+        wb.CFG = old_cfg
+        wb.CFG_TS = old_ts
+        wb.ALIASES = old_aliases
+
+
+def test_refresh_config_uses_lite_state_and_caps_long_poll_25():
+    import wechat_bridge as wb
+
+    calls = []
+    old_http = wb.http_json
+    old_disk = wb._读磁盘配置
+    old_cfg = wb.CFG
+    old_ts = wb.CFG_TS
+    old_aliases = wb.ALIASES
+    try:
+        wb._读磁盘配置 = lambda: {}
+
+        def _fake_http(path):
+            calls.append(path)
+            return {"配置": {"长轮询秒": 120}}
+
+        wb.http_json = _fake_http
+        assert wb.refresh_config() is True
+        assert calls == ["/dsh-wechat-bridge/state?lite=1"]
+        assert wb.CFG.get("长轮询秒") == 25
+
+        wb.http_json = lambda _path: {"配置": {"长轮询秒": 12}}
+        assert wb.refresh_config() is True
+        assert wb.CFG.get("长轮询秒") == 12
+    finally:
+        wb.http_json = old_http
+        wb._读磁盘配置 = old_disk
+        wb.CFG = old_cfg
+        wb.CFG_TS = old_ts
+        wb.ALIASES = old_aliases
+
+    # 初始 CFG 也需带齐缺省键，避免首刷前访问缺键
+    expected = {
+        "绑定名": [], "活跃群": [],
+        "群回复间隔秒": 30.0, "群每小时上限": 6.0, "群过期秒": 90.0,
+        "AI乒乓防线": True, "AI乒乓账号": frozenset(),
+        "AI乒乓上限": 2, "AI乒乓冷却秒": 300.0,
+    }
+    for k, v in expected.items():
+        assert k in wb.CFG, k
+        assert wb.CFG[k] == v, (k, wb.CFG[k])
+
+
+def test_build_batch_image_details_reuses_existing_detail_without_pillow():
+    import tempfile
+    import wechat_bridge as wb
+
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "复用表情包.gif")
+        with open(p, "wb") as f:
+            f.write(b"gif-bytes")
+        orig = {
+            "path": p, "wxKind": "sticker", "handle": "keep1234",
+            "md5": "keepmd5", "sender": "原发送人",
+            "staticMemeCandidate": False,
+        }
+        old_build = wb.build_image_detail
+        old_static = wb.is_static_meme_candidate
+        try:
+            def _boom(*_a, **_k):
+                raise AssertionError("已有合法明细时不应重调 build_image_detail")
+
+            wb.build_image_detail = _boom
+            wb.is_static_meme_candidate = _boom
+            rows = [{
+                "谁": "群友甲",
+                "图": [p],
+                "图型": "表情包",
+                "图明细": [orig],
+                "表情引用": [{
+                    "handle": "other999", "path": p, "md5": "othermd5",
+                    "kind": "sticker",
+                }],
+            }]
+            details = wb.build_batch_image_details(rows, limit=3)
+            assert len(details) == 1
+            assert details[0] is not orig
+            assert details[0] == orig
+            assert details[0]["handle"] == "keep1234"
+            assert details[0]["md5"] == "keepmd5"
+            assert orig["handle"] == "keep1234"
+
+            # 缺失的 sender/handle/md5 可从 row / ref 补齐，但仍不调用 build_image_detail
+            sparse = {"path": p, "wxKind": "sticker"}
+            rows2 = [{
+                "谁": "群友乙", "图": [p], "图型": "表情包",
+                "图明细": [sparse],
+                "表情引用": [{
+                    "handle": "fill5678", "path": p, "md5": "fillmd5",
+                    "kind": "sticker",
+                }],
+            }]
+            filled = wb.build_batch_image_details(rows2, limit=3)
+            assert filled[0]["sender"] == "群友乙"
+            assert filled[0]["handle"] == "fill5678"
+            assert filled[0]["md5"] == "fillmd5"
+        finally:
+            wb.build_image_detail = old_build
+            wb.is_static_meme_candidate = old_static
+
+
+def test_ordered_batch_buckets_evict_oldest_keep_latest_250():
+    import re
+    import textwrap
+
+    src = _read_bridge_combined_source()
+    for name in ("批已发言", "批已记", "批点名"):
+        assert "%s = {}" % name in src
+        assert "%s.add(" % name not in src
+        assert "%s.clear()" % name not in src
+        pat = re.compile(
+            (
+                r"[ \t]*%s\[batchId\] = True\n"
+                r"[ \t]*if len\(%s\) > 500:\n"
+                r"[ \t]*for _old_bid in list\(%s\.keys\(\)\)\[:-250\]:\n"
+                r"[ \t]*%s\.pop\(_old_bid, None\)"
+            ) % (name, name, name, name),
+            re.M,
+        )
+        m = pat.search(src)
+        assert m is not None, name
+        code = textwrap.dedent(m.group(0))
+        ns = {name: {}, "batchId": ""}
+        for i in range(501):
+            ns["batchId"] = "b-%d" % i
+            exec(code, ns)
+        bucket = ns[name]
+        assert len(bucket) == 250, (name, len(bucket))
+        assert "b-0" not in bucket and "b-250" not in bucket
+        assert list(bucket.keys())[0] == "b-251"
+        assert list(bucket.keys())[-1] == "b-500"
+
+
+def test_prewarm_skip_when_backoff_or_pingpong_muted_unless_at_me():
+    import wechat_bridge as wb
+
+    old_cfg = wb.CFG
+    old_cache = dict(wb._图片体检缓存)
+    try:
+        wb.CFG = dict(old_cfg, AI乒乓防线=True)
+        now = 2_000_000_000.0
+        # 连续 2 批 [不回] 进入退避：未点名跳过预热，点名仍预热
+        assert wb._预热应跳过("示例群", False, now, {"示例群": 2}, {}) is True
+        assert wb._预热应跳过("示例群", True, now, {"示例群": 2}, {}) is False
+        # AI 乒乓停火冷却中：未点名跳过
+        muted = {"示例群": {"muted_until": now + 60}}
+        assert wb._预热应跳过("示例群", False, now, {}, muted) is True
+        assert wb._预热应跳过("示例群", True, now, {}, muted) is False
+        # 冷却已过期/未启用不跳过
+        expired = {"示例群": {"muted_until": now - 1}}
+        assert wb._预热应跳过("示例群", False, now, {}, expired) is False
+        wb.CFG["AI乒乓防线"] = False
+        assert wb._预热应跳过("示例群", False, now, {}, muted) is False
+
+        src = _read_bridge_combined_source()
+        assert '_跳过预热 = _预热应跳过(chat, at_me, now, 批退避, 批乒乓态)' in src
+        assert 'if 图 and CFG.get("看图", True) is not False and not _跳过预热:' in src
+    finally:
+        wb.CFG = old_cfg
+        wb._图片体检缓存.clear()
+        wb._图片体检缓存.update(old_cache)
+
+
+def test_auto_popout_returns_true_and_syncs_precheck_health():
+    src = open(os.path.join(BRIDGE, "wx_outbox.py"), "r", encoding="utf-8").read()
+    assert "threading.Thread(target=_worker, daemon=True).start()\n        return True" in src
+    assert "health.set_popouts(popout_display_names(pre_windows))" in src
+    assert "pre_plan = plan_missing_popouts(\n                        targets, pre_windows, blocked_fn=_子窗目标是否屏蔽" in src
 
 
 if __name__ == "__main__":

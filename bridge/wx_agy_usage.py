@@ -1,4 +1,4 @@
-﻿"""在独立隐藏桌面（CreateDesktopW）内执行一次 `agy usage`，彻底消除弹窗与抢焦点。
+"""在独立隐藏桌面（CreateDesktopW）内执行一次 `agy usage`，彻底消除弹窗与抢焦点。
 
 背景与演进：
 1. Node 的 spawn(windowsHide: true) 等价于 CREATE_NO_WINDOW —— agy 自己无控制台时，

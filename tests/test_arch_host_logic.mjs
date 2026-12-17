@@ -1,0 +1,347 @@
+// 架构守卫：host_logic.js 拆入 lib/logic/* 后必须保持导出 100% 覆盖原基线 + UTF-8 无 BOM + 纯 LF
+//   node --test tests/test_arch_host_logic.mjs
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+// 拆分前基线快照（name -> typeof），一个不漏、类型一致。
+const EXPECTED_EXPORTS = {
+  "AGY_RECOMMENDED_MODELS": "object",
+  "BRIDGE_PROTOCOL_COMPACT_ANCHOR": "string",
+  "BRIDGE_PROTOCOL_PROMPT": "string",
+  "BUILTIN_CHAT_BASE_PROMPT": "string",
+  "DEFAULT_PERSONA_FALLBACK": "string",
+  "DRAW_BEG_TTL_MS": "number",
+  "DRAW_GREEDY_COOLDOWN_MS": "number",
+  "DRAW_HISTORY_MAX": "number",
+  "DRAW_RANDOM_STYLES": "object",
+  "DRAW_STYLE_BUCKETS": "object",
+  "DRAW_STYLE_CATALOG": "object",
+  "GROUP_SLIM_TOOLS": "object",
+  "MOOD_AI_COOLDOWN_MS": "number",
+  "MOOD_ANNOYED_TTL_MS": "number",
+  "MOOD_COLD_TTL_MS": "number",
+  "MOOD_FAMILIAR_COUNT": "number",
+  "MOOD_MAX_HISTORY": "number",
+  "PROFILE_SAMPLE_LIMIT": "number",
+  "PROFILE_SAMPLE_MAX_CHARS": "number",
+  "SYSTEM_BLOCK_CHATS": "object",
+  "WECHAT_MASTER_COMMANDS": "object",
+  "ackSucceeded": "function",
+  "addBlockedSticker": "function",
+  "annotateIncomingSpeakerNames": "function",
+  "applyProfileMoodUpdate": "function",
+  "applyProfileNicknameUpdate": "function",
+  "buildAgySystemPrompt": "function",
+  "buildBridgeProtocolPrompt": "function",
+  "buildChatMentionMap": "function",
+  "buildChatRequestBody": "function",
+  "buildChineseThinkAnchor": "function",
+  "buildDrawDiversityHint": "function",
+  "buildDrawGrudgingPassHint": "function",
+  "buildDrawHistoryEntry": "function",
+  "buildDrawMoodRefusalGuidance": "function",
+  "buildDrawPromptInstruction": "function",
+  "buildDrawRefusalGuidance": "function",
+  "buildDrawWebConfig": "function",
+  "buildGroupDigestPrompt": "function",
+  "buildMediaToolHint": "function",
+  "buildMemeNudgeHint": "function",
+  "buildOwnerDailyBriefing": "function",
+  "buildPersonaProfileFilename": "function",
+  "buildProfileSummaryPrompt": "function",
+  "buildRestartHandoff": "function",
+  "buildRotateHandoff": "function",
+  "buildRotateTitle": "function",
+  "buildStealAuditPrompt": "function",
+  "buildStickerLearnMeta": "function",
+  "buildStickerRefHint": "function",
+  "bumpStolenUseCount": "function",
+  "calcTypingDelayMs": "function",
+  "cancelGroupTail": "function",
+  "checkAdminHttpAccess": "function",
+  "checkNicknameRateLimit": "function",
+  "checkSessionBloat": "function",
+  "classifyDrawStyleBucket": "function",
+  "classifyInboundMediaBranch": "function",
+  "classifyTurnError": "function",
+  "collectAllReferencedMemePackIds": "function",
+  "collectPersonaMentionWords": "function",
+  "composeBootContextWithBudget": "function",
+  "composeWxSayText": "function",
+  "consumeVideoQuota": "function",
+  "countStolenToday": "function",
+  "decideAgyChatWorker": "function",
+  "dedupeMemeCatalogEntries": "function",
+  "detectBiliToolFromNames": "function",
+  "detectBiliToolFromProfile": "function",
+  "detectDrawChibiVariant": "function",
+  "detectDrawRepetitionInertia": "function",
+  "detectProfileRename": "function",
+  "evaluateAgyQuota": "function",
+  "evaluateBridgeCapabilities": "function",
+  "evaluateDrawMoodGate": "function",
+  "evaluateVideoQuotaGate": "function",
+  "extractBiliDynamicFromApi": "function",
+  "extractBiliOpusFromHtml": "function",
+  "extractContinueChatDirective": "function",
+  "extractDoubanFromHtml": "function",
+  "extractDrawRefHandles": "function",
+  "extractDrawThemeTags": "function",
+  "extractFallbackMemeFromReply": "function",
+  "extractLeadingMentionsFromText": "function",
+  "extractMasterCommandBody": "function",
+  "extractMemeTags": "function",
+  "extractMentionedProfilesFromText": "function",
+  "extractMoodDirectives": "function",
+  "extractMpArticle": "function",
+  "extractNicknameDirectives": "function",
+  "extractSpeakerSamples": "function",
+  "extractStickerRefs": "function",
+  "extractTiebaThreadFromApi": "function",
+  "filterEnabledMemes": "function",
+  "filterMemesForPersona": "function",
+  "filterPersonProfilesByChatDomain": "function",
+  "filterRestoredOutbox": "function",
+  "filterStolenItemsForPersona": "function",
+  "findDuplicateCandidate": "function",
+  "findPersonaByQuery": "function",
+  "findPersonaByWorkspace": "function",
+  "findStolenByMd5": "function",
+  "formatDrawAsyncFallbackText": "function",
+  "formatGithubPayload": "function",
+  "formatLocalDateStr": "function",
+  "formatMasterHelpReply": "function",
+  "formatMasterPersonaListReply": "function",
+  "formatMasterPersonaSwitchReply": "function",
+  "formatMasterRotateReply": "function",
+  "formatMasterStatusReply": "function",
+  "formatProfileHint": "function",
+  "formatReminderTime": "function",
+  "formatRenameNotice": "function",
+  "fuzzyMatchMemeCaption": "function",
+  "getLocalDateKey": "function",
+  "hasSubstantiveProfileInfo": "function",
+  "hexHammingDistance": "function",
+  "hydrateRecentDialogs": "function",
+  "inferAgyQuotaPool": "function",
+  "inferMemeTagFromText": "function",
+  "injectMediaDescriptionsIntoText": "function",
+  "isAbusiveNickname": "function",
+  "isAgyQuotaError": "function",
+  "isAiPeerAccount": "function",
+  "isAllowedForeignTool": "function",
+  "isAnonymousSpeakerKey": "function",
+  "isChatOutboundBlocked": "function",
+  "isMemeEntryUntagged": "function",
+  "isReservedNickname": "function",
+  "isStickerBlocked": "function",
+  "isStickerPathAllowed": "function",
+  "isSweetOrBeggingMessage": "function",
+  "isUsageQueryCommand": "function",
+  "isVisualFingerprintMatch": "function",
+  "lockGroupToolAllowlist": "function",
+  "markSessionRotated": "function",
+  "matchDeliveryRecord": "function",
+  "matchMasterAutoSwitchPersona": "function",
+  "mergeGroupMemoryMarkdown": "function",
+  "migrateLegacyBlockConfig": "function",
+  "nextRotationTurn": "function",
+  "normalizeBiliImageUrl": "function",
+  "normalizeBlockRules": "function",
+  "normalizeChatAliases": "function",
+  "normalizeConfig": "function",
+  "normalizeDailyTime": "function",
+  "normalizeDoubanImageUrl": "function",
+  "normalizeDrawCastList": "function",
+  "normalizeDrawCdpUrl": "function",
+  "normalizeDrawModelMode": "function",
+  "normalizeDrawScreenText": "function",
+  "normalizeInboundMediaItems": "function",
+  "normalizeMpImageUrl": "function",
+  "normalizeNickname": "function",
+  "normalizeNicknameList": "function",
+  "normalizePersonaList": "function",
+  "normalizeProfileSampleBucket": "function",
+  "normalizeReminderList": "function",
+  "normalizeStickerHandle": "function",
+  "normalizeStolenStickerStore": "function",
+  "normalizeTiebaImageUrl": "function",
+  "normalizeVideoQuotaState": "function",
+  "normalizeVisualHashHex": "function",
+  "normalizeWxMeme": "function",
+  "parseAgyUsageOutput": "function",
+  "parseBiliOpusUrl": "function",
+  "parseDoubanUrl": "function",
+  "parseGithubUrl": "function",
+  "parseGroupDigestLines": "function",
+  "parseGroupMemoryMarkdown": "function",
+  "parseMasterCommand": "function",
+  "parseMasterMuteCommand": "function",
+  "parseMasterPersonaCommand": "function",
+  "parseMasterRotateCommand": "function",
+  "parseMpWeixinUrl": "function",
+  "parseMultiImageDescriptions": "function",
+  "parsePersonaDshModel": "function",
+  "parseProfileSummaryJson": "function",
+  "parseReadableArticleUrl": "function",
+  "parseRefinedStickerMeta": "function",
+  "parseReminderTime": "function",
+  "parseStealAuditResult": "function",
+  "parseTiebaPostUrl": "function",
+  "parseVisionImageCategory": "function",
+  "parseWxSayNicknameArg": "function",
+  "pickDueReminders": "function",
+  "pickMemeNudgeCandidates": "function",
+  "pickRandomDrawStyle": "function",
+  "planRetryOnFailure": "function",
+  "prepareDrawPrompt": "function",
+  "pruneExpiredOutbox": "function",
+  "pruneProfileSamples": "function",
+  "pruneRotationState": "function",
+  "pruneVisionCache": "function",
+  "pushDrawHistory": "function",
+  "pushProfileSample": "function",
+  "queryPersonProfiles": "function",
+  "readGroupMemoryExcerpt": "function",
+  "readRotationProgress": "function",
+  "recordContextPressure": "function",
+  "recordMemeReply": "function",
+  "recordRotationProgress": "function",
+  "recordStickerHeat": "function",
+  "refineStolenCaption": "function",
+  "removeBlockRule": "function",
+  "removePendingSticker": "function",
+  "removeStolenSticker": "function",
+  "resolveAutoDrawRefHandles": "function",
+  "resolveBiliCapability": "function",
+  "resolveChatByNickname": "function",
+  "resolveChatId": "function",
+  "resolveFallbackBoundChat": "function",
+  "resolveGroupToolAllowlist": "function",
+  "resolveMentionTarget": "function",
+  "resolvePersonaDrawMoodProfile": "function",
+  "resolvePersonaEngine": "function",
+  "resolvePersonaMemoryBucket": "function",
+  "resolveProfileByTarget": "function",
+  "resolveProfileMood": "function",
+  "resolveRotateModelCandidates": "function",
+  "resolveSessionModelFallback": "function",
+  "resolveSpeakerDisplayName": "function",
+  "resolveStolenMemeUrl": "function",
+  "resolveToolGate": "function",
+  "resolveTurnOutboxPlan": "function",
+  "safeSliceTailText": "function",
+  "safeSliceText": "function",
+  "sampleDiaryForDigest": "function",
+  "sanitizeLoneSurrogates": "function",
+  "sanitizeMemeTag": "function",
+  "sanitizeMemeText": "function",
+  "sanitizeMoodReason": "function",
+  "sanitizePersonaId": "function",
+  "sanitizeProfileSamplesTable": "function",
+  "searchMemeCatalog": "function",
+  "selectStartupRotations": "function",
+  "serializeRecentDialogs": "function",
+  "shouldAllowStickerLearn": "function",
+  "shouldAutoAttachSelfRef": "function",
+  "shouldAutoRotateSession": "function",
+  "shouldColdSkipGroupMessage": "function",
+  "shouldInjectBridgeProtocol": "function",
+  "shouldInjectChatBase": "function",
+  "shouldInjectProfileHint": "function",
+  "shouldNudgeMeme": "function",
+  "shouldRunDailyDigest": "function",
+  "shouldSlimGroupTools": "function",
+  "shouldSummarizeProfile": "function",
+  "stripRepliedDirective": "function",
+  "stripSilenceHost": "function",
+  "stripUnknownToolsFromError": "function",
+  "summarizeStolenStickers": "function",
+  "upsertBlockRule": "function",
+  "upsertPendingSticker": "function",
+  "upsertPersonProfile": "function",
+  "upsertStolenSticker": "function",
+  "validateReminderCreate": "function",
+  "提取偷图包Id": "function",
+  "轮换冷却毫秒": "number",
+  "默认轮换阈值": "object",
+}
+
+const LOGIC_MODULES = [
+  'shared',
+  'config',
+  'protocol',
+  'outbox',
+  'meme',
+  'sticker_steal',
+  'profile_mood',
+  'article_parsers',
+  'remind',
+  'session_memory',
+  'persona_agy',
+  'meme_workbench',
+]
+
+function assertCleanUtf8File(filePath) {
+  const raw = fs.readFileSync(filePath)
+  assert.ok(
+    !(raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf),
+    `${path.relative(ROOT, filePath)} 含 UTF-8 BOM`,
+  )
+  const text = raw.toString('utf8')
+  assert.ok(!text.includes('\r'), `${path.relative(ROOT, filePath)} 含 CR/CRLF，必须纯 LF`)
+  assert.equal(
+    Buffer.compare(Buffer.from(text, 'utf8'), raw),
+    0,
+    `${path.relative(ROOT, filePath)} 不是合法 UTF-8`,
+  )
+}
+
+test('host_logic.js：导出集合完整覆盖拆分前全部符号，且 typeof 类型一致', async () => {
+  const mod = await import(new URL('../lib/host_logic.js', import.meta.url).href)
+  const missing = []
+  const typeMismatch = []
+  for (const [name, expectedType] of Object.entries(EXPECTED_EXPORTS)) {
+    if (!(name in mod)) {
+      missing.push(name)
+      continue
+    }
+    if (typeof mod[name] !== expectedType) {
+      typeMismatch.push(`${name}: 期望 ${expectedType}，实际 ${typeof mod[name]}`)
+    }
+  }
+  assert.deepEqual(missing, [], `缺失导出：${missing.join(', ')}`)
+  assert.deepEqual(typeMismatch, [], `导出类型不一致：${typeMismatch.join('; ')}`)
+})
+
+test('host_logic.js 与 lib/logic/*.js：UTF-8 无 BOM + 纯 LF', () => {
+  const logicDir = path.join(ROOT, 'lib', 'logic')
+  const logicFiles = fs.readdirSync(logicDir)
+    .filter((name) => name.endsWith('.js'))
+    .sort()
+    .map((name) => path.join(logicDir, name))
+  assert.equal(logicFiles.length, LOGIC_MODULES.length, `lib/logic 应有 ${LOGIC_MODULES.length} 个模块`)
+  for (const mod of LOGIC_MODULES) {
+    assert.ok(fs.existsSync(path.join(logicDir, `${mod}.js`)), `缺少模块 lib/logic/${mod}.js`)
+  }
+  const files = [path.join(ROOT, 'lib', 'host_logic.js'), ...logicFiles]
+  for (const file of files) assertCleanUtf8File(file)
+})
+
+test('host_logic.js：收敛为 <180 行 Barrel，保留 draw_audit 与 11 个 logic 的 export *', () => {
+  const barrelPath = path.join(ROOT, 'lib', 'host_logic.js')
+  const barrel = fs.readFileSync(barrelPath, 'utf8')
+  assert.ok(barrel.split('\n').length < 180, 'host_logic.js 必须 <180 行')
+  assert.ok(barrel.includes("export * from './draw_audit.js'"), '缺少 draw_audit.js 的 export *')
+  for (const mod of LOGIC_MODULES) {
+    assert.ok(
+      barrel.includes(`export * from './logic/${mod}.js'`),
+      `Barrel 缺少 ./logic/${mod}.js 的 export *`,
+    )
+  }
+})

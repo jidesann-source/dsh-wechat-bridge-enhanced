@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import ipaddress
@@ -31,6 +32,18 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from collections import deque
 from contextlib import contextmanager
+import wx_logger
+
+
+def _mlog(level, msg, *, trace_id="", event="", **fields):
+    """统一媒体日志出口：仅写 stderr 与日志文件，不污染 stdout。"""
+    try:
+        return wx_logger.emit(
+            msg, level=level, mod="media", trace=trace_id, event=event,
+            to_stderr=True, **fields,
+        )
+    except Exception:
+        return ""
 
 __all__ = [
     "parse_appmsg_xml",
@@ -51,6 +64,9 @@ __all__ = [
     "parse_system_event",
     "parse_voice_meta",
     "parse_emoji_attrs",
+    "parse_emojiinfo_pb",
+    "is_appmsg_type8_emoji",
+    "STICKER_MAX_BYTES",
     "sticker_ref_id",
     "sticker_ref_marker",
     "append_sticker_ref",
@@ -58,6 +74,9 @@ __all__ = [
     "fetch_sticker_bytes",
     "transcribe_voice",
     "ANIMATED_GIF_MAX_BYTES",
+    "VIDEO_EXTS",
+    "MAX_OUTBOUND_VIDEO_BYTES",
+    "is_video_path",
     "is_animated_gif",
     "is_animated_webp",
     "is_static_meme_candidate",
@@ -65,6 +84,8 @@ __all__ = [
     "prepare_image_for_paste",
     "clipboard_text_guard",
     "is_sent_image_message",
+    "is_sent_video_message",
+    "is_sent_media_message",
 ]
 
 # 微信正文前经常带 wxid_xxx: 前缀，偶尔还带昵称/gh_ 前缀
@@ -716,7 +737,7 @@ def _bili_canonical_from(url) -> str:
     return ""
 
 
-def resolve_bili_short_url(url, timeout=3.5, opener=None) -> str:
+def resolve_bili_short_url(url, timeout=3.5, opener=None, trace_id="") -> str:
     """把 ``b23.tv`` / ``bili2233.cn`` 短链展开成规范 B 站视频地址。
 
     安全约束：
@@ -725,8 +746,11 @@ def resolve_bili_short_url(url, timeout=3.5, opener=None) -> str:
       - 每跳目标 host 仅允许 b23.tv / bili2233.cn / *.bilibili.com；
       - 任何网络异常 / 超时 / 校验失败都原样返回短链，绝不抛错或卡死。
     """
+    _t0 = time.time()
     original = str(url or "").strip()
     if not original or not _bili_url_basic_ok(original, short_only=True):
+        _mlog("DEBUG", "B站短链无需展开", trace_id=trace_id, event="media.bili_resolve",
+              httpStatus=0, costMs=round((time.time() - _t0) * 1000.0, 1))
         return original
 
     open_fn = None
@@ -744,6 +768,7 @@ def resolve_bili_short_url(url, timeout=3.5, opener=None) -> str:
     for _ in range(2):
         location = ""
         resp = None
+        _http_status = 0
         try:
             req = urllib.request.Request(
                 current,
@@ -757,6 +782,7 @@ def resolve_bili_short_url(url, timeout=3.5, opener=None) -> str:
                 resp = open_fn(req, timeout=float(timeout))
             except urllib.error.HTTPError as exc:
                 # 禁止自动跳转后，3xx 会以 HTTPError 形式冒出来，Location 仍在响应头里。
+                _http_status = int(getattr(exc, "code", 0) or 0)
                 location = _header_location(exc)
                 try:
                     exc.close()
@@ -778,21 +804,38 @@ def resolve_bili_short_url(url, timeout=3.5, opener=None) -> str:
                         resp.close()
                     except Exception:
                         pass
-        except Exception:
+        except Exception as exc:
+            _mlog("WARN", "B站短链展开异常", trace_id=trace_id, event="media.bili_resolve",
+                  httpStatus=_http_status, errType=type(exc).__name__, err=str(exc)[:160],
+                  costMs=round((time.time() - _t0) * 1000.0, 1))
             return original
 
         if not location:
+            _mlog("WARN", "B站短链展开失败：无 Location", trace_id=trace_id,
+                  event="media.bili_resolve", httpStatus=_http_status, err="no_location",
+                  costMs=round((time.time() - _t0) * 1000.0, 1))
             return original
         try:
             nxt = urllib.parse.urljoin(current, location)
         except Exception:
+            _mlog("WARN", "B站短链展开失败：URL 拼接异常", trace_id=trace_id,
+                  event="media.bili_resolve", httpStatus=_http_status, err="urljoin_error",
+                  costMs=round((time.time() - _t0) * 1000.0, 1))
             return original
         if not _bili_url_basic_ok(nxt):
+            _mlog("WARN", "B站短链展开失败：跳转目标不在白名单", trace_id=trace_id,
+                  event="media.bili_resolve", httpStatus=_http_status, err="host_rejected",
+                  costMs=round((time.time() - _t0) * 1000.0, 1))
             return original
         current = nxt
         canonical = _bili_canonical_from(current)
         if canonical:
+            _mlog("DEBUG", "B站短链展开成功", trace_id=trace_id, event="media.bili_resolve",
+                  httpStatus=_http_status, costMs=round((time.time() - _t0) * 1000.0, 1))
             return canonical
+    _mlog("WARN", "B站短链展开超过跳转上限", trace_id=trace_id, event="media.bili_resolve",
+          httpStatus=0, err="too_many_hops",
+          costMs=round((time.time() - _t0) * 1000.0, 1))
     return original
 
 
@@ -941,21 +984,29 @@ def _parse_record_items(raw_xml: str, max_items: int = 15, max_chars: int = 1800
     return lines, total_valid
 
 
-def parse_appmsg_xml(raw):
+def parse_appmsg_xml(raw, trace_id=""):
     """解析微信 AppMsg XML，返回卡片摘要 dict；无效返回 None。
 
     兼容 `wxid_xxx:\\n` 前缀与不规范 XML：先 ElementTree，失败后用正则兜底。
     type=57（引用）只标记 kind=quote，交给上层现有引用逻辑，不在这里重复渲染。
     type=51（视频号 finderFeed）专门提取作者、完整文案、时长与封面图 URL。
     """
+    _t0 = time.time()
     text = _normalize_xml(raw)
     if not text:
+        _mlog("DEBUG", "AppMsg XML 为空", trace_id=trace_id, event="media.parse_err",
+              fn="parse_appmsg_xml", xmlLen=0, errType="Empty", errMsg="empty xml",
+              costMs=round((time.time() - _t0) * 1000.0, 1))
         return None
 
     fields = _fields_by_et(text)
     # ET 成功但字段不全时，用正则补齐；ET 失败则完全走正则。
     if not fields:
         fields = _fields_by_regex(text)
+        _mlog("DEBUG", "AppMsg XML 回退正则解析", trace_id=trace_id, event="media.parse_err",
+              fn="parse_appmsg_xml", xmlLen=len(text), errType="ETFallback",
+              errMsg="elementtree failed, regex fallback",
+              costMs=round((time.time() - _t0) * 1000.0, 1))
     else:
         rg = _fields_by_regex(text)
         for key in ("type", "title", "des", "url", "sourcedisplayname", "appname",
@@ -976,10 +1027,29 @@ def parse_appmsg_xml(raw):
     if app_type == 51 or re.search(r"<finderFeed\b", text, re.I):
         finder = _parse_finder_feed(text, outer_title=title, outer_source=source)
         if finder:
+            _mlog("DEBUG", "AppMsg 解析完成", trace_id=trace_id, event="media.parse",
+                  fn="parse_appmsg_xml", xmlLen=len(text),
+                  costMs=round((time.time() - _t0) * 1000.0, 1))
             return finder
+
+    # 大表情 / 自定义表情卡片（AppMsg type=8）：<title /> 通常为空，
+    # 必须在空 title 拦截前返回 kind="emoji"，交由入站链路走表情包管道。
+    if app_type == 8:
+        emoji_attrs = parse_emoji_attrs(text)
+        return {
+            "kind": "emoji",
+            "summary": "（发来一个表情包）",
+            "title": title,
+            "md5": emoji_attrs.get("md5") or "",
+            "cdnurl": emoji_attrs.get("cdnurl") or "",
+            "thumburl": emoji_attrs.get("thumburl") or "",
+        }
 
     if not title:
         # 空 title 的 AppMsg 视为无效，避免产出 "[卡片] " 这种空气泡
+        _mlog("DEBUG", "AppMsg 无标题视为无效", trace_id=trace_id, event="media.parse_err",
+              fn="parse_appmsg_xml", xmlLen=len(text), errType="EmptyTitle",
+              errMsg="empty title", costMs=round((time.time() - _t0) * 1000.0, 1))
         return None
 
     is_heybox = _card_looks_like_heybox({
@@ -1754,18 +1824,170 @@ def parse_voice_meta(raw):
 
 
 _EMOJI_MD5_RE = re.compile(r"^[0-9a-f]{32}$", re.I)
+_REFERMSG_STRIP_RE = re.compile(r"<refermsg\b[^>]*>.*?</refermsg\s*>", re.I | re.S)
+_EMOJIINFO_TAG_RE = re.compile(r"<emojiinfo\b[^>]*>(.*?)</emojiinfo\s*>", re.I | re.S)
+_EMOTICON_MD5_TAG_RE = re.compile(r"<emoticonmd5\b[^>]*>(.*?)</emoticonmd5\s*>", re.I | re.S)
+_ATTACHID_MD5_RE = re.compile(
+    r"<attachid\b[^>]*>(?:<!\[CDATA\[)?\s*(?:[^:<]*:)*([0-9a-f]{32})\s*(?:\]\]>)?</attachid\s*>",
+    re.I | re.S,
+)
+_CDNTHUMBURL_TAG_RE = re.compile(r"<cdnthumburl\b[^>]*>(.*?)</cdnthumburl\s*>", re.I | re.S)
+_PB_MAX_B64_CHARS = 64 * 1024  # 防恶意超长 Base64 拖垮主循环
 
 
-def parse_emoji_attrs(raw):
+def _read_pb_varint(buf: bytes, pos: int):
+    """读取一个 Protobuf varint（最多 10 字节）；截断或溢出返回 None。"""
+    n = len(buf)
+    value = 0
+    shift = 0
+    for _ in range(10):
+        if pos >= n:
+            return None
+        b = buf[pos]
+        pos += 1
+        value |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return value, pos
+        shift += 7
+    return None
+
+
+def parse_emojiinfo_pb(b64_text) -> dict:
+    """解析微信 <emojiinfo> Base64 Protobuf，提取 md5 与明文原图 URL（纯函数，不抛错）。
+
+    已知字段映射（实测样本验证）：
+      - field 1 (bytes): 表情 32 位 hex md5
+      - field 2 (bytes): 明文原图 stodownload URL（直接 HTTP GET 返回明文 GIF/PNG/JPG/WEBP）
+      - field 5/6 (bytes): 加密原图 URL / aeskey（不作为明文 cdnurl）
+      - field 8/9 (bytes): 加密缩略图 URL / aeskey（不作为明文 thumburl）
+    """
+    out = {
+        "md5": "",
+        "cdnurl": "",
+        "encrypt_url": "",
+        "aeskey": "",
+        "thumb_encrypt_url": "",
+        "thumb_aeskey": "",
+    }
+    raw = _strip_cdata(_as_text(b64_text)).strip()
+    if not raw or len(raw) > _PB_MAX_B64_CHARS:
+        return out
+    cleaned = re.sub(r"\s+", "", raw)
+    if not cleaned:
+        return out
+    # 兼容 URL-safe Base64 与缺失 '=' padding
+    cleaned = cleaned.replace("-", "+").replace("_", "/")
+    pad = (-len(cleaned)) % 4
+    if pad == 3:
+        return out
+    if pad:
+        cleaned += "=" * pad
+    try:
+        buf = base64.b64decode(cleaned, validate=True)
+    except Exception:
+        return out
+    if not buf:
+        return out
+
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag_res = _read_pb_varint(buf, pos)
+        if tag_res is None:
+            break
+        tag, pos = tag_res
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num <= 0:
+            break
+
+        if wire_type == 0:  # varint
+            val_res = _read_pb_varint(buf, pos)
+            if val_res is None:
+                break
+            _, pos = val_res
+        elif wire_type == 1:  # 64-bit
+            if pos + 8 > n:
+                break
+            pos += 8
+        elif wire_type == 2:  # length-delimited
+            len_res = _read_pb_varint(buf, pos)
+            if len_res is None:
+                break
+            ln, pos = len_res
+            if ln < 0 or pos + ln > n:
+                break
+            chunk = buf[pos:pos + ln]
+            pos += ln
+            if not chunk:
+                continue
+            text_val = html.unescape(chunk.decode("utf-8", errors="ignore")).strip()
+            if field_num == 1 and not out["md5"]:
+                cand = text_val.lower()
+                if _EMOJI_MD5_RE.match(cand):
+                    out["md5"] = cand
+            elif field_num == 2 and not out["cdnurl"]:
+                if text_val.lower().startswith(("http://", "https://")):
+                    out["cdnurl"] = text_val
+            elif field_num == 5 and not out["encrypt_url"]:
+                if text_val.lower().startswith(("http://", "https://")):
+                    out["encrypt_url"] = text_val
+            elif field_num == 6 and not out["aeskey"]:
+                if re.fullmatch(r"[0-9a-f]{16,64}", text_val, re.I):
+                    out["aeskey"] = text_val.lower()
+            elif field_num == 8 and not out["thumb_encrypt_url"]:
+                if text_val.lower().startswith(("http://", "https://")):
+                    out["thumb_encrypt_url"] = text_val
+            elif field_num == 9 and not out["thumb_aeskey"]:
+                if re.fullmatch(r"[0-9a-f]{16,64}", text_val, re.I):
+                    out["thumb_aeskey"] = text_val.lower()
+        elif wire_type == 5:  # 32-bit
+            if pos + 4 > n:
+                break
+            pos += 4
+        else:
+            # wire_type 3/4 (deprecated group) 或非法值：立即安全停止，保留已解出的有效字段
+            break
+    return out
+
+
+def is_appmsg_type8_emoji(raw) -> bool:
+    """判断报文顶层是否为 AppMsg type=8 大表情卡片（不受 <refermsg> 嵌套干扰）。"""
+    text = _normalize_xml(raw)
+    if not text or "<appmsg" not in text.lower():
+        return False
+    # 剥离 <refermsg> 块，防止外层 type=57（引用一条 type=8 表情）被误判为顶层 type=8
+    outer = _REFERMSG_STRIP_RE.sub("", text)
+    fields = _fields_by_et(outer)
+    if not fields:
+        fields = _fields_by_regex(outer)
+    elif not fields.get("type"):
+        rg = _fields_by_regex(outer)
+        if rg.get("type"):
+            fields["type"] = rg["type"]
+    return _as_int(fields.get("type"), 0) == 8
+
+
+def parse_emoji_attrs(raw, trace_id=""):
     """提取表情包 XML 里的 ``md5`` / ``cdnurl`` / ``thumburl``（纯函数，不联网）。
 
-    微信 4.x 的属性可能带空格、HTML 实体或大小写差异；只接受合法 32 位
-    hex md5 和 http(s) URL，避免把坏值带进本地文件路径或下载器。
+    兼容两种形态：
+      1. 传统 local_type=47：<emoji md5="..." cdnurl="..." thumburl="..."/>
+      2. AppMsg type=8：<emoticonmd5> / <attachid> / <emojiinfo> Protobuf (field 1/2)
     """
-    text = html.unescape(_normalize_xml(raw))
+    _t0 = time.time()
+    norm = _normalize_xml(raw)
     out = {"md5": "", "cdnurl": "", "thumburl": ""}
-    if not text:
+    if not norm:
+        _mlog("DEBUG", "表情 XML 为空", trace_id=trace_id, event="media.parse_err",
+              fn="parse_emoji_attrs", xmlLen=0, errType="Empty", errMsg="empty xml",
+              costMs=round((time.time() - _t0) * 1000.0, 1))
         return out
+    # 剥离外层 <refermsg>，避免引用消息（type=57）的外层调用把被引用表情当成当前消息本身
+    outer = _REFERMSG_STRIP_RE.sub("", norm)
+    text = html.unescape(outer)
+
+    # 1) 传统 <emoji .../> 属性提取
     for name in ("md5", "cdnurl", "thumburl"):
         m = re.search(r"\b%s\s*=\s*[\"']([^\"']+)[\"']" % name, text, re.I)
         if m:
@@ -1776,6 +1998,56 @@ def parse_emoji_attrs(raw):
         value = out[name]
         if not value.lower().startswith(("http://", "https://")):
             out[name] = ""
+
+    # 2) AppMsg type=8 / <appattach> 扩展字段提取
+    if not out["md5"]:
+        m_em = _EMOTICON_MD5_TAG_RE.search(outer)
+        if m_em:
+            cand = _clean_fragment(m_em.group(1)).lower()
+            if _EMOJI_MD5_RE.match(cand):
+                out["md5"] = cand
+
+    pb = None
+    if not out["md5"] or not out["cdnurl"]:
+        m_info = _EMOJIINFO_TAG_RE.search(outer)
+        if m_info:
+            try:
+                pb = parse_emojiinfo_pb(m_info.group(1))
+            except Exception as exc:  # noqa: BLE001
+                pb = None
+                _mlog("DEBUG", "表情 protobuf 解析回退", trace_id=trace_id,
+                      event="media.parse_err", fn="parse_emoji_attrs",
+                      xmlLen=len(norm), errType=type(exc).__name__, errMsg=str(exc)[:160],
+                      costMs=round((time.time() - _t0) * 1000.0, 1))
+            if not out["md5"] and pb.get("md5"):
+                out["md5"] = pb["md5"]
+            if not out["cdnurl"] and pb.get("cdnurl"):
+                out["cdnurl"] = pb["cdnurl"]
+
+    if not out["md5"]:
+        m_att = _ATTACHID_MD5_RE.search(outer)
+        if m_att:
+            cand = m_att.group(1).strip().lower()
+            if _EMOJI_MD5_RE.match(cand):
+                out["md5"] = cand
+
+    # 仅在 <cdnthumburl> 确为明文 http(s) URL 时才回退，自动过滤 305f0201... 十六进制 fileid
+    if not out["thumburl"]:
+        m_th = _CDNTHUMBURL_TAG_RE.search(outer)
+        if m_th:
+            cand = html.unescape(_clean_fragment(m_th.group(1))).strip()
+            if cand.lower().startswith(("http://", "https://")):
+                out["thumburl"] = cand
+
+    if not (out["md5"] or out["cdnurl"] or out["thumburl"]):
+        _mlog("DEBUG", "表情 XML 未解析出有效字段", trace_id=trace_id, event="media.parse_err",
+              fn="parse_emoji_attrs", xmlLen=len(norm), errType="NoFields",
+              errMsg="md5/cdnurl/thumburl all empty",
+              costMs=round((time.time() - _t0) * 1000.0, 1))
+    else:
+        _mlog("DEBUG", "表情属性解析完成", trace_id=trace_id, event="media.parse",
+              fn="parse_emoji_attrs", xmlLen=len(norm),
+              costMs=round((time.time() - _t0) * 1000.0, 1))
     return out
 
 
@@ -2071,7 +2343,7 @@ def transcribe_local_voice(
     return None, note or "本机听写无结果"
 
 
-def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None):
+def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None, trace_id=""):
     """可插拔语音转文字（支持云端 OpenAI 兼容 STT，或 endpoint=local 走本机离线 faster-whisper）。
 
     返回 `(识别文本, "ok")` 或 `(None, 错误原因)`。任何未启用 / 没文件都会
@@ -2083,26 +2355,44 @@ def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None):
     返回值支持 `(status, body)`、bytes/str、dict，或带 `.status_code` /
     `.json()` / `.read()` 的 requests 风格对象。
     """
+    _t0 = time.time()
     cfg = cfg if isinstance(cfg, dict) else {}
     path = _as_text(audio_path).strip()
     endpoint = _pick_cfg(cfg, ("语音接口", "语音接口地址", "stt_url", "stt_endpoint", "api_base"))
     enabled = _cfg_truthy(cfg.get("语音转文字"))
+    model = _pick_cfg(cfg, ("语音模型", "model"), "whisper-1")
+    engine = "local" if str(endpoint or "").strip().lower() in _LOCAL_VOICE_ENDPOINTS else "http"
+
+    def _asr_done(ok, *, text_len=0, bytes_len=0, err=""):
+        _mlog("INFO" if ok else "WARN", "语音转写完成" if ok else "语音转写失败",
+              trace_id=trace_id, event="media.asr", engine=engine, model=model,
+              bytes=bytes_len, textLen=text_len, ok=bool(ok), err=err,
+              costMs=round((time.time() - _t0) * 1000.0, 1))
+
     if not enabled or not endpoint or not path:
+        _asr_done(False, err="未启用或无文件")
         return None, "未启用或无文件"
     try:
         if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+            _asr_done(False, err="未启用或无文件")
             return None, "未启用或无文件"
     except OSError:
+        _asr_done(False, err="未启用或无文件")
         return None, "未启用或无文件"
 
     if endpoint.strip().lower() in _LOCAL_VOICE_ENDPOINTS:
         fn = local_fn if callable(local_fn) else transcribe_local_voice
         try:
-            return fn(path)
+            text, status = fn(path)
+            _asr_done(bool(text), text_len=len(str(text or "")), bytes_len=os.path.getsize(path),
+                      err="" if text else str(status or ""))
+            return text, status
         except Exception as exc:
+            _asr_done(False, err="本机听写异常: %s" % exc)
             return None, "本机听写异常: %s" % exc
 
     temp_path = None
+    _audio_bytes = 0
     try:
         ext = os.path.splitext(path)[1].lower()
         send_path = path
@@ -2110,6 +2400,7 @@ def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None):
         if ext not in _VOICE_EXTS or not mime:
             temp_path = _convert_to_wav(path)
             if not temp_path:
+                _asr_done(False, err="不支持的音频格式")
                 return None, "不支持的音频格式"
             send_path = temp_path
             ext = ".wav"
@@ -2121,14 +2412,17 @@ def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None):
             with open(send_path, "rb") as f:
                 audio = f.read()
         except OSError as exc:
+            _asr_done(False, err="读取音频失败: %s" % exc)
             return None, "读取音频失败: %s" % exc
         if not audio:
+            _asr_done(False, err="音频文件为空")
             return None, "音频文件为空"
+        _audio_bytes = len(audio)
 
         url = _audio_endpoint(endpoint)
         if not url:
+            _asr_done(False, bytes_len=_audio_bytes, err="语音接口未配置")
             return None, "语音接口未配置"
-        model = _pick_cfg(cfg, ("语音模型", "model"), "whisper-1")
         language = _pick_cfg(cfg, ("语音语言", "language"), "")
         fields = {"model": model, "response_format": "json"}
         if language:
@@ -2149,13 +2443,17 @@ def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None):
         try:
             resp = _invoke_http_post(http_post, url, body, headers, _STT_TIMEOUT)
         except Exception as exc:
+            _asr_done(False, bytes_len=_audio_bytes, err="请求失败: %s" % exc)
             return None, "请求失败: %s" % exc
 
         text, reason = _parse_stt_response(resp)
         if text:
+            _asr_done(True, text_len=len(str(text)), bytes_len=_audio_bytes)
             return text, "ok"
+        _asr_done(False, bytes_len=_audio_bytes, err=reason or "识别结果为空")
         return None, reason or "识别结果为空"
     except Exception as exc:
+        _asr_done(False, bytes_len=_audio_bytes, err="语音转写失败: %s" % exc)
         return None, "语音转写失败: %s" % exc
     finally:
         if temp_path:
@@ -2187,6 +2485,17 @@ def _validate_image_path(path):
 
 ANIMATED_GIF_MAX_BYTES = 10 * 1024 * 1024
 STICKER_GIF_CACHE_LIMIT = 400
+
+VIDEO_EXTS = frozenset({".mp4", ".mov", ".webm", ".mkv", ".m4v"})
+MAX_OUTBOUND_VIDEO_BYTES = 100 * 1024 * 1024
+
+
+def is_video_path(path) -> bool:
+    """判断路径字符串扩展名是否属于可直发的视频格式（大小写不敏感）。"""
+    p = _as_text(path).strip()
+    if not p:
+        return False
+    return os.path.splitext(p)[1].lower() in VIDEO_EXTS
 
 
 def is_animated_gif(path, max_bytes=None):
@@ -2548,7 +2857,7 @@ def convert_to_wechat_sticker_gif(
         return None, None
 
 
-def prepare_image_for_paste(path, as_sticker=False, dual_frame=True, cache_dir=None):
+def prepare_image_for_paste(path, as_sticker=False, dual_frame=True, cache_dir=None, trace_id=""):
     """发图前预处理：保留可直发动画 GIF，按需将表情包转标准 GIF，易白板静态图转 RGB PNG。
 
     返回 `(要发送的路径, 需要清理的临时文件或 None)`。
@@ -2559,25 +2868,64 @@ def prepare_image_for_paste(path, as_sticker=False, dual_frame=True, cache_dir=N
     - 多帧动画 WebP：自动转为动画 GIF 走原生动图直发；
     - 其它静态图 / 超限图：转 RGB PNG 防止粘贴位图变白板。
     """
+    _t0 = time.time()
+    _src_fmt = os.path.splitext(str(path or ""))[1].lower().lstrip(".") or "unknown"
+
+    def _paste_log(ok, out_path="", err="", *, src_fmt=None, dst_fmt=None, bytes_len=0):
+        _cost = round((time.time() - _t0) * 1000.0, 1)
+        _lvl = "DEBUG" if (ok and _cost <= 2000.0 and not err) else "WARN"
+        _mlog(_lvl, "发图预处理完成" if ok else "发图预处理失败",
+              trace_id=trace_id, event="media.paste_prep",
+              srcFmt=src_fmt or _src_fmt,
+              dstFmt=dst_fmt if dst_fmt is not None else (
+                  os.path.splitext(str(out_path or ""))[1].lower().lstrip(".") or "unknown"),
+              bytes=bytes_len, costMs=_cost, err=err)
+
+    if is_video_path(path):
+        p = _as_text(path).strip()
+        try:
+            if not p or not os.path.exists(p) or not os.path.isfile(p):
+                _paste_log(False, err="视频文件不存在")
+                return None, None
+            size = os.path.getsize(p)
+            if size <= 0 or size > MAX_OUTBOUND_VIDEO_BYTES:
+                _paste_log(False, err="视频过大或为空", bytes_len=size)
+                return None, None
+            _paste_log(True, p, bytes_len=size, dst_fmt="video")
+            return os.path.abspath(p), None
+        except OSError as exc:
+            _paste_log(False, err=str(exc)[:160])
+            return None, None
+
     ok, p, _why = _validate_image_path(path)
     if not ok:
+        _paste_log(False, err=_why)
         return None, None
     if as_sticker:
         gif_p, gif_tmp = convert_to_wechat_sticker_gif(
             p, cache_dir=cache_dir, dual_frame=dual_frame,
         )
         if gif_p:
+            try:
+                _paste_log(True, gif_p, bytes_len=os.path.getsize(gif_p), dst_fmt="gif")
+            except Exception:
+                _paste_log(True, gif_p, dst_fmt="gif")
             return gif_p, gif_tmp
     elif is_animated_webp(p):
         gif_p, gif_tmp = convert_to_wechat_sticker_gif(
             p, cache_dir=cache_dir, dual_frame=dual_frame,
         )
         if gif_p:
+            try:
+                _paste_log(True, gif_p, bytes_len=os.path.getsize(gif_p), dst_fmt="gif")
+            except Exception:
+                _paste_log(True, gif_p, dst_fmt="gif")
             return gif_p, gif_tmp
     try:
         from PIL import Image
     except Exception:
         # 没有 Pillow 时至少别挡住发图；调用方按原图处理
+        _paste_log(True, p, err="", src_fmt=_src_fmt)
         return p, None
 
     tmp = None
@@ -2598,15 +2946,24 @@ def prepare_image_for_paste(path, as_sticker=False, dual_frame=True, cache_dir=N
                     file_size = 0
                 if 0 < file_size <= int(ANIMATED_GIF_MAX_BYTES):
                     if os.path.splitext(p)[1].lower() == ".gif":
+                        try:
+                            _paste_log(True, p, bytes_len=os.path.getsize(p), dst_fmt="gif")
+                        except Exception:
+                            _paste_log(True, p, dst_fmt="gif")
                         return p, None
                     fd, tmp = tempfile.mkstemp(suffix=".gif", prefix="wxbridge_anim_")
                     os.close(fd)
                     shutil.copyfile(p, tmp)
                     if os.path.getsize(tmp) <= 0:
                         raise OSError("临时 GIF 是空文件")
+                    _paste_log(True, tmp, bytes_len=os.path.getsize(tmp), dst_fmt="gif")
                     return tmp, tmp
 
             if fmt in ("PNG", "JPEG") and mode == "RGB" and not animated:
+                try:
+                    _paste_log(True, p, bytes_len=os.path.getsize(p), dst_fmt=fmt.lower())
+                except Exception:
+                    _paste_log(True, p, dst_fmt=fmt.lower())
                 return p, None
 
             if animated:
@@ -2651,14 +3008,20 @@ def prepare_image_for_paste(path, as_sticker=False, dual_frame=True, cache_dir=N
             out.save(tmp, format="PNG")
             if os.path.getsize(tmp) <= 0:
                 raise OSError("临时 PNG 是空文件")
+            _paste_log(True, tmp, bytes_len=os.path.getsize(tmp), dst_fmt="png")
             return tmp, tmp
-    except Exception:
+    except Exception as exc:
         if tmp:
             try:
                 os.unlink(tmp)
             except Exception:
                 pass
         # 预处理失败按原图发，保持和旧桥接一致的降级行为
+        try:
+            _paste_log(False, p, err=str(exc)[:160], dst_fmt=_src_fmt,
+                       bytes_len=os.path.getsize(p) if os.path.exists(p) else 0)
+        except Exception:
+            pass
         return p, None
 
 
@@ -2818,10 +3181,14 @@ _STICKER_ALLOWED_EXACT = frozenset({
     "servicewechat.com",
 })
 _STICKER_ALLOWED_SUFFIXES = (
-    ".qpic.cn", ".qq.com", ".weixin.qq.com", ".wechat.com",
+    # 显式列出 .tc.qq.com，覆盖 vweixinf/wxapp/vweixinthumb 等表情 CDN 节点；
+    # 避免后续收紧 .qq.com 泛域名时误伤。
+    ".qpic.cn", ".qq.com", ".tc.qq.com", ".weixin.qq.com", ".wechat.com",
     ".gtimg.cn", ".gtimg.com", ".weixinbridge.com", ".wxqcloud.com",
     ".servicewechat.com",
 )
+
+STICKER_MAX_BYTES = 15 * 1024 * 1024
 
 
 def is_allowed_sticker_url(raw_url):
@@ -2877,15 +3244,24 @@ class _PolicyRedirectHandler(urllib.request.HTTPRedirectHandler):
 _StickerRedirectHandler = _PolicyRedirectHandler
 
 
-def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=15 * 1024 * 1024,
-                        opener=None):
+def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=STICKER_MAX_BYTES,
+                        opener=None, trace_id=""):
     """安全下载表情包字节，返回 ``(data, reason)``。
 
     只允许白名单主机；重定向逐跳校验；限制大小并校验图片魔数。
     失败 reason 只给简短原因，绝不回显完整 URL。
     """
+    _t0 = time.time()
+    _http_status = 0
+
+    def _fetch_log(level, msg, **fields):
+        _mlog(level, msg, trace_id=trace_id, event="media.fetch", kind="sticker",
+              source="sticker", attempt=1, httpStatus=_http_status,
+              costMs=round((time.time() - _t0) * 1000.0, 1), **fields)
+
     u = html.unescape(str(raw_url or "")).strip()
     if not is_allowed_sticker_url(u):
+        _fetch_log("WARN", "表情包下载失败：URL 不在白名单", bytes=0, err="url_not_allowed")
         return None, "URL 不在微信/腾讯 CDN 白名单"
     try:
         req = urllib.request.Request(
@@ -2902,19 +3278,34 @@ def fetch_sticker_bytes(raw_url, timeout=30.0, max_bytes=15 * 1024 * 1024,
             response = urllib.request.build_opener(
                 _StickerRedirectHandler()).open(req, timeout=float(timeout))
         with response as resp:
+            try:
+                _http_status = int(getattr(resp, "status", 0) or getattr(resp, "code", 0) or 0)
+            except Exception:
+                _http_status = 0
             data = resp.read(int(max_bytes) + 1)
         if not data:
+            _fetch_log("WARN", "表情包下载失败：空响应", bytes=0, err="empty_response")
             return None, "空响应"
         if len(data) > int(max_bytes):
+            _fetch_log("WARN", "表情包下载失败：超过大小上限", bytes=len(data), err="too_large")
             return None, "超过大小上限"
         if not _detect_image_ext(data):
+            _fetch_log("WARN", "表情包下载失败：不是可识别图片", bytes=len(data), err="bad_magic")
             return None, "不是可识别图片"
+        _fetch_log("DEBUG", "表情包下载成功", bytes=len(data))
         return data, ""
     except urllib.error.HTTPError as exc:
+        _http_status = int(getattr(exc, "code", 0) or 0)
+        _fetch_log("WARN", "表情包下载失败：HTTP 错误", bytes=0,
+                   err="HTTP %s" % (getattr(exc, "code", "") or "错误"))
         return None, "HTTP %s" % (getattr(exc, "code", "") or "错误")
-    except urllib.error.URLError:
+    except urllib.error.URLError as exc:
+        _fetch_log("WARN", "表情包下载失败：网络不可达", bytes=0,
+                   errType=type(exc).__name__, err=str(getattr(exc, "reason", exc))[:160])
         return None, "网络不可达"
-    except Exception:
+    except Exception as exc:
+        _fetch_log("WARN", "表情包下载失败：下载异常", bytes=0,
+                   errType=type(exc).__name__, err=str(exc)[:160])
         return None, "下载异常"
 
 
@@ -2932,10 +3323,20 @@ def _detect_image_ext(data: bytes) -> str:
     return ""
 
 
-def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024, opener=None):
+def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024, opener=None, trace_id=""):
     """安全下载视频号封面图到 save_dir：仅允许微信/腾讯图片 CDN，校验图片魔数，失败返回 None。"""
+    _t0 = time.time()
+    _http_status = 0
+
+    def _thumb_log(level, msg, **fields):
+        _mlog(level, msg, trace_id=trace_id, event="media.fetch", kind="thumb",
+              source="thumb", attempt=1, httpStatus=_http_status,
+              costMs=round((time.time() - _t0) * 1000.0, 1), **fields)
+
     u = html.unescape(str(url or "")).strip()
     if not _is_allowed_thumb_url(u) or not save_dir:
+        _thumb_log("WARN", "封面图下载失败：URL 不在白名单或目录为空", bytes=0,
+                   err="url_not_allowed_or_no_dir")
         return None
     try:
         os.makedirs(save_dir, exist_ok=True)
@@ -2952,11 +3353,20 @@ def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024, 
             response = urllib.request.build_opener(
                 _PolicyRedirectHandler(_is_allowed_thumb_url)).open(req, timeout=float(timeout))
         with response as resp:
+            try:
+                _http_status = int(getattr(resp, "status", 0) or getattr(resp, "code", 0) or 0)
+            except Exception:
+                _http_status = 0
             data = resp.read(int(max_bytes) + 1)
-        if not data or len(data) > int(max_bytes):
+        if not data:
+            _thumb_log("WARN", "封面图下载失败：空响应", bytes=0, err="empty_response")
+            return None
+        if len(data) > int(max_bytes):
+            _thumb_log("WARN", "封面图下载失败：超过大小上限", bytes=len(data), err="too_large")
             return None
         ext = _detect_image_ext(data)
         if not ext:
+            _thumb_log("WARN", "封面图下载失败：不是可识别图片", bytes=len(data), err="bad_magic")
             return None
         digest = hashlib.sha256(u.encode("utf-8", "ignore")).hexdigest()[:16]
         out = os.path.join(save_dir, f"finder_{digest}{ext}")
@@ -2972,8 +3382,16 @@ def download_media_thumb(url, save_dir, timeout=8.0, max_bytes=3 * 1024 * 1024, 
             except OSError:
                 pass
             raise
+        _thumb_log("DEBUG", "封面图下载成功", bytes=len(data))
         return out
-    except Exception:
+    except urllib.error.HTTPError as exc:
+        _http_status = int(getattr(exc, "code", 0) or 0)
+        _thumb_log("WARN", "封面图下载失败：HTTP 错误", bytes=0,
+                   err="HTTP %s" % (getattr(exc, "code", "") or "错误"))
+        return None
+    except Exception as exc:
+        _thumb_log("WARN", "封面图下载异常", bytes=0,
+                   errType=type(exc).__name__, err=str(exc)[:160])
         return None
 
 
@@ -3247,15 +3665,27 @@ def analyze_local_video(
     max_asr_seconds=180,
     enable_asr=True,
     runner=None,
+    trace_id="",
 ) -> dict:
     """对本地微信视频执行「抽帧拼图 + 本机听写」，失败优雅降级，永不抛异常。"""
+    _t0 = time.time()
+    _src_fmt = os.path.splitext(str(video_path or ""))[1].lower().lstrip(".") or "unknown"
+
+    def _video_log(level, msg, *, frames=0, bytes_len=0, err="", **fields):
+        _mlog(level, msg, trace_id=trace_id, event="media.video",
+              srcFmt=_src_fmt, frames=frames, bytes=bytes_len,
+              costMs=round((time.time() - _t0) * 1000.0, 1), err=err, **fields)
+
     if not video_path or not os.path.isfile(video_path):
+        _video_log("WARN", "本地视频分析失败：文件不存在", err="file_missing")
         return {"ok": False, "duration_sec": 0.0, "sheet_path": None, "transcript": "", "note": "视频文件不存在"}
     try:
         size = os.path.getsize(video_path)
     except OSError:
         size = 0
     if size <= 0 or size > int(max_file_bytes):
+        _video_log("WARN", "本地视频分析失败：视频过大或为空", bytes_len=size,
+                   err="size_invalid")
         return {"ok": False, "duration_sec": 0.0, "sheet_path": None, "transcript": "", "note": "视频过大或为空"}
 
     ff = _ffmpeg_exe(ffmpeg_bin) or "ffmpeg"
@@ -3289,13 +3719,23 @@ def analyze_local_video(
     elif enable_asr and dur > float(max_asr_seconds) + 30.0:
         asr_note = "视频较长，跳过自动听写"
 
-    return {
+    result = {
         "ok": bool(sheet or transcript),
         "duration_sec": round(dur, 1),
         "sheet_path": sheet,
         "transcript": transcript,
         "note": asr_note,
     }
+    _cost = round((time.time() - _t0) * 1000.0, 1)
+    if result["ok"] and _cost <= 2000.0 and not asr_note:
+        _video_log("DEBUG", "本地视频分析完成", frames=(1 if sheet else 0),
+                   bytes_len=size, durationSec=result["duration_sec"])
+    else:
+        _video_log("WARN", "本地视频分析降级完成" if result["ok"] else "本地视频分析失败",
+                   frames=(1 if sheet else 0), bytes_len=size,
+                   err="" if result["ok"] else (asr_note or "no_sheet_or_transcript"),
+                   note=asr_note, durationSec=result["duration_sec"])
+    return result
 
 
 _SENT_IMAGE_MSG_TYPES = frozenset({"图片", "动画表情"})
@@ -3317,3 +3757,43 @@ def is_sent_image_message(msg) -> bool:
         if _RE_APPMSG_TYPE8.search(raw):
             return True
     return False
+
+
+_SENT_VIDEO_MSG_TYPES = frozenset({"视频", "文件/链接/卡片"})
+_RE_APPMSG_TYPE6 = re.compile(r"<type>\s*6\s*</type>", re.I)
+
+
+def is_sent_video_message(msg) -> bool:
+    """判断微信消息行是否为已发出的视频或大视频文件卡片。
+
+    - ``type == "视频"`` 直接认；
+    - ``local_type == 43``（微信 4.2 普通视频落库类型）直接认；
+    - ``type == "文件/链接/卡片"`` 时仅在内容里出现视频后缀、appmsg
+      ``<type>6</type>`` 或 ``<videomsg`` 时认，避免把普通网页链接卡片误判成视频。
+    """
+    if not isinstance(msg, dict):
+        return False
+    mtype = str(msg.get("type") or "").strip()
+    if mtype == "视频":
+        return True
+    try:
+        local_type = int(msg.get("local_type") or 0)
+    except (TypeError, ValueError):
+        local_type = 0
+    if local_type == 43:
+        return True
+    if mtype in _SENT_VIDEO_MSG_TYPES:
+        raw = str(msg.get("content") or "")
+        low = raw.lower()
+        if any(ext in low for ext in VIDEO_EXTS):
+            return True
+        if _RE_APPMSG_TYPE6.search(raw):
+            return True
+        if "<videomsg" in low:
+            return True
+    return False
+
+
+def is_sent_media_message(msg) -> bool:
+    """判断消息行是否为已发出的图片、表情包或视频。"""
+    return is_sent_image_message(msg) or is_sent_video_message(msg)

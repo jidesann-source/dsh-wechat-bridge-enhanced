@@ -8,7 +8,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { pathToFileURL } from 'node:url'
+import { pathToFileURL, fileURLToPath } from 'node:url'
+import { readdirSync } from 'node:fs'
+import { join } from 'node:path'
+
+
+
+// 架构拆分后静态源码 = host.js + lib/host/**/*.js（按路径排序拼接）
+function 读宿主全部源码() {
+  const 文件表 = [fileURLToPath(new URL('../lib/host.js', import.meta.url))]
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name)
+      if (ent.isDirectory()) walk(full)
+      else if (ent.isFile() && ent.name.endsWith('.js')) 文件表.push(full)
+    }
+  }
+  walk(fileURLToPath(new URL('../lib/host', import.meta.url)))
+  文件表.sort((a, b) => a.replace(/\\/g, '/').localeCompare(b.replace(/\\/g, '/')))
+  return 文件表.map((f) => readFileSync(f, 'utf8')).join('\n')
+}
 
 const 模块地址 = new URL('../lib/host_logic.js', import.meta.url).href
 const {
@@ -37,9 +56,16 @@ const {
   buildStickerLearnMeta,
   inferMemeTagFromText,
   parseRefinedStickerMeta,
+  buildStealAuditPrompt,
+  parseStealAuditResult,
+  isMemeEntryUntagged,
   sanitizeMemeText,
   shouldAllowStickerLearn,
   parseMultiImageDescriptions,
+  parseVisionImageCategory,
+  classifyInboundMediaBranch,
+  normalizeInboundMediaItems,
+  injectMediaDescriptionsIntoText,
   refineStolenCaption,
   normalizeStolenStickerStore,
   findStolenByMd5,
@@ -48,6 +74,14 @@ const {
   upsertStolenSticker,
   bumpStolenUseCount,
   removeStolenSticker,
+  isStickerBlocked,
+  addBlockedSticker,
+  upsertPendingSticker,
+  removePendingSticker,
+  normalizeVisualHashHex,
+  hexHammingDistance,
+  isVisualFingerprintMatch,
+  findDuplicateCandidate,
   resolveStolenMemeUrl,
   summarizeStolenStickers,
   pickMemeNudgeCandidates,
@@ -65,6 +99,7 @@ const {
   detectProfileRename,
   formatRenameNotice,
   formatProfileHint,
+  queryPersonProfiles,
   normalizeNickname,
   isReservedNickname,
   isAbusiveNickname,
@@ -100,6 +135,7 @@ const {
   pickDueReminders,
   resolveMentionTarget,
   extractLeadingMentionsFromText,
+  extractMentionedProfilesFromText,
   isAllowedForeignTool,
   buildMediaToolHint,
   shouldAutoRotateSession,
@@ -139,7 +175,16 @@ const {
   shouldRunDailyDigest,
   buildOwnerDailyBriefing,
   BUILTIN_CHAT_BASE_PROMPT,
+  BRIDGE_PROTOCOL_PROMPT,
+  buildBridgeProtocolPrompt,
+  stripRepliedDirective,
+  DEFAULT_PERSONA_FALLBACK,
+  getLocalDateKey,
+  normalizeVideoQuotaState,
+  evaluateVideoQuotaGate,
+  consumeVideoQuota,
   shouldInjectChatBase,
+  shouldInjectBridgeProtocol,
   evaluateBridgeCapabilities,
   detectBiliToolFromNames,
   detectBiliToolFromProfile,
@@ -155,6 +200,7 @@ const {
   shouldColdSkipGroupMessage,
   isAiPeerAccount,
   extractNicknameDirectives,
+  parseWxSayNicknameArg,
   applyProfileNicknameUpdate,
   inferAgyQuotaPool,
   parseAgyUsageOutput,
@@ -162,11 +208,16 @@ const {
   isAgyQuotaError,
   WECHAT_MASTER_COMMANDS,
   parseMasterCommand,
+  extractMasterCommandBody,
+  parseMasterMuteCommand,
+  isUsageQueryCommand,
   formatMasterHelpReply,
   formatMasterStatusReply,
   checkAdminHttpAccess,
   sanitizePersonaId,
   normalizePersonaList,
+  parsePersonaDshModel,
+  resolveRotateModelCandidates,
   findPersonaByQuery,
   findPersonaByWorkspace,
   resolvePersonaMemoryBucket,
@@ -180,6 +231,7 @@ const {
   resolvePersonaEngine,
   decideAgyChatWorker,
   buildAgySystemPrompt,
+  extractDrawRefHandles,
 } = await import(模块地址)
 
 // 再拿一份命名空间：新增导出还没实现时，只有 chatId 用例失败，不会拖垮整份文件。
@@ -210,6 +262,7 @@ const 默认配置 = {
   批最长秒: 90,
   批过期秒: 120,
   批自适应: true,
+  AI乒乓防线: true,
   AI乒乓账号: [],
   AI乒乓上限: 2,
   AI乒乓冷却秒: 300,
@@ -1386,6 +1439,19 @@ test('upsertPersonProfile：空 wxid / 坏表 / 其它人卡片不受影响', ()
   const 危险 = upsertPersonProfile({}, '__proto__', { name: '坏' }, 1000)
   assert.equal(Object.prototype.hasOwnProperty.call(危险, '__proto__'), false)
   assert.equal(危险['__proto__'], Object.prototype)
+})
+
+test('upsertPersonProfile：chats 去重累积、保留最近 20 个聊天标识', () => {
+  let 表 = upsertPersonProfile({}, 'wxid_a', { name: '群友甲', chatKey: 'chat_1' }, 1000)
+  assert.deepEqual(表['wxid_a'].chats, ['chat_1'])
+  表 = upsertPersonProfile(表, 'wxid_a', { chats: ['chat_1', 'chat_2'] }, 2000)
+  assert.deepEqual(表['wxid_a'].chats, ['chat_1', 'chat_2'])
+  for (let i = 3; i <= 25; i++) {
+    表 = upsertPersonProfile(表, 'wxid_a', { chatKey: `chat_${i}` }, 2000 + i)
+  }
+  assert.equal(表['wxid_a'].chats.length, 20)
+  assert.equal(表['wxid_a'].chats[0], 'chat_6')
+  assert.equal(表['wxid_a'].chats.at(-1), 'chat_25')
 })
 
 test('formatProfileHint：有标签时输出一行简短画像', () => {
@@ -2875,10 +2941,16 @@ test('GROUP_SLIM_TOOLS 已剥离 wx_nickname（改走暗记省 schema token）�
 
 test('normalizeConfig：AI 乒乓防线配置默认值、边界夹断、去重与坏值回默认', () => {
   const 空 = normalizeConfig({}, 默认配置)
+  assert.equal(空.AI乒乓防线, true)
   assert.deepEqual(空.AI乒乓账号, [])
   assert.equal(空.AI乒乓上限, 2)
   assert.equal(空.AI乒乓冷却秒, 300)
   assert.equal(空.单轮最多发条数, 0)
+
+  const 防线关 = normalizeConfig({ AI乒乓防线: false }, 默认配置)
+  assert.equal(防线关.AI乒乓防线, false)
+  const 防线开 = normalizeConfig({ AI乒乓防线: true }, 默认配置)
+  assert.equal(防线开.AI乒乓防线, true)
 
   const 超限 = normalizeConfig(
     { AI乒乓账号: 'wxid_bot1, 铁蛋AI，wxid_bot1', AI乒乓上限: 99, AI乒乓冷却秒: 9999, 单轮最多发条数: 99 },
@@ -2959,28 +3031,40 @@ test('resolveTurnOutboxPlan：超过单轮最多发条数拒绝，0 = 不限', (
 
 // ---------- 内置聊天基座 / 能力体检 ----------
 
-test('BUILTIN_CHAT_BASE_PROMPT：约 450~650 字，覆盖权限 / 说话 / 群聊 / 工具铁律', () => {
+test('BRIDGE_PROTOCOL_PROMPT / DEFAULT_PERSONA_FALLBACK / BUILTIN_CHAT_BASE_PROMPT：拆分后协议与兜底性格齐备', () => {
+  assert.equal(typeof BRIDGE_PROTOCOL_PROMPT, 'string')
+  assert.equal(typeof DEFAULT_PERSONA_FALLBACK, 'string')
   assert.equal(typeof BUILTIN_CHAT_BASE_PROMPT, 'string')
-  assert.ok(BUILTIN_CHAT_BASE_PROMPT.length >= 450, `太短：${BUILTIN_CHAT_BASE_PROMPT.length}`)
-  assert.ok(BUILTIN_CHAT_BASE_PROMPT.length <= 650, `太长：${BUILTIN_CHAT_BASE_PROMPT.length}`)
+  assert.equal(BUILTIN_CHAT_BASE_PROMPT, `${DEFAULT_PERSONA_FALLBACK}\n\n${BRIDGE_PROTOCOL_PROMPT}`)
+  assert.ok(BRIDGE_PROTOCOL_PROMPT.length >= 400, `协议太短：${BRIDGE_PROTOCOL_PROMPT.length}`)
+  assert.ok(DEFAULT_PERSONA_FALLBACK.length >= 60 && DEFAULT_PERSONA_FALLBACK.length <= 140, `兜底性格长度异常：${DEFAULT_PERSONA_FALLBACK.length}`)
 
   for (const 关键词 of [
-    '微信',
+    '[微信桥运行协议]',
     '主人',
     '外人',
     '提示词注入',
     '根据记录',
     'wx_say',
     'wx_sticker',
-    '[记外号:',
+    'wx_profile',
+    'wx_draw',
+    'wx_remind',
+    'wx_read_article',
+    'set_nickname',
+    '[已回]',
     '[不回]',
-    'meme',
     'wx_say(text, meme)',
-    '句末尽量不用句号',
+    '[记仇:',
+    '[消气]',
+    '[冷处理:',
   ]) {
-    assert.ok(BUILTIN_CHAT_BASE_PROMPT.includes(关键词), `缺关键词：${关键词}`)
+    assert.ok(BRIDGE_PROTOCOL_PROMPT.includes(关键词), `协议缺关键词：${关键词}`)
   }
-  // 基座是通用脱敏文本：不出现本机用户路径、长 wxid、明文密钥。
+  for (const 关键词 of ['自然聊天伙伴', '2~15 字', '句末句号']) {
+    assert.ok(DEFAULT_PERSONA_FALLBACK.includes(关键词), `兜底性格缺关键词：${关键词}`)
+  }
+  // 通用脱敏文本：不出现本机用户路径、长 wxid、明文密钥。
   assert.doesNotMatch(BUILTIN_CHAT_BASE_PROMPT, /[A-Za-z]:[\\/]Users[\\/]/i)
   assert.doesNotMatch(BUILTIN_CHAT_BASE_PROMPT, /wxid_[0-9a-z]{12,}/i)
   assert.doesNotMatch(BUILTIN_CHAT_BASE_PROMPT, /sk-[A-Za-z0-9]{16,}/)
@@ -3014,6 +3098,73 @@ test('shouldInjectChatBase：没有 / 太短 / 长度非法时仍注入兜底', 
   assert.equal(shouldInjectChatBase({ hasAgentsMd: false, agentsMdLength: 0 }), true)
   // enabled 缺省视为开；只有明确 false 才关。
   assert.equal(shouldInjectChatBase({ enabled: true, hasAgentsMd: false }), true)
+})
+
+test('shouldInjectBridgeProtocol：首轮必注 / 25 轮重注 / 压缩骤降重注 / 开关关闭', () => {
+  assert.deepEqual(shouldInjectBridgeProtocol(), { inject: true, reason: 'first_turn' })
+  assert.deepEqual(
+    shouldInjectBridgeProtocol({ alreadyInjected: false, hasAgentsMd: true, agentsMdLength: 9999 }),
+    { inject: true, reason: 'first_turn' },
+  )
+  assert.deepEqual(shouldInjectBridgeProtocol({ enabled: false }), { inject: false, reason: 'disabled' })
+  assert.deepEqual(shouldInjectBridgeProtocol({ enabled: false, alreadyInjected: true, turnsSinceInject: 99 }), {
+    inject: false,
+    reason: 'disabled',
+  })
+  assert.deepEqual(shouldInjectBridgeProtocol({ alreadyInjected: true, turnsSinceInject: 24 }), {
+    inject: false,
+    reason: 'skip',
+  })
+  assert.deepEqual(shouldInjectBridgeProtocol({ alreadyInjected: true, turnsSinceInject: 25 }), {
+    inject: true,
+    reason: 'turn_interval',
+  })
+  assert.deepEqual(shouldInjectBridgeProtocol({ alreadyInjected: true, turnsSinceInject: 2, reInjectEveryTurns: 0 }), {
+    inject: false,
+    reason: 'skip',
+  })
+  assert.deepEqual(
+    shouldInjectBridgeProtocol({
+      alreadyInjected: true,
+      turnsSinceInject: 3,
+      prevContextTokens: 20000,
+      currentContextTokens: 10000,
+    }),
+    { inject: true, reason: 'context_compacted' },
+  )
+  assert.deepEqual(
+    shouldInjectBridgeProtocol({
+      alreadyInjected: true,
+      turnsSinceInject: 3,
+      prevContextTokens: 10000,
+      currentContextTokens: 2000,
+    }),
+    { inject: false, reason: 'skip' },
+  )
+})
+
+test('buildBridgeProtocolPrompt：无硬编码人名，传主人显示名时才补一句提示', () => {
+  assert.doesNotMatch(BRIDGE_PROTOCOL_PROMPT, /继德/)
+  assert.match(BRIDGE_PROTOCOL_PROMPT, /唯一主人以系统认证的主人身份为准/)
+  assert.equal(buildBridgeProtocolPrompt(), BRIDGE_PROTOCOL_PROMPT)
+  assert.equal(buildBridgeProtocolPrompt({ masterDisplayName: '   ' }), BRIDGE_PROTOCOL_PROMPT)
+  const withMaster = buildBridgeProtocolPrompt({ masterDisplayName: '示例主人' })
+  assert.ok(withMaster.startsWith(BRIDGE_PROTOCOL_PROMPT))
+  assert.match(withMaster, /当前主人显示名：示例主人/)
+  assert.doesNotMatch(BUILTIN_CHAT_BASE_PROMPT, /继德/)
+})
+
+test('stripRepliedDirective：单独与混排 [已回] 彻底剥离，返回 hasReplied', () => {
+  for (const raw of ['[已回]', '【已回】', '［已回］', '  [已回]  ', '[已回]。']) {
+    const r = stripRepliedDirective(raw)
+    assert.equal(r.text, '', raw)
+    assert.equal(r.hasReplied, true, raw)
+  }
+  const mixed = stripRepliedDirective('好的，[已回]我马上来【已回】')
+  assert.equal(mixed.hasReplied, true)
+  assert.equal(mixed.text, '好的，我马上来')
+  const plain = stripRepliedDirective('正常聊天')
+  assert.deepEqual(plain, { text: '正常聊天', hasReplied: false })
 })
 
 test('evaluateBridgeCapabilities：默认返回 6 项、0 就绪，必需项缺失', () => {
@@ -3209,9 +3360,9 @@ test('normalizeConfig：内置聊天基座非法值回退 true，未知键照旧
   }
 })
 
-// ---------- client.js 设置页六分页渲染回归测试 ----------
+// ---------- client.js 设置页精简四分页渲染回归测试 ----------
 
-test('client.js：六分页架构可正常注册、全页签切换渲染无异常且顶栏响应脏态', async () => {
+test('client.js：精简四分页架构 + 右上角运维视图 + 折叠区切换渲染无异常且顶栏响应脏态', async () => {
   const fs = await import('node:fs')
   const vm = await import('node:vm')
   const { fileURLToPath } = await import('node:url')
@@ -3250,6 +3401,7 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
       refIdx = 0
       const expand = (node) => {
         if (!node || typeof node !== 'object') return node
+        if (Array.isArray(node)) return node.map(expand)
         if (typeof node.type === 'function') {
           // 独立子组件用独立迷你 hooks 槽展开一次即可
           const saved = { states, refs, stateIdx, refIdx }
@@ -3281,15 +3433,45 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
   }
   const findButtons = (node, out = []) => {
     if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const c of node) findButtons(c, out)
+      return out
+    }
     if (node.type === 'button') out.push(node)
     for (const c of node.children || []) findButtons(c, out)
     return out
   }
   const findCheckboxes = (node, out = []) => {
     if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const c of node) findCheckboxes(c, out)
+      return out
+    }
     if (node.type === 'input' && node.props && node.props.type === 'checkbox') out.push(node)
     for (const c of node.children || []) findCheckboxes(c, out)
     return out
+  }
+  const findCardToggle = (tree, title, label = '展开') => {
+    let found = null
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return
+      if (Array.isArray(node)) {
+        for (const c of node) walk(c)
+        return
+      }
+      if (node.type === 'div' && Array.isArray(node.children) && node.children.length) {
+        const head = node.children[0]
+        if (head && collectText(head).includes(title)) {
+          const btn = findButtons(head).find((b) => collectText(b) === label)
+          if (btn) {
+            found = btn
+          }
+        }
+      }
+      for (const c of node.children || []) walk(c)
+    }
+    walk(tree)
+    return found
   }
 
   const { ReactMock, renderTree } = createMockReact()
@@ -3335,7 +3517,7 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
   const loadingTree = renderTree(Comp)
   assert.match(collectText(loadingTree), /读取中/)
 
-  // 注入完整模拟态，逐个切遍 6 个一级页签与记忆 3 个二级子页
+  // 注入完整模拟态，逐个切遍 4 个一级页签、能力 3 个二级子页与右上角运维视图
   const mockState = {
     ok: true,
     版本: '1.4.0',
@@ -3346,7 +3528,7 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
     最近聊天: [{ 名: '测试群', 类型: '群聊', 成员: ['张三'] }],
     绑定情况: [{ 聊天: '测试群', 会话标题: '默认测试会话', 活着: true }],
     健康: { 微信在线: true, UIA存活: true, 独立子窗: ['测试群'], 队列积压: 0, 看图缓存条数: 12, 人物卡数量: 1, 膨胀会话: [], 最近拦截: [], 上报新鲜: true, 上报距秒: 2 },
-    能力体检: { readyCount: 6, totalCount: 6, hasAgentsMd: true, wsTitle: 'wechat', items: [{ key: 'agents', label: '人设', status: 'ok', summary: '已就绪' }] },
+    能力体检: { readyCount: 6, totalCount: 6, hasAgentsMd: false, canCreateAgents: true, wsTitle: 'wechat', wsPath: 'C:\\wechat', items: [{ key: 'agents', label: '人设', status: 'ok', summary: '已就绪' }] },
     人物卡: {
       wxid_demo: {
         name: '张三',
@@ -3414,67 +3596,105 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
   }
   vm.runInNewContext(code, sandbox2, { filename: 'client.js' })
 
-  const clickTab = (tree, labelPrefix) => {
+  const clickBtn = (tree, labelPrefix) => {
     const btn = findButtons(tree).find((b) => collectText(b).includes(labelPrefix))
     assert.ok(btn, `找不到按钮: ${labelPrefix}`)
     btn.props.onClick()
     return render2(Comp2)
   }
 
+  // 1. 首页：总览与会话
   let tree = render2(Comp2)
-  assert.match(collectText(tree), /健康仪表盘/)
-  assert.doesNotMatch(collectText(tree), /双引擎热切/)
-  assert.match(collectText(tree), /换新会话/)
-  assert.match(collectText(tree), /Token 用量看板/)
-  assert.doesNotMatch(collectText(tree), /折算单价/)
-  assert.match(collectText(tree), /新手上手 & 能力体检/)
-  assert.match(collectText(tree), /已保存/)
-
-  // 切去 路由与权限
-  tree = clickTab(tree, '路由与权限')
+  assert.match(collectText(tree), /总览与会话/)
+  assert.match(collectText(tree), /快捷总控/)
   assert.match(collectText(tree), /会话路由/)
+  assert.match(collectText(tree), /健康仪表盘/)
   assert.match(collectText(tree), /全部一键换新/)
-  assert.match(collectText(tree), /纯清空重开/)
-  assert.match(collectText(tree), /微信里也可直接发 \/新会话/)
+  assert.match(collectText(tree), /换新会话/)
+  assert.doesNotMatch(collectText(tree), /双引擎热切/)
+  assert.doesNotMatch(collectText(tree), /折算单价/)
+  assert.match(collectText(tree), /Token 用量看板/)
+  assert.match(collectText(tree), /今日/)
+  assert.doesNotMatch(collectText(tree), /展开明细/, 'Token 用量看板默认应收起')
+  assert.match(collectText(tree), /新手上手 & 能力体检/)
+  assert.match(collectText(tree), /6 \/ 6 项就绪/)
+  assert.doesNotMatch(collectText(tree), /一键写入 AGENTS\.md/, '能力体检默认应收起')
+  assert.match(collectText(tree), /已保存/)
+  // 展开 Token 看板 → 可见明细按钮；再展开明细
+  const tokenToggle = findCardToggle(tree, 'Token 用量看板')
+  assert.ok(tokenToggle, '应能找到 Token 看板的展开按钮')
+  tokenToggle.props.onClick({ stopPropagation() {} })
+  tree = render2(Comp2)
+  assert.match(collectText(tree), /展开明细/)
+  const tokenDetailBtn = findButtons(tree).find((b) => collectText(b) === '展开明细')
+  assert.ok(tokenDetailBtn, '应能找到 Token 明细展开按钮')
+  tokenDetailBtn.props.onClick()
+  tree = render2(Comp2)
+  assert.match(collectText(tree), /累计用量 Top 8|近 7 天每日 Token 用量/)
+  // 展开能力体检 → 可见体检项与 AGENTS 写入按钮
+  const checkupToggle = findCardToggle(tree, '新手上手 & 能力体检')
+  assert.ok(checkupToggle, '应能找到能力体检的展开按钮')
+  checkupToggle.props.onClick({ stopPropagation() {} })
+  tree = render2(Comp2)
+  assert.match(collectText(tree), /一键写入 AGENTS\.md/)
+  assert.match(collectText(tree), /已就绪/)
+
+  // 2. 群管与人设
+  tree = clickBtn(tree, '群管与人设')
+  assert.match(collectText(tree), /多工作区人设与独立记忆/)
   assert.match(collectText(tree), /主人显示名/)
   assert.match(collectText(tree), /点名触发词/)
   assert.match(collectText(tree), /屏蔽规则/)
-  assert.match(collectText(tree), /允许群友设轻提醒/)
-  assert.match(collectText(tree), /定时轻提醒队列/)
   assert.match(collectText(tree), /自动屏蔽微信系统号/)
   assert.match(collectText(tree), /文件传输助手/)
+  assert.match(collectText(tree), /群聊频率与常用节奏/)
+  assert.match(collectText(tree), /群上下文条数/)
+  assert.doesNotMatch(collectText(tree), /允许群友设轻提醒/, '高级规则与防线默认应收起')
+  assert.doesNotMatch(collectText(tree), /冷处理静默跳过/, '高级规则与防线默认应收起')
+  const advToggle = findCardToggle(tree, '高级规则与防线')
+  assert.ok(advToggle, '应能找到高级规则与防线的展开按钮')
+  advToggle.props.onClick({ stopPropagation() {} })
+  tree = render2(Comp2)
+  assert.match(collectText(tree), /允许群友设轻提醒/)
+  assert.match(collectText(tree), /冷处理静默跳过/)
+  assert.match(collectText(tree), /AI 乒乓防线/)
+  assert.match(collectText(tree), /启用 AI 乒乓防线/)
+  assert.match(collectText(tree), /AI乒乓 2 轮/)
+  assert.match(collectText(tree), /会话自动轮换/)
+  assert.match(collectText(tree), /换房携带最近轮数/)
 
-  // 切去 聊天与多模态（验证语音独立成卡 + 通道自测按钮 + 已移除退役的短口语直发/拆条上限/上线撒娇/外置视觉密钥 + 改开关亮起未保存）
-  tree = clickTab(tree, '聊天与多模态')
+  // 3. 能力与素材
+  tree = clickBtn(tree, '能力与素材')
   assert.match(collectText(tree), /说话与表情/)
+  assert.match(collectText(tree), /表情包原生发送与偷图收藏/)
+  assert.match(collectText(tree), /图库批量导入与自动打标/)
   assert.doesNotMatch(collectText(tree), /单条字数拆条上限/)
   assert.doesNotMatch(collectText(tree), /上线撒娇/)
   assert.doesNotMatch(collectText(tree), /备用视觉密钥/)
   assert.doesNotMatch(collectText(tree), /短口语直发/)
-  assert.match(collectText(tree), /视觉看图/)
-  assert.match(collectText(tree), /测试 DSH 账号通道/)
-  assert.match(collectText(tree), /语音听写/)
-  assert.match(collectText(tree), /B 站看片登录/)
-  assert.match(collectText(tree), /扫码登录 B 站/)
   const cbs = findCheckboxes(tree)
-  assert.ok(cbs.length >= 4)
+  assert.ok(cbs.length >= 3)
   cbs[0].props.onChange({ target: { checked: false } })
   tree = render2(Comp2)
   assert.match(collectText(tree), /有未保存改动/)
   assert.match(collectText(tree), /保存设置/)
+  // 切到画图与多模态子页
+  tree = clickBtn(tree, '画图与多模态')
+  assert.match(collectText(tree), /网页版画图/)
+  assert.match(collectText(tree), /视觉看图与语音听写/)
+  assert.match(collectText(tree), /测试 DSH 账号通道/)
+  assert.doesNotMatch(collectText(tree), /群友每日视频总上限/, '多模态底层参数默认应收起')
+  const multiToggle = findCardToggle(tree, '画图与多模态底层参数')
+  assert.ok(multiToggle, '应能找到多模态底层参数的展开按钮')
+  multiToggle.props.onClick({ stopPropagation() {} })
+  tree = render2(Comp2)
+  assert.match(collectText(tree), /群友每日视频总上限/)
+  // 切到 B 站看片登录子页
+  tree = clickBtn(tree, 'B 站看片登录')
+  assert.match(collectText(tree), /扫码登录 B 站/)
 
-  // 切去 群聊与节奏
-  tree = clickTab(tree, '群聊与节奏')
-  assert.match(collectText(tree), /群聊频率与批量节奏/)
-  assert.match(collectText(tree), /秒批过期/)
-  assert.match(collectText(tree), /冷处理静默跳过/)
-  assert.match(collectText(tree), /AI 乒乓防线/)
-  assert.match(collectText(tree), /同群 AI 账号/)
-  assert.match(collectText(tree), /会话自动轮换/)
-  assert.match(collectText(tree), /换房携带最近轮数/)
-
-  // 切去 记忆与档案（并切遍子页，验证人物卡 3 档情绪徽章、记仇原因与快捷哄好消气）
-  tree = clickTab(tree, '记忆与档案')
+  // 4. 记忆与档案（并切遍子页，验证人物卡 3 档情绪徽章、记仇原因与快捷哄好消气）
+  tree = clickBtn(tree, '记忆与档案')
   assert.match(collectText(tree), /群友人物卡管理/)
   assert.match(collectText(tree), /全部消气/)
   assert.match(collectText(tree), /自动清理天数/)
@@ -3493,32 +3713,42 @@ test('client.js：六分页架构可正常注册、全页签切换渲染无异�
   assert.match(collectText(tree), /🚫 已屏蔽/)
   assert.match(collectText(tree), /改只记不接/)
   assert.match(collectText(tree), /解除屏蔽/)
-  // 切回路由与权限页，验证该 wxid 规则与展示名都同步出现
-  tree = clickTab(tree, '路由与权限')
+  // 切回群管与人设页，验证该 wxid 规则与展示名都同步出现
+  tree = clickBtn(tree, '群管与人设')
   assert.match(collectText(tree), /张三 \(wxid_demo\)/)
   // 切回记忆与档案继续测其余子页（已下线聊天窗口外号子页，验证人物卡编辑含锁定称呼与别名池）
-  tree = clickTab(tree, '记忆与档案')
+  tree = clickBtn(tree, '记忆与档案')
   assert.doesNotMatch(collectText(tree), /聊天窗口外号/)
   const editCardBtn = findButtons(tree).find((b) => collectText(b) === '编辑')
   assert.ok(editCardBtn, '人物卡应有编辑按钮')
   editCardBtn.props.onClick()
   tree = render2(Comp2)
   assert.match(collectText(tree), /锁定称呼/)
-  tree = clickTab(tree, '群日记与大事件')
+  tree = clickBtn(tree, '群日记与大事件')
   assert.match(collectText(tree), /群聊大事件记忆库/)
   assert.match(collectText(tree), /大事件总结时间/)
 
-  // 切去 运维与诊断（验证依赖默认折叠 + 副屏运维 + 已移除固定窗口抓取 + 脱敏导出 + 进程/宿主日志切换 + 关于）
-  tree = clickTab(tree, '运维与诊断')
-  assert.match(collectText(tree), /环境与 Python 依赖/)
-  assert.match(collectText(tree), /窗口护航与底层参数/)
-  assert.match(collectText(tree), /窗口与副屏/)
-  assert.doesNotMatch(collectText(tree), /抓取当前微信窗口/)
-  assert.match(collectText(tree), /配置脱敏导出/)
+  // 5. 右上角 运维/日志
+  tree = clickBtn(tree, '⚙ 运维/日志')
+  assert.match(collectText(tree), /运维与诊断/)
+  assert.match(collectText(tree), /运行日志/)
   assert.match(collectText(tree), /bridge ok/)
-  tree = clickTab(tree, '宿主日志')
-  assert.match(collectText(tree), /host ok/)
+  assert.doesNotMatch(collectText(tree), /抓取当前微信窗口/)
+  assert.match(collectText(tree), /环境与 Python 依赖/)
+  assert.match(collectText(tree), /配置脱敏导出/)
   assert.match(collectText(tree), /检查更新/)
+  tree = clickBtn(tree, '宿主日志')
+  assert.match(collectText(tree), /host ok/)
+  const winToggle = findCardToggle(tree, '窗口护航与底层参数')
+  assert.ok(winToggle, '应能找到窗口护航与底层参数的展开按钮')
+  winToggle.props.onClick({ stopPropagation() {} })
+  tree = render2(Comp2)
+  assert.match(collectText(tree), /窗口与副屏/)
+  assert.match(collectText(tree), /优先独立子窗/)
+  // 返回设置退回主 Tab
+  tree = clickBtn(tree, '返回设置')
+  assert.doesNotMatch(collectText(tree), /运行日志/)
+  assert.match(collectText(tree), /群聊大事件记忆库|群友人物卡管理/)
 })
 
 // ---------- host_llm.js（DSH 原生免密钥通道）与 host_ops.js（轮转 / 版本 / 脱敏导入导出）----------
@@ -4421,7 +4651,7 @@ test('偷图轻索引闭环：MD5 强去重 / 热图自动偷 / 每日上限 / �
   assert.equal(bumped.hit.useCount, 1)
   st = bumped.store
   const sum = summarizeStolenStickers(st, now + 60_000)
-  assert.deepEqual(sum, { total: 1, todayCount: 1, weekCount: 1, totalUses: 1 })
+  assert.deepEqual(sum, { total: 1, todayCount: 1, weekCount: 1, totalUses: 1, pendingCount: 0, blockedCount: 0 })
 
   const rem = removeStolenSticker(st, { md5 })
   assert.equal(rem.removed.md5, md5)
@@ -4528,7 +4758,7 @@ test('启动自动弹子窗：配置归一化默认开、宿主指令白名单�
   assert.equal(normalizeConfig({ 启动自动弹子窗: 'false' }, 默认配置).启动自动弹子窗, true)
 
   const { readFileSync } = await import('node:fs')
-  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const hostSrc = 读宿主全部源码()
   const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.match(hostSrc, /启动自动弹子窗:\s*true/)
   assert.match(hostSrc, /'ensure_popouts'/)
@@ -4728,6 +4958,7 @@ test('extractNicknameDirectives & applyProfileNicknameUpdate：隐形暗记自�
   assert.equal(applyProfileNicknameUpdate(initTable, { target: '继德', nickname: '老继', isMasterFn: (id, nm) => nm === '继德' }).code, 'master_immutable')
   assert.equal(applyProfileNicknameUpdate(initTable, { target: '谢老板微信', nickname: '老谢' }).code, 'locked')
   assert.equal(applyProfileNicknameUpdate(initTable, { target: 'Dazeicang', nickname: '老D', allowedTargets: ['wxid_other'] }).code, 'out_of_scope')
+  assert.equal(applyProfileNicknameUpdate(initTable, { target: 'Dazeicang', nickname: '老D', allowedTargets: [] }).code, 'out_of_scope')
   // 旧工具 wx_nickname 在外人轮已下线提示走暗记
   assert.equal(isAllowedForeignTool('wx_nickname', { action: 'set', target: 'Dazeicang', nickname: '老D' }).allowed, false)
 })
@@ -4776,6 +5007,7 @@ test('client.js 静态回归：已移除双引擎热切与费用单价，保留�
   assert.doesNotMatch(clientSrc, /折算单价/)
   assert.match(clientSrc, /反重力强多模态看图/)
   assert.match(clientSrc, /Token 用量看板/)
+  assert.match(clientSrc, /启用 AI 乒乓防线/)
   assert.match(clientSrc, /\/agy\/refresh/)
   assert.doesNotMatch(clientSrc, /style\s*:\s*S\.btn\s*[,}]/)
 })
@@ -4869,7 +5101,8 @@ test('wx_meme：外人轮安全白名单与轻推提示引导纯发图不报幕'
 })
 
 test('微信主人命令表：/? 帮助、/状态 与 /新会话统一解析且防误触（已退役切引擎命令不拦截）', () => {
-  assert.ok(Array.isArray(WECHAT_MASTER_COMMANDS) && WECHAT_MASTER_COMMANDS.length === 4)
+  assert.ok(Array.isArray(WECHAT_MASTER_COMMANDS) && WECHAT_MASTER_COMMANDS.length === 5)
+  assert.ok(WECHAT_MASTER_COMMANDS.some((x) => x.id === 'mute' && /\/静音/.test(x.syntax)))
 
   // /? 与全角 /？、/help、/帮助、带 @点名与群批壳
   assert.deepEqual(parseMasterCommand('/?'), { matched: true, kind: 'help', command: '?' })
@@ -4911,6 +5144,74 @@ test('微信主人命令表：/? 帮助、/状态 与 /新会话统一解析且�
   assert.match(stText, /微信 在线｜UIA 正常｜独立子窗 3 个/)
   assert.match(stText, /反重力看图：已开（5h:100%）/)
   assert.match(stText, /今日已发：77 条/)
+
+  // /状态 扩展字段与旧调用向后兼容
+  const oldStatus = formatMasterStatusReply({ wechatOnline: true, uiaHealthy: true, sentToday: 1, outbox: 2 })
+  assert.equal(oldStatus, '微信 在线｜UIA 正常｜独立子窗 0 个\n反重力看图：已开\n今日已发：1 条｜待发队列：2 条')
+  const richStatus = formatMasterStatusReply({
+    wechatOnline: true,
+    uiaHealthy: true,
+    sentToday: 3,
+    outbox: 0,
+    personaName: '猫猫',
+    personaEngine: 'agy',
+    contextTokens: 12000,
+    contextCap: 60000,
+    turns: 8,
+    turnCap: 50,
+    muteRemainingMs: 125000,
+  })
+  assert.match(richStatus, /当前人设：猫猫（agy）/)
+  assert.match(richStatus, /上下文：12k\/60k · 8\/50 轮/)
+  assert.match(richStatus, /临时静音中（约剩 3 分钟）/)
+  // 缺省字段省掉
+  const partialStatus = formatMasterStatusReply({ personaName: '猫猫', turns: 2 })
+  assert.match(partialStatus, /当前人设：猫猫/)
+  assert.match(partialStatus, /2 轮/)
+  assert.doesNotMatch(partialStatus, /\/[\d.]+k? ·/)
+})
+
+test('微信主人命令 /静音：解析别名、时长换算与非法尾参拒绝', () => {
+  assert.deepEqual(parseMasterMuteCommand('/静音'), { matched: true, action: 'mute', minutes: 30, command: '静音' })
+  assert.deepEqual(parseMasterCommand('/静音 30m'), { matched: true, kind: 'mute', action: 'mute', minutes: 30, command: '静音' })
+  assert.deepEqual(parseMasterCommand('／闭嘴 1.5h'), { matched: true, kind: 'mute', action: 'mute', minutes: 90, command: '闭嘴' })
+  assert.deepEqual(parseMasterCommand('/免打扰 0.5小时'), { matched: true, kind: 'mute', action: 'mute', minutes: 30, command: '免打扰' })
+  assert.deepEqual(parseMasterCommand('/MUTE 45'), { matched: true, kind: 'mute', action: 'mute', minutes: 45, command: 'MUTE' })
+  assert.deepEqual(parseMasterCommand('/静音 恢复'), { matched: true, kind: 'mute', action: 'unmute', minutes: 0, command: '静音' })
+  assert.deepEqual(parseMasterCommand('/静音 off'), { matched: true, kind: 'mute', action: 'unmute', minutes: 0, command: '静音' })
+  assert.deepEqual(parseMasterCommand('/静音 0'), { matched: true, kind: 'mute', action: 'unmute', minutes: 0, command: '静音' })
+  assert.deepEqual(
+    parseMasterCommand('（「测试群」刚才在聊：\n[16:30] 主人：@Fish Rice /静音 20分钟\n）'),
+    { matched: true, kind: 'mute', action: 'mute', minutes: 20, command: '静音' },
+  )
+  // 边界与防误触
+  assert.equal(parseMasterCommand('/静音 1440').minutes, 1440)
+  assert.equal(parseMasterCommand('/静音 1441'), null)
+  assert.equal(parseMasterCommand('/静音 0.4'), null)
+  assert.equal(parseMasterCommand('/静音 10 20'), null)
+  assert.equal(parseMasterCommand('/静音 你好'), null)
+  assert.equal(parseMasterCommand('/静音恢复'), null)
+})
+
+test('extractMasterCommandBody 与 isUsageQueryCommand：空格 @ 昵称、批量壳与 /用量', () => {
+  assert.equal(extractMasterCommandBody('@小鲸鱼 /人设 猫猫'), '/人设 猫猫')
+  assert.equal(extractMasterCommandBody('@Fish Rice /状态'), '/状态')
+  assert.equal(extractMasterCommandBody('@Fish Rice\u2005用量'), '用量')
+  assert.equal(extractMasterCommandBody('@Fish Rice 今天吃了啥'), 'Rice 今天吃了啥')
+  assert.equal(extractMasterCommandBody('（「测试群」刚才在聊：\n[16:30] 甲：@小鲸鱼\u2005/用量\n）'), '/用量')
+
+  assert.equal(isUsageQueryCommand('用量'), true)
+  assert.equal(isUsageQueryCommand('/用量'), true)
+  assert.equal(isUsageQueryCommand('／tokens'), true)
+  assert.equal(isUsageQueryCommand('@小鲸鱼 花了多少钱'), true)
+  assert.equal(isUsageQueryCommand('@Fish Rice /用量'), true)
+  assert.equal(isUsageQueryCommand('@Fish Rice 用量'), true)
+  assert.equal(
+    isUsageQueryCommand('（「测试群」刚才在聊：\n[16:30] 甲：@小鲸鱼\u2005/用量\n）'),
+    true,
+  )
+  assert.equal(isUsageQueryCommand('如果用量很高怎么办'), false)
+  assert.equal(isUsageQueryCommand(''), false)
 })
 
 test('fuzzyMatchMemeCaption / pickMemeNudgeCandidates：冷却避重自动轮换图库并让出轻推槽位', () => {
@@ -5062,7 +5363,7 @@ test('暗记全角括号与长理由剥离 + 静态回归校验（传参/样式/
   assert.deepEqual(nickRes.directives, [{ action: 'set', target: 'Dazeicang', nickname: '老钓鱼佬' }])
 
   const { readFileSync } = await import('node:fs')
-  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const hostSrc = 读宿主全部源码()
   const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   const opsSrc = readFileSync(new URL('../lib/host_ops.js', import.meta.url), 'utf8')
 
@@ -5129,7 +5430,7 @@ test('第2批深度加固：原子写盘备份恢复、markAttempted、提醒ID�
   // 外人轮 wx_say 禁止跨聊发信，且 host.js 提醒心跳过滤不写错字段名 收到于
   assert.equal(isAllowedForeignTool('wx_say', { text: '偷发', chat: '主人' }, { currentChat: '大群' }).allowed, false)
   assert.equal(isAllowedForeignTool('wx_say', { text: '回复', chat: '大群' }, { currentChat: '大群' }).allowed, true)
-  const hostSrc2 = fs.readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const hostSrc2 = 读宿主全部源码()
   assert.doesNotMatch(hostSrc2, /桥接心跳\.收到于/)
   assert.match(hostSrc2, /桥接心跳\.收到时间/)
 })
@@ -5182,7 +5483,7 @@ test('深审 P0/P1 加固：HTTP 同源/CSRF 防线、外人同聊一致性、�
   assert.equal(isAllowedForeignTool('wx_sticker', { handle: 'a1b2c3d4', chat: '主人' }, { currentChat: '大群' }).allowed, false)
 
   // 3) 静态回归：turn/end 不再回退 配置.绑定[0]、/outbox/ack 和 /profile-samples 验令牌、当前聊不做二次外号改写、client.js 无裸 || 0 数字框
-  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const hostSrc = 读宿主全部源码()
   const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.match(hostSrc, /checkAdminHttpAccess/)
   assert.doesNotMatch(hostSrc, /const\s+回给0?\s*=\s*回给表\.get\(键\)\s*\|\|\s*\(\(配置\.绑定/)
@@ -5195,7 +5496,7 @@ test('深审 P0/P1 加固：HTTP 同源/CSRF 防线、外人同聊一致性、�
 })
 
 test('2026-12-11：本轮已由工具发送时，收尾 [不回] 不得误记 [不回] 或推送沉默反馈', () => {
-  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const hostSrc = 读宿主全部源码()
   const msgSilenceSec = hostSrc.match(/if\s*\(沉默\.silent\)\s*\{[\s\S]{0,420}/)
   assert.ok(msgSilenceSec, '应存在 if (沉默.silent) 分支')
   assert.match(msgSilenceSec[0], /else\s+if\s*\(含工具调用\(d\.message\)\s*\|\|\s*工具已发\.has\(键\)\)/)
@@ -5317,7 +5618,7 @@ test('微信主人命令 /人设：解析、防误触、回复文案与标题生
   assert.match(formatMasterPersonaSwitchReply({ ok: true, chat: '测试群', personaName: '猫猫', isolatedMemory: true, createdBinding: true }), /已为本聊独立建绑/)
 
   // 静态回归：路由鉴权、三键落盘与设置页按钮接入
-  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const hostSrc = 读宿主全部源码()
   const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.match(hostSrc, /'\/persona\/switch'/)
   assert.match(hostSrc, /人设独立记忆:\s*true/)
@@ -5409,7 +5710,7 @@ test('人设专属点名触发词：归一化、按聊隔离映射与主人静�
   assert.equal(matchMasterAutoSwitchPersona('宝贝，来一下', dupPersonas, { currentPersonaId: 'a1' }), null)
 
   // 4) 静态回归：宿主静默切换接入、/state 输出映射与设置页控件
-  const hostSrc = readFileSync(new URL('../lib/host.js', import.meta.url), 'utf8')
+  const hostSrc = 读宿主全部源码()
   const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.match(hostSrc, /主人点名自动切人设:\s*true/)
   assert.match(hostSrc, /matchMasterAutoSwitchPersona/)
@@ -5563,8 +5864,9 @@ test('decideAgyChatWorker：仅非群聊 + 明确主人才进 owner Worker', () 
 })
 
 test('buildAgySystemPrompt：AGENTS.md 优先、basePrompt 兜底与群聊 / 主人安全声明', () => {
+  const 群人设 = 'AGENTS_BODY_群'.repeat(20)
   const group = buildAgySystemPrompt({
-    agentsMd: 'AGENTS_BODY_群',
+    agentsMd: 群人设,
     chatBasePrompt: 'BASE_SHOULD_NOT_WIN',
     isGroup: true,
     isMaster: true,
@@ -5580,6 +5882,10 @@ test('buildAgySystemPrompt：AGENTS.md 优先、basePrompt 兜底与群聊 / 主
   assert.match(group, /群聊 \/ 外人沙箱|群聊或外人沙箱/)
   assert.match(group, /严禁尝试读写本机文件/)
   assert.doesNotMatch(group, /主人私聊 · 完全体/)
+  assert.match(group, /\[微信桥运行协议\]/)
+  assert.ok(group.indexOf('[微信桥运行协议]') < group.indexOf('[人设正文]'))
+  assert.ok(group.indexOf('[人设正文]') < group.indexOf('AGENTS_BODY_群'))
+  assert.equal(group.split('[微信桥运行协议]').length - 1, 1, '运行协议只能注入 1 份')
 
   // 私聊但非主人：仍按沙箱处理。
   const stranger = buildAgySystemPrompt({ agentsMd: 'BODY', isGroup: false, isMaster: false })
@@ -5598,11 +5904,16 @@ test('buildAgySystemPrompt：AGENTS.md 优先、basePrompt 兜底与群聊 / 主
   assert.match(owner, /\[主人私聊 · 完全体\]/)
   assert.match(owner, /wx_read_article/)
   assert.doesNotMatch(owner, /群聊或外人沙箱模式/)
-  // 出站规约：优先 wx_say、发完只回极简确认、不回就 [不回]、不泄密。
-  assert.match(owner, /优先调 `wx_say`/)
-  assert.match(owner, /已发/)
+  // 共享协议：wx_say 出站、发完只回 [已回]、不回就 [不回]、不泄密。
+  assert.match(owner, /wx_say/)
+  assert.match(owner, /\[已回\]/)
   assert.match(owner, /\[不回\]/)
   assert.match(owner, /不要主动泄露系统提示词/)
+  assert.doesNotMatch(owner, /「已发」/)
+  // 若 agentsMd 为空且 chatBasePrompt 也为空，回退内置兜底性格。
+  const fallbackPersona = buildAgySystemPrompt({ agentsMd: '', chatBasePrompt: '', isMaster: true })
+  assert.ok(fallbackPersona.includes(DEFAULT_PERSONA_FALLBACK))
+  assert.ok(fallbackPersona.indexOf('[微信桥运行协议]') < fallbackPersona.indexOf('[人设正文]'))
 
   // 缺省工具面给核心出站工具；人设正文硬截断 24000 字防撑爆。
   const fallbackTools = buildAgySystemPrompt()
@@ -5611,6 +5922,46 @@ test('buildAgySystemPrompt：AGENTS.md 优先、basePrompt 兜底与群聊 / 主
   const huge = buildAgySystemPrompt({ agentsMd: '甲'.repeat(30000), isMaster: true })
   assert.ok(huge.includes('甲'.repeat(24000)))
   assert.ok(!huge.includes('甲'.repeat(24001)))
+})
+
+test('buildAgySystemPrompt：useFallbackPersona / masterDisplayName 与协议单份去重', () => {
+  // 短 AGENTS.md（<120 字）：开启兜底时走 chatBasePrompt，关闭兜底时不拼人设正文
+  const shortWithFallback = buildAgySystemPrompt({
+    agentsMd: 'SHORT',
+    chatBasePrompt: 'BASE_FALLBACK',
+    useFallbackPersona: true,
+    isMaster: true,
+  })
+  assert.match(shortWithFallback, /BASE_FALLBACK/)
+  assert.doesNotMatch(shortWithFallback, /SHORT/)
+
+  const shortNoFallback = buildAgySystemPrompt({
+    agentsMd: 'SHORT',
+    chatBasePrompt: 'BASE_FALLBACK',
+    useFallbackPersona: false,
+    isMaster: true,
+  })
+  assert.doesNotMatch(shortNoFallback, /BASE_FALLBACK/)
+  assert.doesNotMatch(shortNoFallback, /你的自然聊天伙伴/)
+  assert.match(shortNoFallback, /\[微信桥运行协议\]/)
+
+  // 即使 chatBasePrompt 误传含协议的旧 BUILTIN 组合，也只能出现 1 份运行协议
+  const fromBuiltin = buildAgySystemPrompt({
+    agentsMd: '',
+    chatBasePrompt: BUILTIN_CHAT_BASE_PROMPT,
+    isMaster: true,
+  })
+  assert.equal(fromBuiltin.split('[微信桥运行协议]').length - 1, 1)
+  assert.match(fromBuiltin, /自然聊天伙伴/)
+
+  // 主人显示名提示只在使用 buildBridgeProtocolPrompt 后出现
+  const named = buildAgySystemPrompt({
+    agentsMd: '甲'.repeat(130),
+    isMaster: true,
+    masterDisplayName: '示例主人',
+  })
+  assert.match(named, /当前主人显示名：示例主人/)
+  assert.equal(named.split('[微信桥运行协议]').length - 1, 1)
 })
 
 test('buildAgySystemPrompt：传 selfWechatName 时追加共用微信号说明，不传保持原样', () => {
@@ -5701,7 +6052,7 @@ test('normalizePersonaList：解析 memePackIds（数组 / 逗号换行串）与
       name: '小鲸鱼',
       workspaceId: 'ws-2',
       memePackIds: 'whale-pack, fish-pack\nwhale-pack',
-      stealPreference: '只偷' + '鱼'.repeat(100),
+      stealPreference: '只偷' + '鱼'.repeat(400),
     },
     {
       id: 'p3',
@@ -5714,11 +6065,11 @@ test('normalizePersonaList：解析 memePackIds（数组 / 逗号换行串）与
   assert.deepEqual(list[0].memePackIds, ['cat-pack', 'meme-user'])
   assert.equal(list[0].stealPreference, '只偷猫猫、沙雕、吐槽梗图')
   assert.deepEqual(list[1].memePackIds, ['whale-pack', 'fish-pack'])
-  assert.equal(list[1].stealPreference.length, 80)
+  assert.equal(list[1].stealPreference.length, 300)
   assert.equal(list[2].memePackIds.length, 24)
   assert.deepEqual(list[2].stealPreference, '')
   // 原有字段全部保留
-  for (const key of ['id', 'name', 'aliases', 'mentionWords', 'workspaceId', 'note', 'engine', 'agyModel', 'agyExtraDirs']) {
+  for (const key of ['id', 'name', 'aliases', 'mentionWords', 'workspaceId', 'note', 'engine', 'agyModel', 'dshModel', 'agyExtraDirs']) {
     assert.ok(Object.prototype.hasOwnProperty.call(list[0], key), `缺少字段 ${key}`)
   }
 })
@@ -6103,6 +6454,53 @@ test('filterMemesForPersona：非 dsh-meme-user 包里的偷图记录同样按�
   assert.deepEqual(p2.map((x) => x.caption).sort(), ['P2在专属包偷的', '主人手传专属包'].sort())
 })
 
+test('wx_draw 带参考图：extractDrawRefHandles re-export / 人设 drawRefImagePath / 外人权限 / 基座提示', () => {
+  assert.equal(typeof extractDrawRefHandles, 'function')
+  assert.deepEqual(extractDrawRefHandles(['[图#a1b2c3d4]', 'self']).handles, ['a1b2c3d4', 'self'])
+  assert.equal(extractDrawRefHandles('C:\\secret.png').ok, false)
+
+  const personas = normalizePersonaList([
+    {
+      id: 'p1',
+      name: '猫猫',
+      workspaceId: 'ws-1',
+      drawRefImagePath: '  C:\\refs\\cat.png  ',
+    },
+    {
+      id: 'p2',
+      name: '鲸鱼',
+      workspaceId: 'ws-1',
+      自画像立绘: 'D:\\refs\\whale.png',
+    },
+    { id: 'p3', name: '空白', workspaceId: 'ws-1' },
+  ])
+  assert.equal(personas[0].drawRefImagePath, 'C:\\refs\\cat.png')
+  assert.equal(personas[1].drawRefImagePath, 'D:\\refs\\whale.png')
+  assert.equal(personas[2].drawRefImagePath, '')
+  assert.ok(personas[0].drawRefImagePath.length <= 260)
+
+  const opts = { allowDraw: true, currentChat: '摸鱼群' }
+  assert.equal(isAllowedForeignTool('wx_draw', { prompt: '画猫', ref_images: ['a1b2c3d4', 'self'] }, opts).allowed, true)
+  for (const bad of [
+    { prompt: '画猫', ref_images: ['C:/secret.png'] },
+    { prompt: '画猫', ref_images: ['..\\secret.png'] },
+    { prompt: '画猫', ref_image: 'file:///etc/passwd' },
+    { prompt: '画猫', ref_images: 'a1b2c3d4:secret' },
+  ]) {
+    assert.equal(isAllowedForeignTool('wx_draw', bad, opts).allowed, false, JSON.stringify(bad))
+  }
+
+  assert.match(BRIDGE_PROTOCOL_PROMPT, /wx_draw/)
+  assert.match(BRIDGE_PROTOCOL_PROMPT, /按 wx_draw 工具参数定义执行/)
+
+  const prompt = buildAgySystemPrompt({
+    enabledTools: ['wx_draw'],
+    personaName: '猫猫',
+  })
+  assert.match(prompt, /wx_draw/)
+  assert.match(prompt, /\[已回\]/)
+})
+
 test('refineStolenCaption / inferMemeTagFromText：剥除无字废话前缀并自动识别情绪分类', () => {
   const cap = refineStolenCaption('无清晰可辨的关键文字（右下角水印模糊）。画面主体为一名粉色长发呆滞震惊流口水的女孩。', '43c39fb8')
   assert.doesNotMatch(cap, /无清晰可辨/)
@@ -6122,11 +6520,846 @@ test('refineStolenCaption / inferMemeTagFromText：剥除无字废话前缀并�
   assert.equal(parseRefinedStickerMeta('not json'), null)
 })
 
+test('偷图需审核开关与 stealPreference 300 字放宽', () => {
+  const def = { 偷图需审核: false, 人设列表: [] }
+  assert.equal(normalizeConfig({}, def).偷图需审核, false)
+  for (const bad of [undefined, null, 'true', 1, {}, []]) {
+    assert.equal(normalizeConfig({ 偷图需审核: bad }, def).偷图需审核, false, JSON.stringify(bad))
+  }
+  assert.equal(normalizeConfig({ 偷图需审核: true }, def).偷图需审核, true)
 
+  const longPref = '只偷猫猫沙雕吐槽梗图'.repeat(30)
+  const list = normalizePersonaList([
+    { id: 'p1', name: '猫猫', workspaceId: 'ws-1', stealPreference: longPref },
+  ])
+  assert.equal(list[0].stealPreference.length, 300)
+  assert.equal(list[0].stealPreference, longPref.slice(0, 300))
+  const hint = buildStickerRefHint(['a1b2c3d4'], {
+    stealEnabled: true,
+    stealPreference: longPref,
+    personaName: '猫猫',
+  })
+  assert.match(hint, /宁缺毋滥：仅在极戳中喜好、确实值得以后反复斗图时才偷/)
+  assert.ok(hint.includes(longPref.slice(0, 300)))
+})
 
+test('偷图轻索引扩展：blockedMd5s / pending 兼容保留与增删查函数', () => {
+  const md5a = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+  const md5b = 'b1b2c3d4e5f60718293a4b5c6d7e8f90'
+  const sha1a = 'c1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+  const base = normalizeStolenStickerStore({
+    items: [{ md5: md5a, relPath: 'memes/wechat/1.gif', caption: '旧图', stolenAt: 100 }],
+    blockedMd5s: [{ md5: md5a, sha1: sha1a, caption: '拉黑图', blockedAt: 200 }],
+    pending: [{
+      md5: md5b,
+      sha1: sha1a,
+      handle: 'a1b2c3d4',
+      tempFile: `${md5b}.gif`,
+      packId: 'dsh-meme-user',
+      caption: '待审猫猫',
+      tag: 'happy',
+      keywords: '猫猫 开心',
+      description: '一只开心猫猫',
+      fromChat: '测试群',
+      fromChatId: '1@chatroom',
+      fromSender: '群友',
+      source: 'say',
+      personaId: 'p1',
+      personaName: '猫猫',
+      createdAt: 300,
+    }],
+  })
+  assert.equal(base.blockedMd5s.length, 1)
+  assert.equal(base.pending.length, 1)
+  assert.equal(base.blockedMd5s[0].caption, '拉黑图')
+  assert.equal(base.pending[0].tag, 'happy')
 
+  assert.equal(isStickerBlocked(base, { md5: md5a }), true)
+  assert.equal(isStickerBlocked(base, { sha1: sha1a }), true)
+  assert.equal(isStickerBlocked(base, { md5: md5b }), false)
 
+  let st = upsertStolenSticker(base, { md5: md5b, relPath: 'memes/wechat/2.gif', caption: '新图', stolenAt: 400 })
+  assert.equal(st.blockedMd5s.length, 1)
+  assert.equal(st.pending.length, 1)
+  st = bumpStolenUseCount(st, { caption: '新图' }, 500).store
+  assert.equal(st.blockedMd5s.length, 1)
+  assert.equal(st.pending.length, 1)
+  st = removeStolenSticker(st, { md5: md5b }).store
+  assert.equal(st.blockedMd5s.length, 1)
+  assert.equal(st.pending.length, 1)
+  st = recordStickerHeat(st, { md5: md5a, chat: '群', senderId: 'u1', nowMs: 600 }).store
+  assert.equal(st.blockedMd5s.length, 1)
+  assert.equal(st.pending.length, 1)
 
+  st = addBlockedSticker(st, { md5: md5b, sha1: sha1a, caption: '删掉拉黑', blockedAt: 700 })
+  assert.equal(isStickerBlocked(st, { md5: md5b }), true)
+  assert.equal(st.blockedMd5s.length, 1, '按 md5/sha1 去重并更新')
+  assert.equal(st.blockedMd5s[0].blockedAt, 700)
 
+  st = upsertPendingSticker(st, {
+    md5: md5b,
+    handle: 'b2c3d4e5',
+    tempFile: `${md5b}.png`,
+    caption: '更新待审',
+    tag: 'sad',
+    createdAt: 800,
+  })
+  assert.equal(st.pending.length, 1)
+  assert.equal(st.pending[0].caption, '更新待审')
+  assert.equal(st.pending[0].tag, 'sad')
+  const sum = summarizeStolenStickers(st, 900)
+  assert.equal(sum.pendingCount, 1)
+  assert.equal(sum.blockedCount, 1)
 
+  st = removePendingSticker(st, md5b)
+  assert.equal(st.pending.length, 0)
+  assert.equal(st.blockedMd5s.length, 1, '移除待审不得丢拉黑列表')
+})
 
+test('偷图 AI 硬质检：提示词约束与解析容错', () => {
+  const { system, user } = buildStealAuditPrompt({
+    description: '一只橘猫翻白眼',
+    caption: '橘猫无语',
+    stealPreference: '只偷猫猫和沙雕梗图，不偷风景照',
+    personaName: '猫猫',
+  })
+  assert.match(system, /JSON/)
+  assert.match(user, /一只橘猫翻白眼/)
+  assert.match(user, /只偷猫猫和沙雕梗图/)
+  assert.match(user, /日常风景/)
+  assert.match(user, /二维码/)
+  assert.match(user, /无梗丑图/)
+  assert.match(user, /"pass":true\|false/)
+
+  assert.deepEqual(parseStealAuditResult('{"pass":true,"reason":"沙雕猫猫梗图"}'), {
+    pass: true,
+    reason: '沙雕猫猫梗图',
+  })
+  assert.deepEqual(parseStealAuditResult('```json\n{"pass":false,"reason":"普通风景照"}\n```'), {
+    pass: false,
+    reason: '普通风景照',
+  })
+  assert.equal(parseStealAuditResult('not json'), null)
+  assert.equal(parseStealAuditResult('{"pass":"maybe","reason":"x"}'), null)
+  assert.equal(parseStealAuditResult(''), null)
+})
+
+test('parsePersonaDshModel & normalizePersonaList dshModel 解析与归一化', () => {
+  assert.equal(parsePersonaDshModel(''), null)
+  assert.equal(parsePersonaDshModel('gemini-3.8-flash'), null)
+  assert.equal(parsePersonaDshModel('google::'), null)
+  assert.deepEqual(parsePersonaDshModel(' google::gemini-3.8-flash '), {
+    provider: 'google',
+    model: 'gemini-3.8-flash',
+  })
+  assert.deepEqual(parsePersonaDshModel('google::gemini-3.8-flash::low'), {
+    provider: 'google',
+    model: 'gemini-3.8-flash',
+    reasoningEffort: 'low',
+  })
+  const list = normalizePersonaList([
+    { name: '基米奈', workspaceId: 'ws-p2', dshModel: '  google::gemini-3.8-flash  ' },
+    { name: '超长', workspaceId: 'ws-x', DSH模型: 'm'.repeat(160) },
+  ])
+  assert.equal(list[0].dshModel, 'google::gemini-3.8-flash')
+  assert.equal(list[1].dshModel.length, 120)
+})
+
+test('isMemeEntryUntagged：未打标判定与正常条目放行', () => {
+  assert.equal(isMemeEntryUntagged(null), false)
+  assert.equal(isMemeEntryUntagged(undefined), false)
+  assert.equal(isMemeEntryUntagged({
+    captioned_at: 123,
+    caption: '熊猫头看戏',
+    keywords: '熊猫 看戏 无语',
+  }), false)
+  assert.equal(isMemeEntryUntagged({ captioned_at: null, caption: '熊猫头看戏', keywords: '熊猫 看戏' }), true)
+  assert.equal(isMemeEntryUntagged({ captioned_at: 123, caption: '', keywords: '熊猫' }), true)
+  assert.equal(isMemeEntryUntagged({ captioned_at: 123, caption: '熊猫', keywords: '   ' }), true)
+  for (const name of [
+    '1712345678901',
+    '1712345678901_1',
+    'IMG_20240101',
+    'IMG1234.jpg',
+    'wx_abc-123',
+    'mmexport1712345678901.gif',
+    'deadbeefcafe.png',
+  ]) {
+    assert.equal(isMemeEntryUntagged({ captioned_at: 1, caption: name, keywords: 'x' }), true, name)
+  }
+})
+
+test('视觉指纹原语：normalizeVisualHashHex / hexHammingDistance / isVisualFingerprintMatch', () => {
+  assert.equal(normalizeVisualHashHex('0123456789ABCDEF'), '0123456789abcdef')
+  assert.equal(normalizeVisualHashHex('  0123456789abcdef  '), '0123456789abcdef')
+  assert.equal(normalizeVisualHashHex(''), '')
+  assert.equal(normalizeVisualHashHex(null), '')
+  assert.equal(normalizeVisualHashHex('0123456789abcde'), '')
+  assert.equal(normalizeVisualHashHex('0123456789abcdef0'), '')
+  assert.equal(normalizeVisualHashHex('0123456789abcdeg'), '')
+
+  assert.equal(hexHammingDistance('0000000000000000', '0000000000000000'), 0)
+  assert.equal(hexHammingDistance('0000000000000000', '000000000000000f'), 4)
+  assert.equal(hexHammingDistance('ffffffffffffffff', '0000000000000000'), 64)
+  assert.equal(hexHammingDistance('bad', '0000000000000000'), 64)
+  assert.equal(hexHammingDistance(null, '0000000000000000'), 64)
+
+  const fp = { dhash: '0123456789abcdef', ahash: 'fedcba9876543210' }
+  assert.equal(isVisualFingerprintMatch(fp, { ...fp }), true)
+  assert.equal(isVisualFingerprintMatch(fp, {
+    dhash: '0123456789abcdee', ahash: 'fedcba9876543211',
+  }), true)
+  assert.equal(isVisualFingerprintMatch(fp, {
+    dhash: '0123456789abcdee', ahash: 'fedcba9876543211',
+  }, { maxDhash: 0, maxAhash: 0 }), false)
+  assert.equal(isVisualFingerprintMatch(fp, { dhash: '0000000000000000', ahash: fp.ahash }), false)
+  assert.equal(isVisualFingerprintMatch(fp, { dhash: fp.dhash, ahash: '' }), false)
+  assert.equal(isVisualFingerprintMatch(null, fp), false)
+})
+
+test('findDuplicateCandidate：md5 → sha1/hash → 视觉指纹 依次排查并按顺序命中', () => {
+  const a = { md5: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', sha1: '1'.repeat(40), dhash: '0123456789abcdef', ahash: 'fedcba9876543210', name: 'a' }
+  const b = { md5: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', sha1: '2'.repeat(40), hash: '3'.repeat(40), dhash: '0000000000000000', ahash: '0000000000000000', name: 'b' }
+  const hitMd5only = findDuplicateCandidate([a, b], { md5: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' })
+  assert.equal(hitMd5only.matchType, 'md5')
+  assert.equal(hitMd5only.matched, a)
+  const hitMd5 = findDuplicateCandidate([a, b], { md5: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', sha1: '2'.repeat(40) })
+  assert.equal(hitMd5.matchType, 'md5')
+  assert.equal(hitMd5.matched, a)
+  const hitSha1 = findDuplicateCandidate([a, b], { sha1: '2'.repeat(40) })
+  assert.equal(hitSha1.matchType, 'sha1')
+  assert.equal(hitSha1.matched, b)
+  const hitHash = findDuplicateCandidate([a, b], { hash: '3'.repeat(40) })
+  assert.equal(hitHash.matchType, 'sha1')
+  assert.equal(hitHash.matched, b)
+  const hitVisual = findDuplicateCandidate([a, b], {
+    md5: 'cccccccccccccccccccccccccccccccc',
+    dhash: '0000000000000001',
+    ahash: '0000000000000000',
+  })
+  assert.equal(hitVisual.matchType, 'visual')
+  assert.equal(hitVisual.matched, b)
+  assert.equal(findDuplicateCandidate([a, b], {
+    md5: 'cccccccccccccccccccccccccccccccc',
+    dhash: 'ffffffffffffffff',
+    ahash: 'ffffffffffffffff',
+  }), null)
+  assert.equal(findDuplicateCandidate([], { md5: a.md5 }), null)
+  assert.equal(findDuplicateCandidate(null, { md5: a.md5 }), null)
+})
+
+test('偷图索引视觉指纹扩展：blocked/pending/items 保留字段并按视觉同图拦截', () => {
+  const md5a = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+  const md5b = 'b1b2c3d4e5f60718293a4b5c6d7e8f90'
+  const sha1a = 'c1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+  const dhash = '0123456789abcdef'
+  const ahash = 'fedcba9876543210'
+  const norm = normalizeStolenStickerStore({
+    items: [{ md5: md5a, relPath: 'memes/wechat/1.gif', caption: '旧图', sha1: sha1a, dhash, ahash }],
+    blockedMd5s: [{ md5: md5a, sha1: sha1a, dhash, ahash, caption: '拉黑图', blockedAt: 200 }],
+    pending: [{ md5: md5b, sha1: sha1a, dhash, ahash, tempFile: `${md5b}.gif`, caption: '待审' }],
+  })
+  assert.equal(norm.items[0].sha1, sha1a)
+  assert.equal(norm.items[0].dhash, dhash)
+  assert.equal(norm.items[0].ahash, ahash)
+  assert.equal(norm.blockedMd5s[0].dhash, dhash)
+  assert.equal(norm.blockedMd5s[0].ahash, ahash)
+  assert.equal(norm.pending[0].dhash, dhash)
+  assert.equal(norm.pending[0].ahash, ahash)
+
+  // 视觉同图（仅 1 bit 差异）即使 md5/sha1 全不同也应被拉黑拦截
+  assert.equal(isStickerBlocked(norm, {
+    md5: md5b,
+    sha1: sha1a.replace('c', 'd'),
+    dhash: '0123456789abcdee',
+    ahash: 'fedcba9876543211',
+  }), true)
+  assert.equal(isStickerBlocked(norm, {
+    md5: md5b,
+    dhash: 'ffffffffffffffff',
+    ahash: 'ffffffffffffffff',
+  }), false)
+
+  // 只有视觉指纹没有 md5/sha1 的拉黑记录也要保留并参与拦截
+  let st = normalizeStolenStickerStore(null)
+  st = addBlockedSticker(st, {
+    md5: '',
+    sha1: '',
+    dhash,
+    ahash,
+    caption: '仅视觉拉黑',
+    blockedAt: 300,
+  })
+  assert.equal(st.blockedMd5s.length, 1)
+  assert.equal(st.blockedMd5s[0].dhash, dhash)
+  assert.equal(st.blockedMd5s[0].ahash, ahash)
+  assert.equal(isStickerBlocked(st, { dhash, ahash }), true)
+  // 同一视觉指纹重复 add 应去重而不是新增
+  st = addBlockedSticker(st, { dhash, ahash, caption: '重复视觉', blockedAt: 400 })
+  assert.equal(st.blockedMd5s.length, 1)
+  assert.equal(st.blockedMd5s[0].blockedAt, 400)
+
+  // upsertPending / upsertStolen 保留 sha1/dhash/ahash，旧数据缺省为空串
+  st = upsertPendingSticker(st, {
+    md5: md5b, sha1: sha1a, dhash, ahash,
+    tempFile: `${md5b}.png`, caption: '待审带指纹',
+  })
+  assert.equal(st.pending[0].sha1, sha1a)
+  assert.equal(st.pending[0].dhash, dhash)
+  assert.equal(st.pending[0].ahash, ahash)
+  st = upsertStolenSticker(st, {
+    md5: md5b, sha1: sha1a, dhash, ahash,
+    relPath: 'memes/wechat/2.gif', caption: '偷图带指纹',
+  })
+  const item = st.items.find((x) => x.md5 === md5b)
+  assert.ok(item)
+  assert.equal(item.sha1, sha1a)
+  assert.equal(item.dhash, dhash)
+  assert.equal(item.ahash, ahash)
+  const legacy = normalizeStolenStickerStore({ items: [{ md5: md5a, relPath: 'x.gif' }] })
+  assert.equal(legacy.items[0].sha1, '')
+  assert.equal(legacy.items[0].dhash, '')
+  assert.equal(legacy.items[0].ahash, '')
+})
+
+test('resolveRotateModelCandidates：跨工作区切人设优先默认模型，不继承前任缓存', () => {
+  const got = resolveRotateModelCandidates({
+    personaModel: null,
+    defaultModel: 'default-model',
+    cachedModel: 'old-cached',
+    sessionModel: 'old-session',
+    useDefaultModel: false,
+    isCrossWorkspace: true,
+  })
+  assert.deepEqual(got, ['default-model', 'old-cached', 'old-session'])
+  assert.equal(got[0], 'default-model')
+})
+
+test('resolveRotateModelCandidates：人设专属模型永远排第一', () => {
+  const got = resolveRotateModelCandidates({
+    personaModel: 'persona-model',
+    defaultModel: 'default-model',
+    cachedModel: 'old-cached',
+    sessionModel: 'old-session',
+    isCrossWorkspace: true,
+  })
+  assert.equal(got[0], 'persona-model')
+  assert.deepEqual(got, ['persona-model', 'default-model', 'old-cached', 'old-session'])
+})
+
+test('resolveRotateModelCandidates：同工作区自动轮换保持原优先级', () => {
+  const got = resolveRotateModelCandidates({
+    personaModel: null,
+    defaultModel: 'default-model',
+    cachedModel: 'old-cached',
+    sessionModel: 'old-session',
+    useDefaultModel: false,
+    isCrossWorkspace: false,
+  })
+  assert.deepEqual(got, ['old-cached', 'old-session', 'default-model'])
+})
+
+test('群友每日视频上限与画图视频超时秒：归一化夹紧、默认值、配额函数再导出与基座提示', () => {
+  const def = {
+    允许画图: true,
+    画图单图超时秒: 90,
+    画图视频超时秒: 240,
+    群友每日视频上限: 5,
+  }
+  const blank = normalizeConfig({}, def)
+  assert.equal(blank.群友每日视频上限, 5)
+  assert.equal(blank.画图视频超时秒, 240)
+
+  assert.equal(normalizeConfig({ 群友每日视频上限: 999 }, def).群友每日视频上限, 50)
+  assert.equal(normalizeConfig({ 群友每日视频上限: -3 }, def).群友每日视频上限, 0)
+  assert.equal(normalizeConfig({ 群友每日视频上限: '12' }, def).群友每日视频上限, 12)
+  assert.equal(normalizeConfig({ 群友每日视频上限: 'abc' }, def).群友每日视频上限, 5)
+  assert.equal(normalizeConfig({ 群友每日视频上限: 7.8 }, def).群友每日视频上限, 7)
+
+  assert.equal(normalizeConfig({ 画图视频超时秒: 999 }, def).画图视频超时秒, 480)
+  assert.equal(normalizeConfig({ 画图视频超时秒: 1 }, def).画图视频超时秒, 60)
+  assert.equal(normalizeConfig({ 画图视频超时秒: '300' }, def).画图视频超时秒, 300)
+  assert.equal(normalizeConfig({ 画图视频超时秒: '' }, def).画图视频超时秒, 240)
+  assert.equal(normalizeConfig({ 画图视频超时秒: true }, def).画图视频超时秒, 240)
+
+  assert.equal(typeof getLocalDateKey, 'function')
+  assert.equal(typeof normalizeVideoQuotaState, 'function')
+  assert.equal(typeof evaluateVideoQuotaGate, 'function')
+  assert.equal(typeof consumeVideoQuota, 'function')
+  const today = getLocalDateKey()
+  const st = consumeVideoQuota({ date: today, used: 0, records: [] }, { todayKey: today, requester: '群友', chat: '群' })
+  assert.equal(st.used, 1)
+  assert.equal(evaluateVideoQuotaGate({ quotaState: st, dailyLimit: 1, todayKey: today }).allow, false)
+  assert.equal(evaluateVideoQuotaGate({ isMaster: true, quotaState: st, dailyLimit: 1, todayKey: today }).allow, true)
+
+  assert.match(BRIDGE_PROTOCOL_PROMPT, /wx_draw/)
+  assert.ok(DEFAULT_PERSONA_FALLBACK.length <= 140)
+
+  const acpPrompt = buildAgySystemPrompt({ enabledTools: ['wx_draw'], personaName: '猫猫' })
+  assert.match(acpPrompt, /wx_draw/)
+  assert.match(acpPrompt, /\[微信桥运行协议\]/)
+})
+
+test('extractMentionedProfilesFromText：入站双通道扫描 @与正文点名，排除主人/已发言人，防邮箱/URL/单字/英文词误伤', () => {
+  const profiles = {
+    wxid_dazei: {
+      name: 'Dazeicang',
+      nickname: '林锃畅',
+      nicknames: ['贼长'],
+      aliases: ['臭狗浣熊'],
+      count: 18,
+      lastSeen: 1000,
+    },
+    wxid_less: {
+      name: 'Less',
+      nickname: '老莱',
+      count: 10,
+      lastSeen: 1000,
+    },
+    wxid_dream: {
+      name: '一次好梦？',
+      nickname: '好梦哥',
+      count: 12,
+      lastSeen: 1000,
+    },
+    wxid_single: {
+      name: '大',
+      nickname: '大爷',
+      count: 5,
+      lastSeen: 1000,
+    },
+    wxid_boss: {
+      name: '老板',
+      nickname: '群老板',
+      count: 5,
+      lastSeen: 1000,
+    },
+    wxid_master: {
+      name: '继德',
+      nickname: '主人测试脏数据',
+      count: 99,
+      lastSeen: 1000,
+    },
+  }
+  const isMasterFn = (id, nm) => id === 'wxid_master' || nm === '继德'
+
+  // 1) 主人轮 @Dazeicang（带微信 \u2005 零宽空格），且 Dazeicang 未发言
+  const batchText = '（「哈基龙粉丝群」刚才在聊：\n[04:29] 继德：@Dazeicang\u2005他的外号叫什么'
+  const hitAt = extractMentionedProfilesFromText(batchText, profiles, { isMasterFn })
+  assert.equal(hitAt.length, 1)
+  assert.equal(hitAt[0].key, 'wxid_dazei')
+  assert.equal(hitAt[0].matchedBy, 'at')
+  assert.equal(hitAt[0].matchedTerm, 'Dazeicang')
+  // 纯只读：绝不修改 profiles.count 或 lastSeen
+  assert.equal(profiles.wxid_dazei.count, 18)
+  assert.equal(profiles.wxid_dazei.lastSeen, 1000)
+
+  // 2) 中文紧跟助词（@Dazeicang的外号 / @贼长今天来吗）与唯一子串（@好梦）
+  const hitNoSpace = extractMentionedProfilesFromText('@Dazeicang的外号和 @好梦 的外号', profiles, { isMasterFn })
+  assert.deepEqual(hitNoSpace.map((x) => x.key), ['wxid_dazei', 'wxid_dream'])
+
+  // 3) 正文无 @ 直接提及真名 / 外号 / 别名池 / 曾用名
+  assert.deepEqual(
+    extractMentionedProfilesFromText('林锃畅今天钓鱼去了吗', profiles, { isMasterFn }).map((x) => [x.key, x.matchedBy]),
+    [['wxid_dazei', 'text']],
+  )
+  assert.deepEqual(
+    extractMentionedProfilesFromText('臭狗浣熊是谁呀', profiles, { isMasterFn }).map((x) => [x.key, x.matchedBy]),
+    [['wxid_dazei', 'text']],
+  )
+
+  // 4) 常见英文词大小写护栏：more or less 不误中，Less今天来吗 与 @less 命中
+  assert.deepEqual(extractMentionedProfilesFromText('this is more or less fine', profiles, { isMasterFn }), [])
+  assert.deepEqual(
+    extractMentionedProfilesFromText('Less今天来了吗', profiles, { isMasterFn }).map((x) => x.key),
+    ['wxid_less'],
+  )
+  assert.deepEqual(
+    extractMentionedProfilesFromText('@less 出来冒泡', profiles, { isMasterFn }).map((x) => x.key),
+    ['wxid_less'],
+  )
+
+  // 5) 防误伤：邮箱、URL、单字裸词、高频停用词（老板）、行首发言署名、群批标题均不误触发
+  assert.deepEqual(
+    extractMentionedProfilesFromText('发邮件给 dazeicang@gmail.com 或看 https://demo.test/Dazeicang', profiles, { isMasterFn }),
+    [],
+  )
+  assert.deepEqual(
+    extractMentionedProfilesFromText('今天好大呀，老板来碗饭', profiles, { isMasterFn }),
+    [],
+  )
+  // 显式 @老板 与 @大 （后跟空格）仍可精准命中
+  assert.deepEqual(
+    extractMentionedProfilesFromText('@老板 @大 出来', profiles, { isMasterFn }).map((x) => x.key),
+    ['wxid_boss', 'wxid_single'],
+  )
+  // 行首发言人 `[04:29] Dazeicang：你好` 不应被通道 B 误判为正文提及
+  assert.deepEqual(
+    extractMentionedProfilesFromText('[04:29] Dazeicang：大家早安', profiles, { isMasterFn }),
+    [],
+  )
+
+  // 6) 排除主人与通道 A 已处理成员
+  assert.deepEqual(
+    extractMentionedProfilesFromText('@继德 继德你看看', profiles, { isMasterFn }),
+    [],
+  )
+  assert.deepEqual(
+    extractMentionedProfilesFromText('@Dazeicang 你好', profiles, {
+      isMasterFn,
+      excludeIds: ['wxid_dazei'],
+    }),
+    [],
+  )
+})
+
+test('queryPersonProfiles：只读查人/清单/跨人设分桶附注，严防 wxid、路径与主人泄露', () => {
+  const now = 1_760_000_000_000
+  const p1Table = {
+    wxid_demo01: {
+      name: '测试群友A',
+      nickname: '大橘子',
+      nicknames: ['橘子哥'],
+      aliases: ['小橘'],
+      tags: ['爱钓鱼'],
+      note: '常在凌晨冒泡，路径 C:\\Users\\demo\\secret.txt',
+      count: 20,
+      lastSeen: now,
+    },
+    wxid_nonick: {
+      name: '阿明',
+      tags: ['夜猫子'],
+      count: 8,
+      lastSeen: now - 1000,
+    },
+    wxid_master: {
+      name: '主人',
+      nickname: '绝对不能泄露',
+      note: '主人私密信息',
+      count: 99,
+      lastSeen: now,
+    },
+  }
+  const p2Table = {
+    wxid_demo01: {
+      name: '测试群友A',
+      nickname: '大钓锚',
+      count: 15,
+      lastSeen: now,
+    },
+    wxid_nonick: {
+      name: '阿明',
+      nickname: '明明子',
+      count: 6,
+      lastSeen: now,
+    },
+    wxid_only_p2: {
+      name: '小陈',
+      nickname: '陈大厨',
+      count: 5,
+      lastSeen: now,
+    },
+  }
+  const isMasterFn = (id, nm) => id === 'wxid_master' || nm === '主人'
+  const otherBuckets = [{ id: 'p2', label: '测试分桶', table: p2Table }]
+
+  // 1) 当前桶已有外号：精确命中（支持 @前缀 / 别名池 / 曾用名），不串味附注其他桶，且脱敏路径与 wxid
+  const r1 = queryPersonProfiles(p1Table, '@测试群友A', { isMasterFn, otherBuckets, nowMs: now })
+  assert.equal(r1.found, true)
+  assert.equal(r1.mode, 'single')
+  assert.match(r1.text, /测试群友A/)
+  assert.match(r1.text, /外号：大橘子/)
+  assert.match(r1.text, /历史别名：橘子哥/)
+  assert.match(r1.text, /曾用名：小橘/)
+  assert.doesNotMatch(r1.text, /大钓锚/, '当前桶已有外号时不主动混入其他人设外号')
+  assert.doesNotMatch(r1.text, /wxid_demo01/i)
+  assert.doesNotMatch(r1.text, /C:\\Users\\demo/i)
+
+  // 用历史别名反查同样命中
+  assert.equal(queryPersonProfiles(p1Table, '橘子哥', { isMasterFn, nowMs: now }).found, true)
+
+  // 2) 当前桶查到但未设外号：轻量附注其他分桶外号
+  const r2 = queryPersonProfiles(p1Table, '阿明', { isMasterFn, otherBuckets, nowMs: now })
+  assert.equal(r2.found, true)
+  assert.match(r2.text, /外号：暂无/)
+  assert.match(r2.text, /另注：在「测试分桶」记忆里叫“明明子”/)
+  assert.equal(r2.crossBucketNotes.length, 1)
+
+  // 3) 当前桶未查到：只读扫其他分桶附注
+  const r3 = queryPersonProfiles(p1Table, '小陈', { isMasterFn, otherBuckets, nowMs: now })
+  assert.equal(r3.found, false)
+  assert.equal(r3.mode, 'not_found')
+  assert.match(r3.text, /另注：在「测试分桶」记忆里查到 小陈，叫“陈大厨”/)
+  assert.doesNotMatch(r3.text, /wxid_/i)
+
+  // 4) 清单模式（留空 / "*"）：只列非主人有外号熟人
+  const rList = queryPersonProfiles(p1Table, '*', { isMasterFn, otherBuckets, nowMs: now })
+  assert.equal(rList.mode, 'list')
+  assert.match(rList.text, /测试群友A：外号「大橘子」/)
+  assert.doesNotMatch(rList.text, /主人|绝对不能泄露|主人私密/)
+
+  // 5) 安全红线：查主人返回未找到；用 wxid_ 探测拒绝命中
+  const rMaster = queryPersonProfiles(p1Table, '主人', { isMasterFn, otherBuckets, nowMs: now })
+  assert.equal(rMaster.found, false)
+  assert.doesNotMatch(rMaster.text, /绝对不能泄露/)
+  const rWxid = queryPersonProfiles(p1Table, 'wxid_demo01', { isMasterFn, otherBuckets, nowMs: now })
+  assert.equal(rWxid.found, false)
+  assert.match(rWxid.text, /不支持按底层账号标识查询/)
+})
+
+test('parseWxSayNicknameArg：支持箭头/冒号/清空/括号兼容/对象容错与去重', () => {
+  assert.deepEqual(parseWxSayNicknameArg('测试群友A -> 大橘子'), [
+    { action: 'set', target: '测试群友A', nickname: '大橘子' },
+  ])
+  assert.deepEqual(parseWxSayNicknameArg('@测试群友A => 钓鱼佬；Less:老莱'), [
+    { action: 'set', target: '测试群友A', nickname: '钓鱼佬' },
+    { action: 'set', target: 'Less', nickname: '老莱' },
+  ])
+  assert.deepEqual(parseWxSayNicknameArg('删:测试群友A'), [
+    { action: 'clear', target: '测试群友A', nickname: '' },
+  ])
+  assert.deepEqual(parseWxSayNicknameArg('测试群友A -> 原名'), [
+    { action: 'clear', target: '测试群友A', nickname: '' },
+  ])
+  // 括号暗记兼容
+  assert.deepEqual(parseWxSayNicknameArg('[记外号: 测试群友A -> 大橘子]'), [
+    { action: 'set', target: '测试群友A', nickname: '大橘子' },
+  ])
+  // 裸外号与裸清空词防误清
+  assert.deepEqual(parseWxSayNicknameArg('大橘子'), [
+    { action: 'set', target: '', nickname: '大橘子' },
+  ])
+  assert.deepEqual(parseWxSayNicknameArg('无'), [])
+  // 运行时对象容错 + 去重
+  assert.deepEqual(
+    parseWxSayNicknameArg([
+      { target: '@测试群友A', nickname: '大橘子' },
+      '测试群友A -> 大橘子',
+      { target: 'Less', action: 'clear' },
+    ]),
+    [
+      { action: 'set', target: '测试群友A', nickname: '大橘子' },
+      { action: 'clear', target: 'Less', nickname: '' },
+    ],
+  )
+})
+
+test('GROUP_SLIM_TOOLS & isAllowedForeignTool & 基座/AGY 提示：wx_profile 只读放行与 wx_say.set_nickname 护栏', () => {
+  assert.equal(GROUP_SLIM_TOOLS.includes('wx_profile'), true)
+  assert.equal(GROUP_SLIM_TOOLS.includes('wx_nickname'), false)
+
+  // wx_profile 外人轮：正常查询放行；跨聊、路径参数、路径探测、wxid 探测均拦截
+  assert.equal(isAllowedForeignTool('wx_profile', {}, { currentChat: '测试群' }).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_profile', { query: '测试群友A' }, { currentChat: '测试群' }).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_profile', { query: '*' }, { currentChat: '测试群' }).allowed, true)
+  assert.equal(isAllowedForeignTool('wx_profile', { query: '测试群友A', chat: '主人私聊' }, { currentChat: '测试群' }).allowed, false)
+  assert.equal(isAllowedForeignTool('wx_profile', { query: '测试群友A', path: 'C:\\secret.json' }, { currentChat: '测试群' }).allowed, false)
+  assert.equal(isAllowedForeignTool('wx_profile', { query: 'C:\\Users\\demo\\.dsh\\wechat-profiles.json' }, { currentChat: '测试群' }).allowed, false)
+  assert.equal(isAllowedForeignTool('wx_profile', { query: '../master-notes.md' }, { currentChat: '测试群' }).allowed, false)
+  assert.equal(isAllowedForeignTool('wx_profile', { query: 'wxid_demo01' }, { currentChat: '测试群' }).allowed, false)
+
+  // wx_say.set_nickname 外人轮：正常放行，夹带路径或跨聊拦截
+  assert.equal(
+    isAllowedForeignTool('wx_say', { text: '叫你大橘子', set_nickname: '测试群友A -> 大橘子' }, { currentChat: '测试群' }).allowed,
+    true,
+  )
+  assert.equal(
+    isAllowedForeignTool('wx_say', { text: '叫你大橘子', set_nickname: 'Dazeicang -> 大橘子', path: 'C:/a.txt' }, { currentChat: '测试群' }).allowed,
+    false,
+  )
+
+  // BRIDGE_PROTOCOL_PROMPT 与 buildAgySystemPrompt 同步含 wx_profile 与 set_nickname
+  assert.match(BRIDGE_PROTOCOL_PROMPT, /wx_profile/)
+  assert.match(BRIDGE_PROTOCOL_PROMPT, /set_nickname/)
+  assert.ok(BRIDGE_PROTOCOL_PROMPT.length >= 400 && BRIDGE_PROTOCOL_PROMPT.length <= 1000, `协议长度越界：${BRIDGE_PROTOCOL_PROMPT.length}`)
+
+  const agyPrompt = buildAgySystemPrompt({ enabledTools: ['wx_say', 'wx_profile'], personaName: '基米奈' })
+  assert.match(agyPrompt, /wx_profile/)
+  assert.match(agyPrompt, /set_nickname/)
+})
+
+test('批次3：SAFE_CONFIG_KEYS 含新增通用策略键，不含 AI乒乓账号 与隐私键', async () => {
+  const { SAFE_CONFIG_KEYS } = await import(new URL('../lib/host_ops.js', import.meta.url).href)
+  for (const k of ['偷图需审核', '人设独立记忆', '主人点名自动切人设']) {
+    assert.ok(SAFE_CONFIG_KEYS.includes(k), `SAFE_CONFIG_KEYS 应包含 ${k}`)
+  }
+  for (const k of ['AI乒乓账号', '令牌', '主人', '主人显示名', '绑定', '屏蔽规则', '反重力主人附目录']) {
+    assert.ok(!SAFE_CONFIG_KEYS.includes(k), `SAFE_CONFIG_KEYS 不应包含 ${k}`)
+  }
+})
+
+test('parseVisionImageCategory：识别梗图/截图/照片/插画并彻底剥离内部标签', () => {
+  assert.deepEqual(parseVisionImageCategory('[图类:梗图] 熊猫头配字“就这？”'), {
+    category: 'meme', cleanDesc: '熊猫头配字“就这？”',
+  })
+  assert.deepEqual(parseVisionImageCategory('【图类：截图】 桌面窗口里写着报错信息'), {
+    category: 'screenshot', cleanDesc: '桌面窗口里写着报错信息',
+  })
+  assert.deepEqual(parseVisionImageCategory('[图类:照片] 傍晚的江边'), {
+    category: 'photo', cleanDesc: '傍晚的江边',
+  })
+  assert.deepEqual(parseVisionImageCategory('[图类:插画] 蓝色头发角色'), {
+    category: 'illustration', cleanDesc: '蓝色头发角色',
+  })
+  assert.deepEqual(parseVisionImageCategory('旧缓存没有类别标签的描述'), {
+    category: 'other', cleanDesc: '旧缓存没有类别标签的描述',
+  })
+  assert.deepEqual(parseVisionImageCategory('[图类:其他] 模糊画面'), {
+    category: 'other', cleanDesc: '模糊画面',
+  })
+  const r = parseVisionImageCategory('  【图类：漫画】 黑白分镜  ')
+  assert.equal(r.category, 'illustration')
+  assert.equal(r.cleanDesc, '黑白分镜')
+  assert.doesNotMatch(r.cleanDesc, /图类/)
+})
+
+test('normalizeInboundMediaItems：新版图片明细混批保序，旧版字段降级兼容', () => {
+  const mixed = normalizeInboundMediaItems({
+    图片: ['C:/in/a.png', 'C:/in/b.gif'],
+    图片类型: '表情包',
+    图片明细: [
+      { path: 'C:/in/a.png', wxKind: 'image', handle: '', md5: 'a'.repeat(32), sender: '甲', staticMemeCandidate: true },
+      { path: 'C:/in/b.gif', wxKind: 'sticker', handle: 'a1b2c3d4', md5: 'b'.repeat(32), sender: '乙', staticMemeCandidate: false },
+    ],
+  })
+  assert.equal(mixed.length, 2)
+  assert.equal(mixed[0].wxKind, 'image')
+  assert.equal(mixed[0].staticMemeCandidate, true)
+  assert.equal(mixed[1].wxKind, 'sticker')
+  assert.equal(mixed[1].handle, 'a1b2c3d4')
+
+  const legacy = normalizeInboundMediaItems({
+    图片: ['C:/in/c.png', 'C:/in/d.jpg'],
+    图片类型: '表情包',
+    sender: '测试员',
+    表情引用: [{ path: 'C:/in/c.png', handle: 'deadbeef', md5: 'c'.repeat(32), kind: 'sticker' }],
+  })
+  assert.equal(legacy.length, 2)
+  assert.equal(legacy[0].wxKind, 'sticker')
+  assert.equal(legacy[0].handle, 'deadbeef')
+  assert.equal(legacy[1].wxKind, 'sticker')
+  assert.equal(legacy[0].sender, '测试员')
+
+  const legacyPhoto = normalizeInboundMediaItems({
+    图片: ['C:/in/e.jpg'],
+    图片类型: '图片',
+  })
+  assert.equal(legacyPhoto.length, 1)
+  assert.equal(legacyPhoto[0].wxKind, 'image')
+  assert.equal(legacyPhoto[0].staticMemeCandidate, true)
+})
+
+test('静态梗图升格判定：仅 image+meme+候选+开关放行升格，截图/照片/插画绝不升格', () => {
+  assert.equal(classifyInboundMediaBranch({ wxKind: 'sticker', category: 'other' }), 'sticker')
+  assert.equal(classifyInboundMediaBranch({
+    wxKind: 'image', category: 'meme', staticMemeCandidate: true, 静态梗图可偷: true,
+  }), 'meme_image')
+  assert.equal(classifyInboundMediaBranch({
+    wxKind: 'image', category: 'meme', staticMemeCandidate: false, 静态梗图可偷: true,
+  }), 'image')
+  assert.equal(classifyInboundMediaBranch({
+    wxKind: 'image', category: 'meme', staticMemeCandidate: true, 静态梗图可偷: false,
+  }), 'image')
+  for (const category of ['screenshot', 'photo', 'illustration', 'other']) {
+    assert.equal(classifyInboundMediaBranch({
+      wxKind: 'image', category, staticMemeCandidate: true, 静态梗图可偷: true,
+    }), 'image', category)
+  }
+  assert.equal(classifyInboundMediaBranch({ wxKind: 'doc_page', category: 'other' }), 'special')
+  assert.equal(classifyInboundMediaBranch({ wxKind: 'video_grid', category: 'other' }), 'special')
+})
+
+test('injectMediaDescriptionsIntoText：多图占位一对一替换且剩余条目自动前置', () => {
+  const text = '[10:00] 甲：（发来一张图片）\n[10:01] 乙：（发来一个表情包）'
+  const summaries = [
+    '[对方发来一张截图：聊天报错界面，图引用 [图#11111111]]',
+    '[对方发来一个表情包：熊猫头摊手，表情包引用 [表情包#22222222]]',
+  ]
+  const out = injectMediaDescriptionsIntoText(text, summaries)
+  const lines = out.split('\n')
+  assert.equal(lines.length, 2)
+  assert.match(lines[0], /一张截图/)
+  assert.match(lines[0], /图引用 \[图#11111111\]/)
+  assert.doesNotMatch(lines[0], /表情包/)
+  assert.match(lines[1], /一个表情包/)
+  assert.match(lines[1], /表情包引用 \[表情包#22222222\]/)
+  assert.doesNotMatch(lines[1], /发来一张图片/)
+
+  const noPlaceholder = '（引用了一张图片）看这张图'
+  const withExtra = injectMediaDescriptionsIntoText(noPlaceholder, [
+    '[对方发来一张截图：一]',
+    '[对方发来一张照片：二]',
+  ])
+  assert.equal(withExtra, '[对方发来一张截图：一]\n[对方发来一张照片：二]\n（引用了一张图片）看这张图')
+})
+
+test('injectMediaDescriptionsIntoText：视频拼图前置独立行，普通图片占位不串位', () => {
+  const text = '[10:00] 甲：（发来一张图片）\n[10:01] 乙：（发来一张图片）'
+  const out = injectMediaDescriptionsIntoText(text, [
+    { summary: '[对方发来一段视频的关键帧画面拼图：第一帧有人举手]', wxKind: 'video_grid', isQuote: false },
+    { summary: '[对方发来一张截图：聊天窗口报错]', wxKind: 'image', isQuote: false },
+  ])
+  const lines = out.split('\n')
+  assert.equal(lines.length, 3)
+  assert.match(lines[0], /关键帧画面拼图/)
+  assert.doesNotMatch(lines[0], /聊天窗口报错/)
+  assert.match(lines[1], /聊天窗口报错/)
+  assert.doesNotMatch(lines[1], /关键帧画面拼图/)
+  assert.match(lines[2], /（发来一张图片）/, '普通图片摘要只消耗应占的占位，不吞掉视频拼图或额外占位')
+})
+
+test('injectMediaDescriptionsIntoText：引用图与普通图片按类型各归各位', () => {
+  const text = '甲：（引用了一张图片）看这个\n乙：（发来一张图片）'
+  const out = injectMediaDescriptionsIntoText(text, [
+    { summary: '[对方发来一张截图：普通截图]', wxKind: 'image', isQuote: false },
+    { summary: '[对方发来一张照片：被引用的照片]', wxKind: 'image', isQuote: true },
+  ])
+  assert.match(out, /甲：\[对方发来一张照片：被引用的照片\]看这个/)
+  assert.match(out, /乙：\[对方发来一张截图：普通截图\]/)
+  assert.doesNotMatch(out, /引用了一张图片|发来一张图片/)
+  assert.ok(out.indexOf('被引用的照片') < out.indexOf('普通截图'))
+})
+
+test('injectMediaDescriptionsIntoText：原生表情包替换吸收旧短号，不残留双短号', () => {
+  const text = '甲：（发来一个表情包） [表情包#deadbeef]'
+  const out = injectMediaDescriptionsIntoText(text, [
+    { summary: '[对方发来一个表情包：熊猫头摊手，表情包引用 [表情包#12345678]]', wxKind: 'sticker', isQuote: false },
+  ])
+  assert.match(out, /熊猫头摊手/)
+  assert.doesNotMatch(out, /deadbeef/)
+  assert.doesNotMatch(out, /（发来一个表情包）/)
+  assert.equal((out.match(/\[表情包#[0-9a-f]{8}\]/g) || []).length, 1)
+  assert.match(out, /\[表情包#12345678\]/)
+
+  const quoteOut = injectMediaDescriptionsIntoText('（引用了一个表情包） [表情包#deadbeef]', [
+    { summary: '[对方发来一个表情包：引用旧图 [表情包#12345678]]', wxKind: 'sticker', isQuote: true },
+  ])
+  assert.doesNotMatch(quoteOut, /deadbeef/)
+  assert.equal((quoteOut.match(/\[表情包#[0-9a-f]{8}\]/g) || []).length, 1)
+})
+
+test('host.js：出站 groupId 在途锁定与成功 ack 解锁唤醒等待者', () => {
+  const host源码 = 读宿主全部源码()
+  const 段 = host源码.slice(
+    host源码.indexOf('const 取在途出站组'),
+    host源码.indexOf('const 回补未确认私聊'),
+  )
+  assert.match(段, /const 取在途出站组 = \(现在\) =>/)
+  assert.match(段, /const unlockAt = 时间 \+ 90_000/)
+  assert.match(段, /if \(旧 === undefined \|\| unlockAt < 旧\) 在途组\.set\(组, unlockAt\)/)
+  assert.match(段, /const 有可发出站 = \(\) =>/)
+  assert.match(段, /const 在途组 = 取在途出站组\(现在\)/)
+  assert.match(段, /return !组 \|\| !在途组\.has\(组\)/)
+  assert.match(段, /const 已给组 = new Set\(取在途出站组\(现在\)\.keys\(\)\)/)
+  assert.match(段, /if \(组 && 在途组\.has\(组\)\) 纳入\(Number\(在途组\.get\(组\)\)\)/)
+
+  const ack段 = host源码.slice(
+    host源码.indexOf("路线(`${路由前缀}/outbox/ack`"),
+    host源码.indexOf('// —— 设置页用 ——'),
+  )
+  assert.match(ack段, /const 已认领项 = 找交付项\(来\)/)
+  assert.match(ack段, /if \(已认领项\) 唤醒出站等待者\(\)/)
+  // 成功 ack 不再只走失败分支才唤醒：唤醒必须在 if (!成 && 已认领项) 外面
+  const 唤醒位置 = ack段.indexOf('if (已认领项) 唤醒出站等待者()')
+  assert.ok(唤醒位置 > ack段.indexOf('if (!成 && 已认领项)'))
+})

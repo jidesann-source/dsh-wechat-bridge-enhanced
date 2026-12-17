@@ -14,7 +14,10 @@ import time
 import re
 
 HINT_MENTION = "（有人点你名了，必须回。）"
-HINT_MIXED_OWNER = "（主人在这批里说了话；这几句是他说的。）"
+HINT_MIXED_OWNER = (
+    "（注意：同批里还有其他群友发言已省略；主人可能正在回复别人。"
+    "如果没点名你，或明显是在跟别人聊，直接回 [不回]，别抢话。）"
+)
 HINT_PLAIN = "（攒着发你的；想接就短说或连发几句，不写长篇大论，不接回 [不回]）"
 
 # 「[不回]」的几种写法：方括号、中文六角括号，中间允许空格
@@ -69,8 +72,41 @@ def resolve_mention_aliases(cfg_aliases, cli_aliases=None):
     return out
 
 
+# 可选前置 @某人：兼容昵称内带空格（如「@Fish Rice /状态」），仅当后续为 / 命令或用量的查账问句时才剥离
+_RE_MASTER_MENTION_PREFIX = re.compile(
+    r"^@[^\r\n/／]{1,32}?[\s\u2005]+(?=[/／]|(?:用量|花费|花了多少|花了多少钱|消耗|用了多少|token|tokens)\s*$)",
+    re.IGNORECASE,
+)
+_RE_MASTER_AT_FALLBACK = re.compile(r"^@[^\s/／]{1,32}\s+")
+
 _RE_MASTER_PERSONA_CMD = re.compile(
-    r"^(?:@[^\s/／]{1,32}[\s\u2005]+)?[/／](?:人设|角色|persona)(?:\s+(.*))?$",
+    r"^[/／](?:人设|角色|persona)(?:\s+(.*))?$",
+    re.IGNORECASE,
+)
+_RE_MASTER_HELP_CMD = re.compile(
+    r"^[/／](?:\?|？|help|帮助|命令|指令)$",
+    re.IGNORECASE,
+)
+_RE_MASTER_STATUS_CMD = re.compile(
+    r"^[/／](?:状态|status)$",
+    re.IGNORECASE,
+)
+_RE_MASTER_MUTE_CMD = re.compile(
+    r"^[/／](?:静音|闭嘴|免打扰|mute)(?:\s+(.*))?$",
+    re.IGNORECASE,
+)
+_RE_USAGE_QUERY_CMD = re.compile(
+    r"^[/／]?(?:用量|花费|花了多少|花了多少钱|消耗|用了多少|token|tokens)\s*$",
+    re.IGNORECASE,
+)
+_RE_MASTER_ROTATE_CMD = re.compile(
+    r"^[/／](?:新会话|换房|new|rotate)"
+    r"(?:\s+(?:清空|干净|不带记忆|纯新|无记忆|clean|fresh|全部|全换|所有|all)){0,2}$",
+    re.IGNORECASE,
+)
+_RE_MASTER_MUTE_UNMUTE = re.compile(r"^(?:恢复|取消|解除|关闭|off|unmute|resume|0)$", re.IGNORECASE)
+_RE_MASTER_MUTE_DURATION = re.compile(
+    r"^(\d+(?:\.\d+)?)\s*(m|min|mins|分|分钟|h|hr|hrs|小时)?$",
     re.IGNORECASE,
 )
 _PERSONA_CMD_GLOBAL = frozenset({"全局", "默认会话", "global"})
@@ -80,9 +116,71 @@ _PERSONA_CMD_KEEP = frozenset({"保留记忆", "带记忆", "keep"})
 _PERSONA_CMD_LIST = frozenset({"列表", "查看", "list", "ls"})
 
 
+def _clean_master_body(text):
+    """剥掉可选前置 @某人（兼容空格昵称）后的净命令文本，与 JS extractMasterCommandBody 对齐。"""
+    s = str(text or "").replace("\u2005", " ").strip()
+    if not s:
+        return ""
+    s = _RE_MASTER_MENTION_PREFIX.sub("", s, count=1).strip()
+    s = _RE_MASTER_AT_FALLBACK.sub("", s, count=1).strip()
+    return s
+
+
+def _is_master_mute_command(s):
+    """校验 /静音 命令语法与边界（无尾参=30 分钟；单尾参=恢复词或 1..1440 分钟）。"""
+    m = _RE_MASTER_MUTE_CMD.match(s)
+    if not m:
+        return False
+    tail = (m.group(1) or "").strip()
+    if not tail:
+        return True
+    tokens = [t for t in tail.split() if t]
+    if len(tokens) != 1:
+        return False
+    tok = tokens[0]
+    if _RE_MASTER_MUTE_UNMUTE.match(tok):
+        return True
+    tm = _RE_MASTER_MUTE_DURATION.match(tok)
+    if not tm:
+        return False
+    try:
+        num = float(tm.group(1))
+    except ValueError:
+        return False
+    unit = (tm.group(2) or "").lower()
+    minutes = int(math.floor(num * (60 if unit in ("h", "hr", "hrs", "小时") else 1) + 0.5))
+    return 1 <= minutes <= 1440
+
+
+def is_fast_command(text, is_master=False):
+    """单一入口：判断是否为可跳过管线秒直通宿主的快捷命令。
+
+    - 纯查账问句（用量 / /用量 等）不限主人，一律命中；
+    - 其余仅主人命中：帮助（/?）、状态（/状态）、静音（/静音）、换房（/新会话）、人设（/人设）。
+    """
+    s = _clean_master_body(text)
+    if not s:
+        return False
+    if _RE_USAGE_QUERY_CMD.match(s):
+        return True
+    if not is_master:
+        return False
+    if _RE_MASTER_HELP_CMD.match(s):
+        return True
+    if _RE_MASTER_STATUS_CMD.match(s):
+        return True
+    if _is_master_mute_command(s):
+        return True
+    if _RE_MASTER_ROTATE_CMD.match(s):
+        return True
+    if is_master_persona_command(s):
+        return True
+    return False
+
+
 def is_master_persona_command(text):
     """纯函数：判断一条微信原文是否为纯「/人设」主人快捷指令（供桥接秒直通宿主）。"""
-    s = str(text or "").replace("\u2005", " ").strip()
+    s = _clean_master_body(text)
     if not s:
         return False
     m = _RE_MASTER_PERSONA_CMD.match(s)
@@ -155,6 +253,19 @@ def resolve_chat_mention_aliases(global_aliases, mention_map, chat="", chat_id="
     if is_master_sender and mm["masterSwitchWords"]:
         merged = resolve_mention_aliases(merged, mm["masterSwitchWords"])
     return merged
+
+
+def has_mention_alias(text, aliases):
+    """判断消息原文是否命中任一唤醒词/触发词（ASCII 字母不区分大小写）。"""
+    raw = str(text or "")
+    if not raw or not aliases:
+        return False
+    low = raw.lower()
+    for alias in aliases:
+        token = str(alias or "").strip()
+        if token and token.lower() in low:
+            return True
+    return False
 
 
 def build_self_names(aliases, nick_name="", remark=""):
@@ -684,7 +795,6 @@ COOLDOWN_FACTOR = 1.4            # 连聊降温倍率：常态基准 ×1.4（上
 COOLDOWN_RESET_SEC = 180.0       # 超过 3 分钟没开口，连聊计数自动归零
 # AI 乒乓防线：专治同群多 AI 无限互聊，同时不拉黑（真人顶号与群友聊天零影响）。
 AI_PINGPONG_LIMIT = 2            # 与标记 AI 号纯互聊（无真人/主人插话）满 2 轮即停火
-SOLO_PINGPONG_LIMIT = 4          # 未知单一非主人账号纯 1v1 互聊满 4 轮兜底停火
 AI_PINGPONG_COOL_SEC = 300.0     # 停火默认冷却 5 分钟（主人或真人插话立即提前解冻）
 MENTION_SILENCE_SEC = 5.0        # 点名：只要静默 5 秒就发
 FLOOD_WINDOW_SEC = 60.0          # 刷屏看最近 60 秒
@@ -945,8 +1055,6 @@ def normalize_ai_accounts(raw):
 def _empty_pingpong_state():
     return {
         "ai_streak": 0,
-        "solo_sid": "",
-        "solo_streak": 0,
         "last_reply_at": 0.0,
         "muted_until": 0.0,
         "mute_kind": "",
@@ -954,15 +1062,13 @@ def _empty_pingpong_state():
 
 
 def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
-    """分析本批发言人构成，区分主人 / 标记 AI 号 / 其他真人 / 未知单人 1v1。"""
+    """分析本批发言人构成，区分主人 / 标记 AI 号 / 其他真人。"""
     ai_set = (ai_accounts if isinstance(ai_accounts, (set, frozenset))
               else normalize_ai_accounts(ai_accounts))
     has_master = False
     has_ai = False
     has_other_human = False
     has_human_at = False
-    sender_keys = set()
-    non_ai_keys = set()
     for r in rows or []:
         if not isinstance(r, dict):
             continue
@@ -971,9 +1077,6 @@ def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
         # 无真实发送者 ID 的匿名/系统/撤回占位消息绝不计作真人插话（防止误解冻 AI 乒乓停火）
         if not sid and (not name or name == "群友"):
             continue
-        key = (sid or name).lower()
-        if key:
-            sender_keys.add(key)
         if is_master_fn is not None and is_master_fn(sid, name):
             has_master = True
             continue
@@ -983,49 +1086,38 @@ def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
         has_other_human = True
         if bool(r.get("at")):
             has_human_at = True
-        if key:
-            non_ai_keys.add(key)
     only_ai = bool(has_ai and not has_master and not has_other_human)
-    solo_key = (next(iter(non_ai_keys))
-                if (not has_master and not has_ai and len(non_ai_keys) == 1)
-                else "")
     return {
         "has_master": has_master,
         "has_ai": has_ai,
         "has_other_human": has_other_human,
         "has_human_at": has_human_at,
         "only_ai": only_ai,
-        "solo_key": solo_key,
-        "sender_keys": frozenset(sender_keys),
     }
 
 
 def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
                         ai_limit=AI_PINGPONG_LIMIT,
-                        solo_limit=SOLO_PINGPONG_LIMIT,
                         cool_sec=AI_PINGPONG_COOL_SEC,
                         require_human_at_release=False):
-    """AI 乒乓防线闸门（纯函数，不修改入参）。
+    """AI 乒乓防线闸门（纯函数，不修改入参；仅对标记 AI 号生效，绝不误伤真人）。
 
     返回 (blocked, reason, remaining_sec, new_state, batch_tag)：
       - ai_limit <= 0：防线关闭，一律放行。
       - 停火冷却期中：
           * 冷却期满 -> 自动解除并放行 ("expired")
           * 主人发言 -> 立即解冻并放行 ("master_release")
-          * ai_list 停火时任意非 AI 真人发言 -> 立即解冻并放行 ("human_release")
-          * solo_1v1 停火时除 solo_sid 外的其他人发言 -> 立即解冻并放行 ("other_release")
-          * 否则（仍是 AI 号或那个 solo 人，哪怕 @ 我或喊名字）-> 拦截跳过！
+          * 任意非 AI 真人发言 -> 立即解冻并放行 ("human_release")
+          * 否则（仍只有标记 AI 号，哪怕 @ 我或喊名字）-> 拦截跳过！
       - 非停火期：超过闲置窗口自动清旧计数；有真人/主人发言清 ai_streak；
         已满阈值且无真人插话 -> 进入停火并拦截。
     """
     now = float(now)
     n_ai = max(0, int(ai_limit or 0))
-    n_solo = max(0, int(solo_limit or 0))
     n_cool = max(0.0, float(cool_sec or 0.0))
     info = classify_batch_senders(rows, ai_accounts, is_master_fn)
     batch_tag = {
         "only_ai": info["only_ai"],
-        "solo_key": info["solo_key"],
         "has_human": bool(info["has_master"] or info["has_other_human"]),
     }
 
@@ -1036,8 +1128,6 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
     if isinstance(state, dict):
         cur.update({
             "ai_streak": max(0, int(state.get("ai_streak") or 0)),
-            "solo_sid": str(state.get("solo_sid") or "").strip().lower(),
-            "solo_streak": max(0, int(state.get("solo_streak") or 0)),
             "last_reply_at": float(state.get("last_reply_at") or 0.0),
             "muted_until": float(state.get("muted_until") or 0.0),
             "mute_kind": str(state.get("mute_kind") or ""),
@@ -1050,14 +1140,9 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
             return False, "expired", 0.0, _empty_pingpong_state(), batch_tag
         if info["has_master"]:
             return False, "master_release", 0.0, _empty_pingpong_state(), batch_tag
-        if cur["mute_kind"] == "ai_list":
-            human_can_release = info["has_human_at"] if require_human_at_release else info["has_other_human"]
-            if human_can_release:
-                return False, "human_release", 0.0, _empty_pingpong_state(), batch_tag
-        if cur["mute_kind"] == "solo_1v1":
-            other_present = any(k != cur["solo_sid"] for k in info["sender_keys"])
-            if other_present or info["has_ai"]:
-                return False, "other_release", 0.0, _empty_pingpong_state(), batch_tag
+        human_can_release = info["has_human_at"] if require_human_at_release else info["has_other_human"]
+        if human_can_release:
+            return False, "human_release", 0.0, _empty_pingpong_state(), batch_tag
         rem = max(0.0, cur["muted_until"] - now)
         return True, cur["mute_kind"] or "ai_list", rem, cur, batch_tag
 
@@ -1068,9 +1153,6 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
 
     if info["has_master"] or info["has_other_human"]:
         cur["ai_streak"] = 0
-    if not info["solo_key"] or info["solo_key"] != cur["solo_sid"]:
-        cur["solo_sid"] = ""
-        cur["solo_streak"] = 0
 
     if info["only_ai"] and cur["ai_streak"] >= n_ai and not cur.get("keep_alive"):
         if n_cool > 0.0:
@@ -1079,18 +1161,7 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
             return True, "ai_list", n_cool, cur, batch_tag
         return True, "ai_list", 0.0, cur, batch_tag
 
-    if n_solo > 0 and info["solo_key"] and info["solo_key"] == cur["solo_sid"] and cur["solo_streak"] >= n_solo and not cur.get("keep_alive"):
-        if n_cool > 0.0:
-            cur["muted_until"] = now + n_cool
-            cur["mute_kind"] = "solo_1v1"
-            return True, "solo_1v1", n_cool, cur, batch_tag
-        return True, "solo_1v1", 0.0, cur, batch_tag
-
-    wrapup = False
-    if info["only_ai"] and (cur["ai_streak"] + 1) >= n_ai:
-        wrapup = True
-    elif n_solo > 0 and info["solo_key"] and info["solo_key"] == cur["solo_sid"] and (cur["solo_streak"] + 1) >= n_solo:
-        wrapup = True
+    wrapup = bool(info["only_ai"] and (cur["ai_streak"] + 1) >= n_ai)
     batch_tag["wrapup"] = wrapup
 
     return False, "", 0.0, cur, batch_tag
@@ -1098,13 +1169,11 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
 
 def record_pingpong_reply(state, batch_tag, now,
                           ai_limit=AI_PINGPONG_LIMIT,
-                          solo_limit=SOLO_PINGPONG_LIMIT,
                           cool_sec=AI_PINGPONG_COOL_SEC,
                           keep_alive=False):
     """小鲸鱼真实发出一条群回复后，更新乒乓计数；若 keep_alive=True 则尊重模型自主续聊，不挂停火冷却。"""
     now = float(now)
     n_ai = max(0, int(ai_limit or 0))
-    n_solo = max(0, int(solo_limit or 0))
     n_cool = max(0.0, float(cool_sec or 0.0))
     if n_ai <= 0 or not isinstance(batch_tag, dict):
         return _empty_pingpong_state()
@@ -1113,8 +1182,6 @@ def record_pingpong_reply(state, batch_tag, now,
     if isinstance(state, dict):
         cur.update({
             "ai_streak": max(0, int(state.get("ai_streak") or 0)),
-            "solo_sid": str(state.get("solo_sid") or "").strip().lower(),
-            "solo_streak": max(0, int(state.get("solo_streak") or 0)),
             "last_reply_at": float(state.get("last_reply_at") or 0.0),
             "muted_until": float(state.get("muted_until") or 0.0),
             "mute_kind": str(state.get("mute_kind") or ""),
@@ -1123,8 +1190,6 @@ def record_pingpong_reply(state, batch_tag, now,
 
     if batch_tag.get("only_ai"):
         cur["ai_streak"] += 1
-        cur["solo_sid"] = ""
-        cur["solo_streak"] = 0
         cur["last_reply_at"] = now
         cur["keep_alive"] = bool(keep_alive)
         if keep_alive:
@@ -1135,25 +1200,7 @@ def record_pingpong_reply(state, batch_tag, now,
             cur["mute_kind"] = "ai_list"
         return cur
 
-    solo_key = str(batch_tag.get("solo_key") or "").strip().lower()
-    if solo_key:
-        cur["ai_streak"] = 0
-        if cur["solo_sid"] == solo_key:
-            cur["solo_streak"] += 1
-        else:
-            cur["solo_sid"] = solo_key
-            cur["solo_streak"] = 1
-        cur["last_reply_at"] = now
-        cur["keep_alive"] = bool(keep_alive)
-        if keep_alive:
-            cur["muted_until"] = 0.0
-            cur["mute_kind"] = ""
-        elif n_solo > 0 and cur["solo_streak"] >= n_solo and n_cool > 0.0:
-            cur["muted_until"] = now + n_cool
-            cur["mute_kind"] = "solo_1v1"
-        return cur
-
-    # 有真人多人或主人参与的正常回复：彻底清零
+    # 有真人或主人参与的正常回复：彻底清零
     return _empty_pingpong_state()
 
 

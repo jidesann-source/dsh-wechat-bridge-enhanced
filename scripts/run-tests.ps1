@@ -4,6 +4,13 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
+# 测试隔离：UTF-8 子进程输出 + 独立临时 DSH_HOME（绝不读写真实 ~\.dsh 私人 profile）。
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+$testHome = Join-Path $env:TEMP ("wxbridge-test-home-" + $PID + "-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $testHome | Out-Null
+$env:DSH_HOME = $testHome
+
 if (-not $Python) {
     $cands = @(
         (Join-Path $env:USERPROFILE ".dsh\bili-humanism\media-runtime\venv\Scripts\python.exe"),
@@ -18,15 +25,25 @@ if (-not $Python) {
 $node = if (Test-Path "C:\Program Files\nodejs\node.exe") { "C:\Program Files\nodejs\node.exe" } else { "node" }
 
 Write-Host "=== 1. Syntax checks ===" -ForegroundColor Cyan
-& $Python -m py_compile "$root\bridge\wechat_bridge.py" "$root\bridge\wx_batch.py" "$root\bridge\wx_media.py" "$root\bridge\wx_ops.py" "$root\bridge\wx_window.py" "$root\bridge\wx_vision.py" "$root\bridge\wx_doc.py" "$root\bridge\wx_agy_usage.py" "$root\bridge\wx_agy_hidden.py"
-& $node --check "$root\lib\host_logic.js"
-& $node --check "$root\lib\host_llm.js"
-& $node --check "$root\lib\host_ops.js"
-& $node --check "$root\lib\vision.js"
-& $node --check "$root\lib\host.js"
-& $node --check "$root\lib\client.js"
-& $node --check "$root\lib\agy_runner.js"
-& $node --check "$root\lib\agy_acp.js"
+$pyFiles = Get-ChildItem -Path "$root\bridge" -Recurse -Filter "*.py" -File | Where-Object {
+    $_.FullName -notmatch '[\\/]__pycache__[\\/]'
+} | Sort-Object FullName
+if ($pyFiles.Count -gt 0) {
+    & $Python -m py_compile @($pyFiles.FullName)
+    if ($LASTEXITCODE -ne 0) { throw "py_compile failed" }
+}
+$jsFiles = Get-ChildItem -Path "$root\lib" -Recurse -Include "*.js","*.mjs" -File | Where-Object {
+    $_.FullName -notmatch '[\\/]client_src[\\/]'
+} | Sort-Object FullName
+foreach ($jf in $jsFiles) {
+    & $node --check $jf.FullName
+    if ($LASTEXITCODE -ne 0) { throw "node --check failed: $($jf.FullName)" }
+}
+$buildClientScript = Join-Path $root "scripts\build-client.mjs"
+if (Test-Path -LiteralPath $buildClientScript -PathType Leaf) {
+    & $node $buildClientScript --check
+    if ($LASTEXITCODE -ne 0) { throw "build-client.mjs --check failed" }
+}
 
 Write-Host "=== 2. Python: test_wx_batch.py ===" -ForegroundColor Cyan
 & $Python "$root\tests\test_wx_batch.py" | Select-Object -Last 4
@@ -44,6 +61,34 @@ Write-Host "=== 3c. Python: test_wx_vision.py ===" -ForegroundColor Cyan
 & $Python "$root\tests\test_wx_vision.py" | Select-Object -Last 6
 if ($LASTEXITCODE -ne 0) { throw "test_wx_vision.py failed" }
 
+Write-Host "=== 3c2. Python: test_wx_wxgf.py ===" -ForegroundColor Cyan
+& $Python "$root\tests\test_wx_wxgf.py" | Select-Object -Last 6
+if ($LASTEXITCODE -ne 0) { throw "test_wx_wxgf.py failed" }
+
+Write-Host "=== 3d. Python: test_wx_agy_usage.py ===" -ForegroundColor Cyan
+& $Python "$root\tests\test_wx_agy_usage.py" | Select-Object -Last 6
+if ($LASTEXITCODE -ne 0) { throw "test_wx_agy_usage.py failed" }
+
+Write-Host "=== 3d2. Python: test_emoji_appmsg_type8.py ===" -ForegroundColor Cyan
+& $Python "$root\tests\test_emoji_appmsg_type8.py" | Select-Object -Last 4
+if ($LASTEXITCODE -ne 0) { throw "test_emoji_appmsg_type8.py failed" }
+
+Write-Host "=== 3d3. Python: logging & trace tests ===" -ForegroundColor Cyan
+& $Python "$root\tests\test_wx_logger.py" | Select-Object -Last 6
+if ($LASTEXITCODE -ne 0) { throw "test_wx_logger.py failed" }
+& $Python "$root\tests\test_trace_and_media_logging.py" | Select-Object -Last 6
+if ($LASTEXITCODE -ne 0) { throw "test_trace_and_media_logging.py failed" }
+
+Write-Host "=== 3e. Python: arch guard tests ===" -ForegroundColor Cyan
+& $Python "$root\tests\test_arch_wx_win.py" | Select-Object -Last 6
+if ($LASTEXITCODE -ne 0) { throw "test_arch_wx_win.py failed" }
+& $Python "$root\tests\test_arch_wechat_bridge.py" | Select-Object -Last 6
+if ($LASTEXITCODE -ne 0) { throw "test_arch_wechat_bridge.py failed" }
+
+Write-Host "=== 3f. Python: audit 2026-12-18 regression tests ===" -ForegroundColor Cyan
+& $Python "$root\tests\test_audit_20261218.py" | Select-Object -Last 12
+if ($LASTEXITCODE -ne 0) { throw "test_audit_20261218.py failed" }
+
 Write-Host "=== 4. Node: test_host_logic.mjs ===" -ForegroundColor Cyan
 & $node --test "$root\tests\test_host_logic.mjs" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { throw "test_host_logic.mjs failed" }
@@ -55,5 +100,25 @@ if ($LASTEXITCODE -ne 0) { throw "test_vision/test_bili_qr failed" }
 Write-Host "=== 5b. Node: test_agy_acp.mjs & test_agy_host_wiring.mjs ===" -ForegroundColor Cyan
 & $node --test "$root\tests\test_agy_acp.mjs" "$root\tests\test_agy_host_wiring.mjs" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { throw "test_agy_acp/test_agy_host_wiring failed" }
+
+Write-Host "=== 5c. Node: test_draw_web.mjs & test_token_opt_20261201.mjs ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_draw_web.mjs" "$root\tests\test_token_opt_20261201.mjs" | Select-Object -Last 8
+if ($LASTEXITCODE -ne 0) { throw "test_draw_web/test_token_opt_20261201 failed" }
+
+Write-Host "=== 5d. Node: arch guard tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_arch_host_logic.mjs" "$root\tests\test_arch_client_build.mjs" "$root\tests\test_arch_host.mjs" | Select-Object -Last 8
+if ($LASTEXITCODE -ne 0) { throw "Node arch guard tests failed" }
+
+Write-Host "=== 5e. Node: logging & diagnostics tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_host_logger.mjs" "$root\tests\test_trace_propagation.mjs" "$root\tests\test_logs_api_diagnostics.mjs" | Select-Object -Last 8
+if ($LASTEXITCODE -ne 0) { throw "Node logging/diagnostics tests failed" }
+
+Write-Host "=== 5f. Node: meme workbench tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_meme_workbench_logic.mjs" "$root\tests\test_meme_workbench_migration.mjs" "$root\tests\test_meme_workbench_draw_isolation.mjs" "$root\tests\test_meme_workbench_routes.mjs" | Select-Object -Last 8
+if ($LASTEXITCODE -ne 0) { throw "Node meme workbench tests failed" }
+
+Write-Host "=== 5g. Node: audit 2026-12-18 regression tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_audit_20261218.mjs" "$root\tests\test_audit_20261218_workbench.mjs" | Select-Object -Last 10
+if ($LASTEXITCODE -ne 0) { throw "Node audit 2026-12-18 regression tests failed" }
 
 Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green

@@ -13,6 +13,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -77,6 +78,7 @@ async function handlePrompt(msg) {
   const prompt = Array.isArray(params.prompt) ? params.prompt : []
   const text = prompt[0] && typeof prompt[0].text === 'string' ? prompt[0].text : ''
   log('prompt', { sessionId: sessionId, text: text, model: currentModel })
+  if (text.indexOf('__HANG__') >= 0) return
   if (text.indexOf('__CRASH__') >= 0) {
     process.exit(42)
     return
@@ -726,4 +728,106 @@ test('createAgyAcpPool：真实 HTTP MCP + Mock ACP 子进程全链路', async (
   assert.equal(statusAfterDispose.sessions.length, 0)
   assert.equal(statusAfterDispose.totalTurns, 5)
   assert.equal(statusAfterDispose.totalTokens, 780)
+})
+
+test('evaluateAgyGroupPermission：符号链接 / junction 逃逸 schemaDir 被拒绝', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-acp-link-test-'))
+  const schemaDir = join(root, 'schema')
+  const outside = join(root, 'outside')
+  mkdirSync(schemaDir, { recursive: true })
+  mkdirSync(outside, { recursive: true })
+  writeFileSync(join(outside, 'secret.json'), '{}')
+  let linked = false
+  try {
+    symlinkSync(outside, join(schemaDir, 'escape'), process.platform === 'win32' ? 'junction' : 'dir')
+    linked = true
+  } catch {}
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }))
+
+  assert.equal(evaluateAgyGroupPermission({
+    toolCall: { name: 'read_file', args: { Path: join(schemaDir, 'nested', 'ok.json') } },
+  }, { mcpSchemaDir: schemaDir }).allow, true, '不存在的普通子路径仍应放行')
+  if (!linked) return
+  assert.equal(evaluateAgyGroupPermission({
+    toolCall: { name: 'read_file', args: { Path: join(schemaDir, 'escape', 'secret.json') } },
+  }, { mcpSchemaDir: schemaDir }).allow, false)
+  assert.equal(evaluateAgyGroupPermission({
+    toolCall: { name: 'read_file', args: { Path: join(schemaDir, 'escape', 'new.json') } },
+  }, { mcpSchemaDir: schemaDir }).allow, false)
+})
+
+test('createAgyAcpPool：additionalDirectories 摘要变更重建会话，超时熔断仅连续 2 次重启 Worker', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-acp-batch3-test-'))
+  const dataDir = join(root, 'data')
+  const groupGemini = join(dataDir, 'agy-wechat-group-gemini')
+  const dirA = join(root, 'dir-a')
+  const dirB = join(root, 'dir-b')
+  mkdirSync(groupGemini, { recursive: true })
+  mkdirSync(dirA, { recursive: true })
+  mkdirSync(dirB, { recursive: true })
+  const spawnCalls = []
+  const children = []
+  const exited = new Set()
+  const spawnImpl = (cmd, args, options) => {
+    spawnCalls.push({ cmd, args: [...args] })
+    const child = spawn(process.execPath, ['-e', MOCK_ACP_SOURCE], {
+      ...options,
+      env: { ...options.env, MOCK_KIND: 'group', MOCK_LOG: '' },
+    })
+    children.push(child)
+    child.once('exit', () => exited.add(child))
+    return child
+  }
+  const pool = createAgyAcpPool({
+    resolveBin: () => 'C:\\fake\\agy.exe',
+    getMcpUrl: () => 'http://127.0.0.1:1/dsh-wechat-bridge/agy/mcp',
+    mcpAuthToken: 'mcp-secret',
+    dataDir,
+    spawnImpl,
+    resolvePython: () => '',
+    hiddenHelperPath: '',
+    logger: () => {},
+    requestTimeoutMs: 1500,
+    promptTimeoutMs: 180,
+  })
+  t.after(async () => {
+    try { await pool.dispose() } catch {}
+    await waitFor(() => children.every((child) => exited.has(child)), 2000)
+    rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+  })
+
+  const base = {
+    chatKey: 'group:batch3',
+    workerKind: 'group',
+    modelId: 'gemini-4-hydrogen-low',
+  }
+  const r1 = await pool.runTurn({ ...base, additionalDirectories: [dirA], text: '第一轮' })
+  assert.equal(r1.ok, true)
+  const r2 = await pool.runTurn({ ...base, additionalDirectories: [dirA, dirB], text: '换了附目录' })
+  assert.equal(r2.ok, true)
+  assert.notEqual(r2.acpSessionId, r1.acpSessionId, 'additionalDirectories 变更必须重建会话')
+  const r2b = await pool.runTurn({ ...base, additionalDirectories: [dirB, dirA], text: '顺序不同但集合相同' })
+  assert.equal(r2b.ok, true)
+  assert.equal(r2b.acpSessionId, r2.acpSessionId, '规范化排序后摘要一致应复用会话')
+
+  const spawnBeforeTimeout = spawnCalls.length
+  const t1 = await pool.runTurn({ ...base, additionalDirectories: [dirA, dirB], text: '__HANG__' })
+  assert.equal(t1.ok, false)
+  assert.match(String(t1.reason), /超时/)
+  assert.equal(spawnCalls.length, spawnBeforeTimeout, '单次 ACP_TIMEOUT 不应重启 Worker')
+  assert.equal(pool.getStatus().workers.group.alive, true)
+
+  const t2 = await pool.runTurn({ ...base, additionalDirectories: [dirA, dirB], text: '__HANG__' })
+  assert.equal(t2.ok, false)
+  assert.equal(pool.getStatus().workers.group.alive, false, '连续 2 次超时应触发重启（停掉旧 Worker）')
+
+  const okAfter = await pool.runTurn({ ...base, additionalDirectories: [dirA, dirB], text: '恢复成功' })
+  assert.equal(okAfter.ok, true)
+  assert.equal(spawnCalls.length, spawnBeforeTimeout + 1, '重启后下一轮应拉起新 Worker')
+
+  const spawnBeforeAgain = spawnCalls.length
+  const t3 = await pool.runTurn({ ...base, additionalDirectories: [dirA, dirB], text: '__HANG__' })
+  assert.equal(t3.ok, false)
+  assert.equal(spawnCalls.length, spawnBeforeAgain, '成功一轮清零连续超时后，单次超时不得重启')
+  assert.equal(pool.getStatus().workers.group.alive, true)
 })
