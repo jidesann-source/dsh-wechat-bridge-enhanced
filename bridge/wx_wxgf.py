@@ -620,12 +620,17 @@ def decode_wxgf(
         _WXGF_DEADLINE.reset(token)
 
 
+def _frame_is_blank(fr: "Image.Image") -> bool:
+    """RGB 通道极差 <= 2 视为空白帧（与 _choose_nonblank_frame 判定一致）。"""
+    ext = fr.convert("RGB").getextrema()
+    return max(hi - lo for lo, hi in ext) <= 2
+
+
 def _choose_nonblank_frame(frames: List["Image.Image"]) -> Optional["Image.Image"]:
     if not frames:
         return None
     for fr in frames:
-        ext = fr.convert("RGB").getextrema()
-        if max(hi - lo for lo, hi in ext) > 2:
+        if not _frame_is_blank(fr):
             return fr
     return None
 
@@ -640,15 +645,15 @@ def wxgf_to_image_bytes(
 ) -> Optional[Tuple[bytes, str]]:
     """供落盘调用：不透明图返回 (jpeg_bytes, 'jpg')，真半透明图返回 (png_bytes, 'png')。
 
-    静态落盘只需要 1 帧：先以 limit=4 轻量探测非空白帧，仅当这 4 帧全空白时才扩到 24 帧，
-    避免历史上每次都白解 24 帧 PNG 的 CPU / 内存 / 临时盘浪费。
+    静态落盘只需要 1 帧：先以 limit=4 轻量探测非空白帧，仅当确实解出至少 4 帧且前 4 帧全空白时
+    才扩到 24 帧，避免 1 帧纯白静态图重复跑两遍 ffmpeg；无总预算时向 decode_wxgf 原样传 0.0。
     """
     started = time.monotonic()
     deadline = (started + float(total_timeout)) if total_timeout and float(total_timeout) > 0 else 0.0
 
     def _remaining() -> float:
         if not deadline:
-            return WXGF_DEFAULT_TOTAL_TIMEOUT
+            return 0.0
         return max(0.0, deadline - time.monotonic())
 
     res = decode_wxgf(
@@ -658,10 +663,14 @@ def wxgf_to_image_bytes(
     if not res.frames:
         return None
     chosen = _choose_nonblank_frame(res.frames)
-    if chosen is None:
-        # 前 4 帧全空白（可能动图开头有纯白/全透明帧），在剩余预算内才扩大探测。
+    if (
+        chosen is None
+        and len(res.frames) >= 4
+        and all(_frame_is_blank(fr) for fr in res.frames[:4])
+    ):
+        # 至少 4 帧且前 4 帧全空白（可能动图开头有纯白/全透明帧），在剩余预算内才扩大探测。
         remain = _remaining()
-        if remain > 0.05 and (not deadline or remain > 0):
+        if not deadline or remain > 0.05:
             res2 = decode_wxgf(
                 data, limit=24, ffmpeg_exe=ffmpeg_exe,
                 total_timeout=remain, max_bytes=max_bytes, max_pixels=max_pixels,
@@ -669,8 +678,8 @@ def wxgf_to_image_bytes(
             chosen = _choose_nonblank_frame(res2.frames)
             if chosen is None and res2.frames:
                 chosen = res2.frames[0]
-        if chosen is None:
-            chosen = res.frames[0]
+    if chosen is None:
+        chosen = res.frames[0]
 
     buf = io.BytesIO()
     if chosen.mode == "RGBA":

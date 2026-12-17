@@ -45,7 +45,7 @@ syncBuiltinESMExports()
 const { apply } = await import('../lib/host.js')
 const { 路由前缀, 默认配置 } = await import('../lib/host/constants.js')
 const { normalizeConfig } = await import('../lib/logic/config.js')
-const { SAFE_CONFIG_KEYS } = await import('../lib/host_ops.js')
+const { SAFE_CONFIG_KEYS, appendRotatingLog } = await import('../lib/host_ops.js')
 const { createHostLogger, createDiagnosticRedactor, buildDiagnosticBundle } = await import('../lib/host_logger.js')
 
 const 全部上下文 = []
@@ -236,6 +236,84 @@ test('AUD-03：/memes-workbench/open 只发一次性 ticket；兑换 302 + HttpO
   c.dispose()
 })
 
+test('AUD-03b：工作台 Cookie 只认工作台路径，且不绕过 method/Origin/sec-fetch-site/content-type 校验', async () => {
+  const c = makeCtx('http://127.0.0.1:18080')
+  全部上下文.push(c)
+  apply(c.ctx)
+  spawnCalls.length = 0
+  const open = await 调(c, '/memes-workbench/open', {
+    method: 'POST',
+    headers: { ...授权头, origin: 'http://127.0.0.1:18080', 'sec-fetch-site': 'same-origin' },
+    body: {},
+  })
+  assert.equal(open.statusCode, 200)
+  const ticket = new URL(open.json.url).searchParams.get('ticket')
+  assert.ok(ticket)
+  const redeem = await 调(c, `/memes-workbench?ticket=${encodeURIComponent(ticket)}`, {
+    headers: { 'sec-fetch-site': 'none', 'sec-fetch-mode': 'navigate' },
+  })
+  assert.equal(redeem.statusCode, 302)
+  const cookie = String(redeem.headers['set-cookie'] || '').split(';')[0]
+  assert.match(cookie, /^dsh_wxbridge_wb=/)
+
+  const cookieJson = { cookie, 'content-type': 'application/json' }
+  // 只有 Cookie + 合法 JSON 的 POST：凭证成立且请求形态校验通过，工作台路由放行。
+  const allowed = await 调(c, '/memes/packs', { method: 'POST', headers: cookieJson, body: {} })
+  assert.equal(allowed.statusCode, 200, JSON.stringify(allowed.json))
+  assert.equal(allowed.json?.ok, true)
+
+  // 全站配置 / 设置保存 / 桥接启停等管理写路由绝不接受工作台 Cookie。
+  for (const p of ['/config/import-safe', '/save', '/bridge/start', '/bridge/stop']) {
+    const r = await 调(c, p, { method: 'POST', headers: cookieJson, body: {} })
+    assert.equal(r.statusCode, 403, `${p} 不应被工作台 Cookie 放行`)
+    assert.equal(r.json?.ok, false)
+  }
+
+  // method：写路由的 GET 即使带合法 Cookie 也必须 405，不得被 Cookie 覆盖。
+  const wrongMethod = await 调(c, '/memes/packs/create', { method: 'GET', headers: { cookie } })
+  assert.equal(wrongMethod.statusCode, 405)
+
+  // Origin：非同源 Origin 即使 Cookie + 合法 JSON + same-origin 也必须拒绝。
+  const badOrigin = await 调(c, '/memes/packs/create', {
+    method: 'POST',
+    headers: {
+      cookie,
+      'content-type': 'application/json',
+      origin: 'http://evil.example',
+      'sec-fetch-site': 'same-origin',
+    },
+    body: { id: 'audit-bad-origin' },
+  })
+  assert.equal(badOrigin.statusCode, 403)
+
+  // sec-fetch-site：cross-site 即使 Cookie + 同源 Origin + JSON 也必须拒绝。
+  const badSite = await 调(c, '/memes/packs/create', {
+    method: 'POST',
+    headers: {
+      cookie,
+      'content-type': 'application/json',
+      origin: 'http://127.0.0.1:18080',
+      'sec-fetch-site': 'cross-site',
+    },
+    body: { id: 'audit-bad-site' },
+  })
+  assert.equal(badSite.statusCode, 403)
+
+  // content-type：同源浏览器头但非 application/json 的写请求必须拒绝。
+  const badContentType = await 调(c, '/memes/packs/create', {
+    method: 'POST',
+    headers: {
+      cookie,
+      'content-type': 'text/plain',
+      origin: 'http://127.0.0.1:18080',
+      'sec-fetch-site': 'same-origin',
+    },
+    body: { id: 'audit-bad-ct' },
+  })
+  assert.equal(badContentType.statusCode, 403)
+  c.dispose()
+})
+
 test('AUD-04：同一心跳周期连续两次 set_log_level，heartbeat 只取到最新 payload（LWW）', async () => {
   const c = makeCtx('http://127.0.0.1:18080')
   全部上下文.push(c)
@@ -298,4 +376,42 @@ test('AUD-10：同毫秒同 msg 但 fields 不同的两条事件不被 traceTime
   assert.equal(tl.ok, true)
   assert.equal(tl.summary.count, 2, '同一毫秒同 msg 但 fields/raw 不同必须保留两条')
   assert.equal(tl.items.length, 2)
+})
+
+test('AUD-10b：appendRotatingLog 连续写入仍按 2 秒 statAt 校准，目录被删后 catch 清理可自愈', () => {
+  const dir = fs.mkdtempSync(path.join(临时家, 'rot-audit-'))
+  const logPath = path.join(dir, 'host.log')
+  fs.writeFileSync(logPath, '', 'utf8')
+  const 原DateNow = Date.now
+  let now = 1790000000000
+  Date.now = () => now
+  try {
+    const maxBytes = 64 * 1024
+    const chunk = 'A'.repeat(40 * 1024) + '\n'
+    assert.equal(appendRotatingLog(logPath, chunk, { maxBytes, backupCount: 2 }), true)
+    fs.writeFileSync(logPath, '', 'utf8') // 外部截断，但内存缓存仍记着 40KB+
+    now += 500
+    assert.equal(appendRotatingLog(logPath, chunk, { maxBytes, backupCount: 2 }), true)
+    now += 1600 // 距上次真正 stat 已 2.1 秒；距上次 append 仅 1.6 秒
+    assert.equal(appendRotatingLog(logPath, 'tail\n', { maxBytes, backupCount: 2 }), true)
+    assert.equal(fs.existsSync(`${logPath}.1`), false, '连续写入超过 2 秒必须重新 stat 校准，不能拿旧缓存误旋转')
+    assert.equal(fs.statSync(logPath).size, 40 * 1024 + 1 + 'tail\n'.length)
+    assert.ok(fs.readFileSync(logPath, 'utf8').endsWith('tail\n'))
+  } finally {
+    Date.now = 原DateNow
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+
+  const healParent = path.join(临时家, 'rot-audit-heal')
+  const healDir = path.join(healParent, 'nested')
+  const healPath = path.join(healDir, 'host.log')
+  try {
+    assert.equal(appendRotatingLog(healPath, 'first\n'), true)
+    fs.rmSync(healDir, { recursive: true, force: true })
+    assert.equal(appendRotatingLog(healPath, 'after-delete\n'), false)
+    assert.equal(appendRotatingLog(healPath, 'after-heal\n'), true)
+    assert.match(fs.readFileSync(healPath, 'utf8'), /after-heal/)
+  } finally {
+    fs.rmSync(healParent, { recursive: true, force: true })
+  }
 })

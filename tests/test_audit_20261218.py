@@ -145,6 +145,66 @@ def test_aud07_static_probe_prefers_limit4_and_widens_only_when_blank():
     assert calls2 == [4, 24], calls2
 
 
+def test_aud07_static_probe_no_budget_float_zero_and_requires_four_blank_frames():
+    from PIL import ImageDraw
+    blank = Image.new("RGB", (8, 8), (255, 255, 255))
+    nonblank = Image.new("RGB", (8, 8), (255, 255, 255))
+    ImageDraw.Draw(nonblank).rectangle((1, 1, 6, 6), fill=(220, 40, 40))
+
+    # 1) total_timeout=0 是无预算：必须传 0.0（不能覆盖回默认 15 秒）；1 帧纯白不得再跑一遍 limit=24。
+    calls = []
+
+    def fake_single_blank(_data, limit=24, **kw):
+        calls.append((limit, kw.get("total_timeout")))
+        return wx_wxgf.WxgfDecodeResult(frames=[blank.copy()], parse_mode="length_chain")
+
+    with _Patched(wx_wxgf, "decode_wxgf", fake_single_blank):
+        raw = wx_wxgf.wxgf_to_image_bytes(b"x" * 64, total_timeout=0)
+    assert raw is not None and raw[1] == "jpg"
+    assert calls == [(4, 0.0)], calls
+
+    # 2) 只有 3 帧空白（len < 4）：即使有剩余预算也不扩到 24。
+    calls2 = []
+
+    def fake_three_blank(_data, limit=24, **kw):
+        calls2.append((limit, kw.get("total_timeout")))
+        return wx_wxgf.WxgfDecodeResult(frames=[blank.copy() for _ in range(3)], parse_mode="length_chain")
+
+    with _Patched(wx_wxgf, "decode_wxgf", fake_three_blank):
+        raw2 = wx_wxgf.wxgf_to_image_bytes(b"x" * 64, total_timeout=5.0)
+    assert raw2 is not None and raw2[1] == "jpg"
+    assert [c[0] for c in calls2] == [4], calls2
+
+    # 3) total_timeout<0（无预算）且确实 4 帧全空白：允许扩到 24，两次都传 0.0。
+    calls3 = []
+
+    def fake_four_blank_then_nonblank(_data, limit=24, **kw):
+        calls3.append((limit, kw.get("total_timeout")))
+        if limit == 4:
+            return wx_wxgf.WxgfDecodeResult(frames=[blank.copy() for _ in range(4)], parse_mode="length_chain")
+        return wx_wxgf.WxgfDecodeResult(frames=[blank.copy(), nonblank.copy()], parse_mode="length_chain")
+
+    with _Patched(wx_wxgf, "decode_wxgf", fake_four_blank_then_nonblank):
+        raw3 = wx_wxgf.wxgf_to_image_bytes(b"x" * 64, total_timeout=-1.0)
+    assert raw3 is not None and raw3[1] == "jpg"
+    assert calls3 == [(4, 0.0), (24, 0.0)], calls3
+
+    # 4) >=4 帧但前 4 帧并非全空白：已有非空白帧可选，不得重复扩探。
+    calls4 = []
+
+    def fake_four_with_nonblank(_data, limit=24, **kw):
+        calls4.append((limit, kw.get("total_timeout")))
+        return wx_wxgf.WxgfDecodeResult(
+            frames=[blank.copy(), blank.copy(), blank.copy(), nonblank.copy()],
+            parse_mode="length_chain",
+        )
+
+    with _Patched(wx_wxgf, "decode_wxgf", fake_four_with_nonblank):
+        raw4 = wx_wxgf.wxgf_to_image_bytes(b"x" * 64, total_timeout=0)
+    assert raw4 is not None and raw4[1] == "jpg"
+    assert [c[0] for c in calls4] == [4], calls4
+
+
 def test_aud11_card_cover_and_refer_emoji_both_preserved_without_overwrite():
     import test_emoji_appmsg_type8 as t8
     import wx_inbound

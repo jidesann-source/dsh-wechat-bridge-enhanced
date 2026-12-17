@@ -216,3 +216,125 @@ test('AUD-06：重绘 jpg→png 改扩展名遇到同名 .png 记录时避让新
     assert.ok(moved && moved.caption === '新图标题')
   } finally { db.close() }
 })
+
+test('AUD-06：重绘改扩展名成功后同步偷图索引旧 relPath，其他包/记录不动', async () => {
+  const packId = 'audit-redraw-stolen'
+  const { packRoot, dbPath } = rt.确保自管图库目录(packId, '重绘偷图同步')
+  const oldRel = 'memes/happy/s.jpg'
+  const newRel = 'memes/happy/s.png'
+  const db0 = new DatabaseSync(dbPath)
+  try {
+    rt.确保表情库表结构(db0)
+    db0.prepare(
+      'INSERT INTO memes (path, tag, file_name, caption, keywords, mtime, captioned_at, ocr_text, source, updated_at, quality_flag) '
+      + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(oldRel, 'happy', 's.jpg', '原图', '原词', 1, 1, '', 'local', 0, '')
+  } finally { db0.close() }
+  const origJpg = path.join(packRoot, 'memes', 'happy', 's.jpg')
+  writeFile(origJpg, 'OLD-STOLEN-JPG')
+
+  const md5 = '1'.repeat(32)
+  const otherMd5 = '2'.repeat(32)
+  const keepMd5 = '3'.repeat(32)
+  let stolenStore = {
+    items: [
+      { md5, packId, relPath: oldRel, memePath: `${packId}/${oldRel}`, caption: '旧标题', tag: 'happy', stolenAt: 10 },
+      { md5: otherMd5, packId: 'other-pack', relPath: oldRel, memePath: `other-pack/${oldRel}`, caption: '别包同路径', stolenAt: 20 },
+      { md5: keepMd5, packId, relPath: 'memes/happy/keep.jpg', memePath: `${packId}/memes/happy/keep.jpg`, caption: '别图', stolenAt: 30 },
+    ],
+    pending: [],
+    heat: {},
+    blockedMd5s: [],
+  }
+  const oldRead = fakeRt.读偷图库
+  const oldWrite = fakeRt.写偷图库
+  let writes = 0
+  fakeRt.读偷图库 = () => JSON.parse(JSON.stringify(stolenStore))
+  fakeRt.写偷图库 = (next) => { writes += 1; stolenStore = JSON.parse(JSON.stringify(next)) }
+  try {
+    globalThis.__auditVision = { delayMs: 0, throwError: true, desc: '' }
+    const started = await rt.发起单张重绘({ packId, relPath: oldRel, prompt: '重画偷图同步', autoCommit: false, commitMode: 'replace' })
+    assert.equal(started.ok, true, JSON.stringify(started))
+    const enqueued = lastEnqueued
+    const produced = path.join(tmp, 'fake-redraw-stolen.png')
+    writeFile(produced, 'NEW-STOLEN-PNG')
+    await rt.处理工作台画图完成(enqueued, { filePath: produced })
+    const committed = await rt.确认重绘入库({ jobId: started.jobId, mode: 'replace', tag: 'happy', caption: '新标题', keywords: '新词' })
+    assert.equal(committed.ok, true, JSON.stringify(committed))
+    assert.equal(committed.item.relPath, newRel)
+    assert.ok(writes > 0)
+
+    const moved = stolenStore.items.find((x) => x.md5 === md5)
+    assert.ok(moved, '命中旧 relPath 的偷图记录不能丢')
+    assert.equal(moved.relPath, newRel)
+    assert.equal(moved.memePath, `${packId}/${newRel}`)
+    assert.equal(moved.caption, '新标题')
+    assert.equal(stolenStore.items.some((x) => x.packId === packId && x.relPath === oldRel), false)
+    const other = stolenStore.items.find((x) => x.md5 === otherMd5)
+    assert.ok(other && other.relPath === oldRel && other.memePath === `other-pack/${oldRel}`)
+    const keep = stolenStore.items.find((x) => x.md5 === keepMd5)
+    assert.ok(keep && keep.relPath === 'memes/happy/keep.jpg' && keep.memePath === `${packId}/memes/happy/keep.jpg`)
+
+    const db = new DatabaseSync(dbPath)
+    try {
+      const row = db.prepare('SELECT path, caption FROM memes WHERE path = ?').get(newRel)
+      assert.ok(row && row.caption === '新标题')
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM memes').get().n, 1)
+    } finally { db.close() }
+    assert.equal(fs.existsSync(origJpg), false)
+    assert.equal(fs.readFileSync(path.join(packRoot, newRel), 'utf8'), 'NEW-STOLEN-PNG')
+  } finally {
+    fakeRt.读偷图库 = oldRead
+    fakeRt.写偷图库 = oldWrite
+  }
+})
+
+test('AUD-06：重绘改扩展名同名冲突最多重试 50 次，超限报错且不丢原图', async () => {
+  const packId = 'audit-redraw-cap'
+  const oldRel = 'memes/happy/b.jpg'
+  const { packRoot, dbPath } = rt.确保自管图库目录(packId, '重绘冲突上限')
+  const db0 = new DatabaseSync(dbPath)
+  try {
+    rt.确保表情库表结构(db0)
+    db0.prepare(
+      'INSERT INTO memes (path, tag, file_name, caption, keywords, mtime, captioned_at, ocr_text, source, updated_at, quality_flag) '
+      + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(oldRel, 'happy', 'b.jpg', '原图', '原词', 1, 1, '', 'local', 0, '')
+  } finally { db0.close() }
+  const origJpg = path.join(packRoot, 'memes', 'happy', 'b.jpg')
+  writeFile(origJpg, 'ORIG-OWN')
+  const dir = path.dirname(origJpg)
+  writeFile(path.join(dir, 'b.png'), 'OCCUPIED-BASE')
+  const fixedNow = 1790000123456
+  const stamp = fixedNow.toString(36)
+  for (let i = 0; i <= 50; i += 1) {
+    const name = i === 0 ? `b-redraw-${stamp}.png` : `b-redraw-${stamp}-${i}.png`
+    writeFile(path.join(dir, name), `occupied-${i}`)
+  }
+
+  globalThis.__auditVision = { delayMs: 0, throwError: true, desc: '' }
+  const started = await rt.发起单张重绘({ packId, relPath: oldRel, prompt: '重画冲突', autoCommit: false, commitMode: 'replace' })
+  assert.equal(started.ok, true, JSON.stringify(started))
+  const enqueued = lastEnqueued
+  const produced = path.join(tmp, 'fake-redraw-cap.png')
+  writeFile(produced, 'NEW-CAP')
+  await rt.处理工作台画图完成(enqueued, { filePath: produced })
+  const realNow = Date.now
+  Date.now = () => fixedNow
+  let committed = null
+  try {
+    committed = await rt.确认重绘入库({ jobId: started.jobId, mode: 'replace', tag: 'happy', caption: '不应入库', keywords: 'x' })
+  } finally {
+    Date.now = realNow
+  }
+  assert.equal(committed.ok, false)
+  assert.match(String(committed.error || ''), /重试超过 50 次/)
+  assert.equal(fs.readFileSync(origJpg, 'utf8'), 'ORIG-OWN')
+  assert.equal(fs.readFileSync(path.join(dir, 'b.png'), 'utf8'), 'OCCUPIED-BASE')
+  const db = new DatabaseSync(dbPath)
+  try {
+    const row = db.prepare('SELECT path, caption FROM memes WHERE path = ?').get(oldRel)
+    assert.ok(row && row.caption === '原图')
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM memes').get().n, 1)
+  } finally { db.close() }
+})
