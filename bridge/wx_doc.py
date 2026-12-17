@@ -21,15 +21,18 @@ import argparse
 import csv
 import hashlib
 import html as _html
+from html.parser import HTMLParser
 import importlib.util
 import io
 import json
+import math
 import os
 import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
@@ -44,7 +47,12 @@ except Exception:  # pragma: no cover
 
 MAX_DOC_BYTES = 50 * 1024 * 1024
 MAX_PDF_BYTES = 200 * 1024 * 1024
-MAX_ZIP_MEMBER_BYTES = 20 * 1024 * 1024
+MAX_ZIP_MEMBER_BYTES = 8 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 24 * 1024 * 1024
+MAX_ZIP_ENTRIES = 5000
+MAX_CHARS_LIMIT = 200_000
+MAX_PDF_TEXT_PAGES_LIMIT = 200
+MAX_PDF_SCAN_PAGES_LIMIT = 8
 DEFAULT_MAX_CHARS = 3200
 DEFAULT_PDF_TEXT_PAGES = 20
 DEFAULT_PDF_SCAN_PAGES = 6
@@ -140,15 +148,76 @@ def _decode_bytes(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _safe_zip_read(zf: zipfile.ZipFile, member: str, max_bytes: int = MAX_ZIP_MEMBER_BYTES) -> bytes:
+class _ZipBudget:
+    """整份压缩文档共享的解压预算，防止多成员累计 Zip 炸弹。"""
+
+    def __init__(
+        self,
+        total_limit: int = MAX_ZIP_TOTAL_BYTES,
+        member_limit: int = MAX_ZIP_MEMBER_BYTES,
+        max_entries: int = MAX_ZIP_ENTRIES,
+    ):
+        self.total_limit = max(0, int(total_limit))
+        self.member_limit = max(0, int(member_limit))
+        self.max_entries = max(1, int(max_entries))
+        self.total_used = 0
+
+    def check_archive(self, zf: zipfile.ZipFile) -> None:
+        try:
+            names = zf.namelist()
+        except Exception as exc:
+            raise ValueError(f"压缩文档目录损坏: {exc}")
+        if len(names) > self.max_entries:
+            raise ValueError(f"压缩条目数量过多（{len(names)} > {self.max_entries}）")
+
+    def take(self, member: str, declared_size: int, max_bytes: int | None = None) -> int:
+        limit = self.member_limit if max_bytes is None else max(0, int(max_bytes))
+        limit = min(limit, self.member_limit) if max_bytes is not None else limit
+        size = int(declared_size or 0)
+        if size < 0 or size > limit:
+            raise ValueError(f"压缩条目过大: {member}")
+        remaining = self.total_limit - self.total_used
+        if size > remaining or remaining <= 0:
+            raise ValueError(f"压缩文档解压总量超出上限: {member}")
+        if size > self.total_limit:
+            raise ValueError(f"压缩文档解压总量超出上限: {member}")
+        return min(limit, remaining)
+
+
+def _safe_zip_read(
+    zf: zipfile.ZipFile,
+    member: str,
+    max_bytes: int | None = MAX_ZIP_MEMBER_BYTES,
+    budget: _ZipBudget | None = None,
+) -> bytes:
+    if budget is None:
+        budget = _ZipBudget(member_limit=MAX_ZIP_MEMBER_BYTES)
     info = zf.getinfo(member)
-    if int(getattr(info, "file_size", 0) or 0) > max_bytes:
-        raise ValueError(f"压缩条目过大: {member}")
+    declared = int(getattr(info, "file_size", 0) or 0)
+    limit = budget.take(member, declared, max_bytes)
+    # 再按实际读取字节防护（避免 declared file_size 伪造/缺失）
+    read_cap = max(0, min(limit, budget.total_limit - budget.total_used))
     with zf.open(info, "r") as fp:
-        data = fp.read(max_bytes + 1)
-    if len(data) > max_bytes:
+        data = fp.read(read_cap + 1)
+    if len(data) > read_cap:
         raise ValueError(f"压缩条目超出读取上限: {member}")
+    if len(data) > budget.member_limit:
+        raise ValueError(f"压缩条目过大: {member}")
+    if budget.total_used + len(data) > budget.total_limit:
+        raise ValueError(f"压缩文档解压总量超出上限: {member}")
+    budget.total_used += len(data)
+    upper = data.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        raise ValueError(f"XML 包含不允许的 DOCTYPE/ENTITY 声明: {member}")
     return data
+
+
+def _new_zip_budget() -> _ZipBudget:
+    return _ZipBudget(
+        total_limit=MAX_ZIP_TOTAL_BYTES,
+        member_limit=MAX_ZIP_MEMBER_BYTES,
+        max_entries=MAX_ZIP_ENTRIES,
+    )
 
 
 def _local_name(tag: str) -> str:
@@ -172,64 +241,30 @@ def _docx_paragraph_text(elem) -> str:
 
 
 def _extract_docx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
+    budget_chars = max(1, int(max_chars)) + 400
     blocks = []
     with zipfile.ZipFile(path, "r") as zf:
+        zip_budget = _new_zip_budget()
+        zip_budget.check_archive(zf)
         names = set(zf.namelist())
         if "word/document.xml" not in names:
             raise ValueError("不是有效的 .docx 文件（缺少 word/document.xml）")
-        root = ET.fromstring(_safe_zip_read(zf, "word/document.xml"))
-        body = None
-        for child in root:
-            if _local_name(child.tag) == "body":
-                body = child
-                break
-        if body is None:
-            body = root
-        for child in body:
-            ln = _local_name(child.tag)
-            if ln == "p":
-                txt = _docx_paragraph_text(child)
-                if txt:
-                    blocks.append(txt)
-            elif ln == "tbl":
-                rows_added = 0
-                for tr in child:
-                    if _local_name(tr.tag) != "tr":
-                        continue
-                    cells = []
-                    for tc in tr:
-                        if _local_name(tc.tag) != "tc":
-                            continue
-                        cell_parts = []
-                        for p in tc.iter():
-                            if _local_name(p.tag) == "p":
-                                pt = _docx_paragraph_text(p)
-                                if pt:
-                                    cell_parts.append(pt)
-                        cells.append(" ".join(cell_parts).strip())
-                    if any(cells):
-                        blocks.append(" | ".join(cells))
-                        rows_added += 1
-                        if rows_added >= 120:
-                            break
-            else:
-                for p in child.iter():
-                    if _local_name(p.tag) == "p":
-                        pt = _docx_paragraph_text(p)
-                        if pt:
-                            blocks.append(pt)
+        doc_xml = _safe_zip_read(zf, "word/document.xml", budget=zip_budget)
+        blocks = _docx_blocks_from_xml(doc_xml, budget_chars)
         if not blocks:
             extra_xmls = sorted(
                 n for n in names
                 if re.match(r"^word/(?:header|footer|footnotes|endnotes)\d*\.xml$", n)
             )
+            used = 0
             for xn in extra_xmls[:6]:
-                xroot = ET.fromstring(_safe_zip_read(zf, xn))
-                for p in xroot.iter():
-                    if _local_name(p.tag) == "p":
-                        pt = _docx_paragraph_text(p)
-                        if pt:
-                            blocks.append(pt)
+                if used >= budget_chars:
+                    break
+                xxml = _safe_zip_read(zf, xn, budget=zip_budget)
+                extra = _docx_blocks_from_xml(xxml, budget_chars - used)
+                if extra:
+                    blocks.extend(extra)
+                    used += sum(len(b) + 1 for b in extra)
     text = "\n".join(blocks)
     snippet, truncated, total = _truncate_text(text, max_chars)
     return {
@@ -240,6 +275,72 @@ def _extract_docx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
         "total_chars": total,
         "note": "" if snippet else "文档里没有可提取的文字（可能只包含图片）",
     }
+
+
+def _docx_blocks_from_xml(xml_bytes: bytes, budget_chars: int) -> list[str]:
+    """流式解析 document.xml：嵌套段落只提取一次，累计字符到预算提前停止。"""
+    blocks: list[str] = []
+    used = 0
+    p_stack = []
+    table_stack = []
+    row_stack = []
+    cell_stack = []
+    try:
+        stream = io.BytesIO(xml_bytes)
+        for event, elem in ET.iterparse(stream, events=("start", "end")):
+            ln = _local_name(elem.tag)
+            if event == "start":
+                if ln == "p":
+                    p_stack.append(elem)
+                elif ln == "tbl":
+                    table_stack.append({"rows_added": 0})
+                elif ln == "tr":
+                    row_stack.append([])
+                elif ln == "tc":
+                    cell_stack.append([])
+                continue
+
+            if ln == "p":
+                if p_stack:
+                    p_stack.pop()
+                if not p_stack and not cell_stack:
+                    txt = _docx_paragraph_text(elem)
+                    if txt:
+                        blocks.append(txt)
+                        used += len(txt) + 1
+                    elem.clear()
+                elif not p_stack and cell_stack:
+                    txt = _docx_paragraph_text(elem)
+                    if txt:
+                        cell_stack[-1].append(txt)
+                    elem.clear()
+                if used >= budget_chars:
+                    break
+            elif ln == "tc":
+                parts = cell_stack.pop() if cell_stack else []
+                cell_txt = " ".join(parts).strip()
+                if row_stack:
+                    row_stack[-1].append(cell_txt)
+                elem.clear()
+            elif ln == "tr":
+                cells = row_stack.pop() if row_stack else []
+                if any(cells) and table_stack:
+                    info = table_stack[-1]
+                    if info["rows_added"] < 120:
+                        line = " | ".join(cells)
+                        blocks.append(line)
+                        info["rows_added"] += 1
+                        used += len(line) + 1
+                elem.clear()
+                if used >= budget_chars:
+                    break
+            elif ln == "tbl":
+                if table_stack:
+                    table_stack.pop()
+                elem.clear()
+    except ET.ParseError:
+        raise
+    return blocks
 
 
 def _col_ref_to_index(cell_ref: str) -> int:
@@ -256,19 +357,35 @@ def _extract_xlsx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     sections = []
     sheet_count = 0
     with zipfile.ZipFile(path, "r") as zf:
+        zip_budget = _new_zip_budget()
+        zip_budget.check_archive(zf)
         names = set(zf.namelist())
         shared = []
         if "xl/sharedStrings.xml" in names:
-            sroot = ET.fromstring(_safe_zip_read(zf, "xl/sharedStrings.xml"))
+            sroot = ET.fromstring(_safe_zip_read(zf, "xl/sharedStrings.xml", budget=zip_budget))
+            shared_total_chars = 0
+            max_shared_items = 100_000
+            max_shared_total_chars = 2 * 1024 * 1024
             for si in sroot:
                 if _local_name(si.tag) != "si":
                     continue
-                t_parts = [node.text for node in si.iter() if _local_name(node.tag) == "t" and node.text]
-                shared.append("".join(t_parts))
+                if len(shared) >= max_shared_items or shared_total_chars >= max_shared_total_chars:
+                    break
+                t_parts = []
+                part_len = 0
+                for node in si.iter():
+                    if _local_name(node.tag) == "t" and node.text:
+                        t_parts.append(node.text)
+                        part_len += len(node.text)
+                        if part_len >= 1024:
+                            break
+                s_val = "".join(t_parts)[:512]
+                shared.append(s_val)
+                shared_total_chars += len(s_val)
 
         rels = {}
         if "xl/_rels/workbook.xml.rels" in names:
-            rroot = ET.fromstring(_safe_zip_read(zf, "xl/_rels/workbook.xml.rels"))
+            rroot = ET.fromstring(_safe_zip_read(zf, "xl/_rels/workbook.xml.rels", budget=zip_budget))
             for rel in rroot:
                 rid = rel.attrib.get("Id") or ""
                 target = rel.attrib.get("Target") or ""
@@ -280,7 +397,7 @@ def _extract_xlsx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
 
         sheets = []
         if "xl/workbook.xml" in names:
-            wroot = ET.fromstring(_safe_zip_read(zf, "xl/workbook.xml"))
+            wroot = ET.fromstring(_safe_zip_read(zf, "xl/workbook.xml", budget=zip_budget))
             for node in wroot.iter():
                 if _local_name(node.tag) != "sheet":
                     continue
@@ -306,9 +423,13 @@ def _extract_xlsx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
 
         sheet_count = len(sheets)
         used = 0
+        budget = max_chars + 400
         for sname, spath in sheets[:8]:
-            sroot = ET.fromstring(_safe_zip_read(zf, spath))
+            if used >= budget:
+                break
+            sroot = ET.fromstring(_safe_zip_read(zf, spath, budget=zip_budget))
             row_lines = []
+            sheet_chars = len(f"[工作表: {sname}]\n")
             for node in sroot.iter():
                 if _local_name(node.tag) != "row":
                     continue
@@ -349,7 +470,7 @@ def _extract_xlsx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
                             val = "TRUE" if raw_v == "1" else "FALSE"
                         else:
                             val = raw_v
-                    val = re.sub(r"\s+", " ", str(val or "")).strip()
+                    val = re.sub(r"\s+", " ", str(val or "")).strip()[:512]
                     if val:
                         cells_map[cidx] = val
                         if cidx > max_col:
@@ -360,13 +481,14 @@ def _extract_xlsx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
                     line = " | ".join(cells_map.get(i, "") for i in range(capped_max + 1)).strip(" |")
                     if line:
                         row_lines.append(line)
-                if len(row_lines) >= 60:
+                        sheet_chars += len(line) + 1
+                if len(row_lines) >= 60 or used + sheet_chars >= budget:
                     break
             if row_lines:
                 sec = f"[工作表: {sname}]\n" + "\n".join(row_lines)
                 sections.append(sec)
                 used += len(sec)
-                if used >= max_chars + 400:
+                if used >= budget:
                     break
 
     text = "\n\n".join(sections)
@@ -385,7 +507,11 @@ def _extract_xlsx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
 def _extract_pptx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     sections = []
     slide_count = 0
+    budget_chars = max(1, int(max_chars)) + 400
+    used = 0
     with zipfile.ZipFile(path, "r") as zf:
+        zip_budget = _new_zip_budget()
+        zip_budget.check_archive(zf)
         names = set(zf.namelist())
         slides = sorted(
             (n for n in names if re.match(r"^ppt/slides/slide\d+\.xml$", n)),
@@ -395,35 +521,26 @@ def _extract_pptx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
             raise ValueError("不是有效的 .pptx 文件（缺少幻灯片）")
         slide_count = len(slides)
         for s_path in slides[:30]:
+            if used >= budget_chars:
+                break
             num = re.search(r"(\d+)", s_path).group(1)
-            sroot = ET.fromstring(_safe_zip_read(zf, s_path))
-            lines = []
-            for node in sroot.iter():
-                if _local_name(node.tag) == "p":
-                    pt = "".join(
-                        t.text for t in node.iter()
-                        if _local_name(t.tag) == "t" and t.text
-                    )
-                    pt = re.sub(r"\s+", " ", pt).strip()
-                    if pt:
-                        lines.append(pt)
+            slide_xml = _safe_zip_read(zf, s_path, budget=zip_budget)
+            lines = _pptx_paragraph_texts(slide_xml, budget_chars - used)
             note_path = f"ppt/notesSlides/notesSlide{num}.xml"
-            if note_path in names:
-                nroot = ET.fromstring(_safe_zip_read(zf, note_path))
-                nlines = []
-                for node in nroot.iter():
-                    if _local_name(node.tag) == "p":
-                        pt = "".join(
-                            t.text for t in node.iter()
-                            if _local_name(t.tag) == "t" and t.text
-                        )
-                        pt = re.sub(r"\s+", " ", pt).strip()
-                        if pt and pt != num:
-                            nlines.append(pt)
+            if note_path in names and used < budget_chars:
+                notes_xml = _safe_zip_read(zf, note_path, budget=zip_budget)
+                nlines = [
+                    pt for pt in _pptx_paragraph_texts(notes_xml, budget_chars - used)
+                    if pt and pt != num
+                ]
                 if nlines:
                     lines.append("备注：" + " ".join(nlines))
             if lines:
-                sections.append(f"[第 {num} 页]\n" + "\n".join(lines))
+                sec = f"[第 {num} 页]\n" + "\n".join(lines)
+                sections.append(sec)
+                used += len(sec) + 2
+                if used >= budget_chars:
+                    break
 
     text = "\n\n".join(sections)
     snippet, truncated, total = _truncate_text(text, max_chars)
@@ -438,18 +555,65 @@ def _extract_pptx(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     }
 
 
+def _pptx_paragraph_texts(xml_bytes: bytes, budget_chars: int = 100_000) -> list[str]:
+    """流式提取 pptx 段落文本；嵌套 <a:p> 只取最外层，达到字符预算提前结束。"""
+    out: list[str] = []
+    used = 0
+    p_stack = []
+    stream = io.BytesIO(xml_bytes)
+    for event, elem in ET.iterparse(stream, events=("start", "end")):
+        ln = _local_name(elem.tag)
+        if event == "start":
+            if ln == "p":
+                p_stack.append(elem)
+            continue
+        if ln == "p":
+            if p_stack:
+                p_stack.pop()
+            if not p_stack:
+                pt = "".join(
+                    t.text for t in elem.iter()
+                    if _local_name(t.tag) == "t" and t.text
+                )
+                pt = re.sub(r"\s+", " ", pt).strip()
+                if pt:
+                    out.append(pt)
+                    used += len(pt) + 1
+                elem.clear()
+            if used >= budget_chars:
+                break
+    return out
+
+
 def _extract_odf(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
+    budget_chars = max(1, int(max_chars)) + 400
     with zipfile.ZipFile(path, "r") as zf:
+        zip_budget = _new_zip_budget()
+        zip_budget.check_archive(zf)
         if "content.xml" not in zf.namelist():
             raise ValueError("缺少 content.xml")
-        root = ET.fromstring(_safe_zip_read(zf, "content.xml"))
+        content_xml = _safe_zip_read(zf, "content.xml", budget=zip_budget)
     lines = []
-    for node in root.iter():
-        ln = _local_name(node.tag)
+    used = 0
+    p_stack = []
+    stream = io.BytesIO(content_xml)
+    for event, elem in ET.iterparse(stream, events=("start", "end")):
+        ln = _local_name(elem.tag)
+        if event == "start":
+            if ln in ("p", "h"):
+                p_stack.append(elem)
+            continue
         if ln in ("p", "h"):
-            txt = "".join(node.itertext()).strip()
-            if txt:
-                lines.append(txt)
+            if p_stack:
+                p_stack.pop()
+            if not p_stack:
+                txt = "".join(elem.itertext()).strip()
+                if txt:
+                    lines.append(txt)
+                    used += len(txt) + 1
+                elem.clear()
+            if used >= budget_chars:
+                break
     snippet, truncated, total = _truncate_text("\n".join(lines), max_chars)
     return {
         "ok": True,
@@ -462,14 +626,12 @@ def _extract_odf(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
 
 
 def _extract_html(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
+    limit_bytes = 2 * 1024 * 1024
     with open(path, "rb") as f:
-        raw = f.read(min(MAX_ZIP_MEMBER_BYTES, MAX_DOC_BYTES))
+        raw = f.read(limit_bytes)
     s = _decode_bytes(raw)
-    s = re.sub(r"(?is)<(script|style|noscript)\b[^>]*>.*?</\1>", " ", s)
-    s = re.sub(r"(?i)<(?:br|p|div|li|tr|h[1-6])\b[^>]*>", "\n", s)
-    s = re.sub(r"<[^>]+>", " ", s)
-    s = _html.unescape(s)
-    snippet, truncated, total = _truncate_text(s, max_chars)
+    text = _html_to_text_single_pass(s, max_chars=max_chars)
+    snippet, truncated, total = _truncate_text(text, max_chars)
     return {
         "ok": True,
         "kind": "text",
@@ -480,29 +642,83 @@ def _extract_html(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     }
 
 
+class _HtmlTextParser(HTMLParser):
+    _SKIP_TAGS = frozenset({"script", "style", "noscript"})
+    _BLOCK_TAGS = frozenset({
+        "br", "p", "div", "li", "tr", "td", "th", "table",
+        "h1", "h2", "h3", "h4", "h5", "h6",
+        "section", "article", "header", "footer", "pre", "blockquote", "hr",
+    })
+
+    def __init__(self, budget_chars: int):
+        super().__init__(convert_charrefs=True)
+        self.budget_chars = max(1, int(budget_chars))
+        self.parts: list[str] = []
+        self.used = 0
+        self.skip_depth = 0
+        self.stopped = False
+
+    def _emit(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self.parts.append(chunk)
+        self.used += len(chunk)
+        if self.used >= self.budget_chars:
+            self.stopped = True
+            raise _HtmlBudgetReached()
+
+    def handle_starttag(self, tag, attrs):
+        t = str(tag or "").lower()
+        if t in self._SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        if t in self._BLOCK_TAGS:
+            self._emit("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        t = str(tag or "").lower()
+        if t in self._SKIP_TAGS:
+            if self.skip_depth > 0:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth:
+            return
+        if t in self._BLOCK_TAGS:
+            self._emit("\n")
+
+    def handle_data(self, data):
+        if self.skip_depth:
+            return
+        self._emit(str(data or ""))
+
+
+class _HtmlBudgetReached(Exception):
+    pass
+
+
+def _html_to_text_single_pass(raw_html: str, max_chars: int = DEFAULT_MAX_CHARS) -> str:
+    parser = _HtmlTextParser(max(1, int(max_chars)) + 400)
+    try:
+        parser.feed(raw_html)
+        parser.close()
+    except _HtmlBudgetReached:
+        pass
+    except Exception:
+        pass
+    return "".join(parser.parts)
+
+
 def _extract_rtf(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
+    limit_bytes = 2 * 1024 * 1024
     with open(path, "rb") as f:
-        raw = f.read(min(MAX_ZIP_MEMBER_BYTES, MAX_DOC_BYTES))
+        raw = f.read(limit_bytes)
     s = raw.decode("latin-1", errors="ignore")
-    s = re.sub(r"\\par\b|\\line\b", "\n", s)
-    s = re.sub(r"\\tab\b", "\t", s)
-    def _rtf_unicode(m):
-        cp = int(m.group(1)) & 0xFFFF
-        if 0xD800 <= cp <= 0xDFFF:
-            return "\ufffd"
-        return chr(cp)
-
-    s = re.sub(r"\\u(-?\d+)\??", _rtf_unicode, s)
-
-    def _hex_sub(match):
-        hx = bytes.fromhex(match.group(0).replace("\\'", ""))
-        return hx.decode("gb18030", errors="ignore")
-
-    s = re.sub(r"(?:\\'[0-9a-fA-F]{2})+", _hex_sub, s)
-    s = re.sub(r"\{\\\*\\[^{}]*\}", " ", s)
-    s = re.sub(r"\{\\(?:fonttbl|colortbl|stylesheet|info|pict|object)[^{}]*\}", " ", s)
-    s = re.sub(r"\\[a-zA-Z]+-?\d*\s?", "", s)
-    s = s.replace("{", "").replace("}", "")
+    s = _rtf_to_text(s)
     snippet, truncated, total = _truncate_text(s, max_chars)
     return {
         "ok": True,
@@ -514,19 +730,166 @@ def _extract_rtf(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     }
 
 
+_RTF_SKIP_GROUPS = frozenset({
+    "fonttbl", "colortbl", "stylesheet", "info", "pict", "object",
+    "listtable", "listoverridetable", "revtbl", "rsidtbl", "generator",
+    "xmlnstbl", "themedata", "colorschememapping", "latentstyles", "datastore",
+    "mmathPr", "header", "headerl", "headerr", "headerf",
+    "footer", "footerl", "footerr", "footerf", "footnote",
+})
+
+
+def _rtf_group_skip_flag(s: str, pos: int) -> bool:
+    """判断从 pos（'{' 之后）开始的控制组是否应整组跳过。"""
+    n = len(s)
+    i = pos
+    while i < n and s[i] in " \r\n\t":
+        i += 1
+    if i >= n or s[i] != "\\":
+        return False
+    i += 1
+    if i < n and s[i] == "*":
+        return True
+    j = i
+    while j < n and s[j].isalpha():
+        j += 1
+    if j == i:
+        return False
+    word = s[i:j].lower()
+    return word in _RTF_SKIP_GROUPS
+
+
+def _rtf_to_text(s: str) -> str:
+    out: list[str] = []
+    stack: list[bool] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "{":
+            parent_skip = stack[-1] if stack else False
+            skip = parent_skip or _rtf_group_skip_flag(s, i + 1)
+            stack.append(skip)
+            i += 1
+            continue
+        if ch == "}":
+            if stack:
+                stack.pop()
+            i += 1
+            if not stack:
+                break
+            continue
+        if stack and stack[-1]:
+            # 跳过整个控制组，但继续维护大括号嵌套
+            if ch == "\\" and i + 1 < n:
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n and s[i + 1] == "'":
+            bs = bytearray()
+            while i + 3 < n and s[i] == "\\" and s[i + 1] == "'":
+                try:
+                    bs.append(int(s[i + 2:i + 4], 16))
+                except Exception:
+                    break
+                i += 4
+            if bs:
+                out.append(bytes(bs).decode("gb18030", errors="ignore"))
+            continue
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+
+        # 转义字符 / 控制字
+        i += 1
+        if i >= n:
+            break
+        nxt = s[i]
+        if nxt in "\\{}":
+            out.append(nxt)
+            i += 1
+            continue
+        if nxt == "*":
+            i += 1
+            continue
+        if nxt == "~":
+            out.append(" ")
+            i += 1
+            continue
+        if nxt in "-0123456789":
+            # RTF 数字转义（\\ucN 等）：跳过数字
+            while i < n and (s[i].isdigit() or s[i] == "-"):
+                i += 1
+            if i < n and s[i] == " ":
+                i += 1
+            continue
+        if nxt.isalpha():
+            j = i
+            while j < n and s[j].isalpha():
+                j += 1
+            word = s[i:j].lower()
+            k = j
+            if k < n and (s[k].isdigit() or s[k] == "-"):
+                while k < n and (s[k].isdigit() or s[k] == "-"):
+                    k += 1
+            if word == "u" and k > j:
+                try:
+                    cp = int(s[j:k]) & 0xFFFF
+                except Exception:
+                    cp = 0xFFFD
+                if 0xD800 <= cp <= 0xDFFF:
+                    out.append("\ufffd")
+                elif cp > 0:
+                    try:
+                        out.append(chr(cp))
+                    except Exception:
+                        out.append("\ufffd")
+                kk = k
+                if kk < n and s[kk] == "?":
+                    kk += 1
+                i = kk
+                continue
+            if k < n and s[k] == " ":
+                k += 1
+            if word in ("par", "line", "sect"):
+                out.append("\n")
+            elif word == "tab":
+                out.append("\t")
+            i = k
+            continue
+        # 其他单个转义符号（如 \: \|）忽略
+        i += 1
+    return "".join(out)
+
+
 def _extract_csv_tsv(path: str, ext: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     with open(path, "rb") as f:
         raw = f.read(min(2 * 1024 * 1024, MAX_DOC_BYTES))
-    text = _decode_bytes(raw)
+    raw = raw.replace(b"\x00", b"")
+    text = _decode_bytes(raw).replace("\x00", "")
     delim = "\t" if ext == ".tsv" else ","
-    reader = csv.reader(io.StringIO(text), delimiter=delim)
     lines = []
-    for i, row in enumerate(reader):
-        if i >= 100:
-            break
-        cleaned = [re.sub(r"\s+", " ", str(c or "")).strip() for c in row[:20]]
-        if any(cleaned):
-            lines.append(" | ".join(cleaned))
+    budget = max(1, int(max_chars)) + 400
+    used = 0
+    try:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delim, strict=True)
+        for i, row in enumerate(reader):
+            if i >= 100:
+                break
+            cleaned = [
+                re.sub(r"\s+", " ", str(c or "")).strip()[:512]
+                for c in row[:20]
+            ]
+            if any(cleaned):
+                line = " | ".join(cleaned)
+                lines.append(line)
+                used += len(line) + 1
+                if used >= budget:
+                    break
+    except csv.Error:
+        lines = _csv_tsv_fallback_lines(text, delim, budget)
     snippet, truncated, total = _truncate_text("\n".join(lines), max_chars)
     return {
         "ok": True,
@@ -536,6 +899,24 @@ def _extract_csv_tsv(path: str, ext: str, max_chars: int = DEFAULT_MAX_CHARS) ->
         "total_chars": total,
         "note": "" if snippet else "表格是空的",
     }
+
+
+def _csv_tsv_fallback_lines(text: str, delim: str, budget_chars: int) -> list[str]:
+    """CSV 坏格式/超长字段降级：不吃引号，逐行截断提取，保证有可读输出。"""
+    lines = []
+    used = 0
+    for raw_line in str(text or "").splitlines():
+        if len(lines) >= 100 or used >= budget_chars:
+            break
+        cells = [
+            re.sub(r"\s+", " ", str(c or "")).strip()[:512]
+            for c in raw_line.split(delim)[:20]
+        ]
+        if any(cells):
+            line = " | ".join(cells)
+            lines.append(line)
+            used += len(line) + 1
+    return lines
 
 
 def _extract_plain_text(path: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
@@ -672,37 +1053,17 @@ def _render_pdf_scan_sheets(
     """将待识字的 PDF 页面渲染为高清图（单页直出，多页最多 4 页拼成一张 2×2 拼图，带 P1/P2 角标）。"""
     if not page_indices or Image is None:
         return []
-    os.makedirs(out_dir, exist_ok=True)
     pymupdf = _import_pymupdf()
     if pymupdf is None:
         return []
 
-    rendered = []
-    single_mode = len(page_indices) == 1
-    target_w = 1600 if single_mode else 960
-    for idx in page_indices:
-        page = doc[idx]
-        rect = page.rect
-        pw = max(1.0, float(rect.width))
-        ph = max(1.0, float(rect.height))
-        scale = max(1.0, min(2.6, target_w / pw))
-        # 防超长长图页渲染分配数百 MB pixmap（按单页最高 4.2M 像素封顶）
-        est_pixels = (pw * scale) * (ph * scale)
-        if est_pixels > 4_200_000:
-            scale = max(0.35, (4_200_000 / max(1.0, pw * ph)) ** 0.5)
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-        try:
-            im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-        finally:
-            pix = None
-        rendered.append((idx + 1, im))
+    resolved_out_dir = str(out_dir or "").strip()
+    if not resolved_out_dir:
+        resolved_out_dir = tempfile.mkdtemp(prefix="dsh_wx_doc_scan_")
+    os.makedirs(resolved_out_dir, exist_ok=True)
 
-    if not rendered:
-        return []
-
-    safe_stem = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "_", str(stem or "doc"))[:32] or "doc"
-    prefix = f"{safe_stem}_{tag_hash}" if tag_hash else safe_stem
-    out_paths = []
+    rendered: list[tuple[int, object]] = []
+    out_paths: list[str] = []
 
     def _save_atomic_jpg(img_obj, dst_path, quality=88):
         tmp_path = f"{dst_path}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
@@ -717,72 +1078,171 @@ def _render_pdf_scan_sheets(
                 pass
             raise
 
-    if len(rendered) == 1:
-        pno, im = rendered[0]
-        try:
+    try:
+        single_mode = len(page_indices) == 1
+        target_w = 1600 if single_mode else 960
+        max_pixels = 4_200_000.0
+        max_side_px = 4095.0
+        for idx in page_indices:
+            page = doc[idx]
+            rect = page.rect
+            pw = max(1.0, float(rect.width))
+            ph = max(1.0, float(rect.height))
+            scale = max(1.0, min(2.6, target_w / pw))
+            area = max(1.0, pw * ph)
+            # 严格按单页总像素 <= 4.2M 且单边 < 4096px 封顶，不再保留 0.35 硬下限
+            area_cap = (max_pixels * 0.99) / area
+            if area_cap > 0:
+                scale = min(scale, area_cap ** 0.5)
+            side_cap = max_side_px / max(pw, ph)
+            if side_cap > 0:
+                scale = min(scale, side_cap)
+            if not (scale > 0) or not math.isfinite(scale):
+                scale = 1e-6
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+            try:
+                im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            finally:
+                pix = None
+            rendered.append((idx + 1, im))
+
+        if not rendered:
+            return []
+
+        safe_stem = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "_", str(stem or "doc"))[:32] or "doc"
+        prefix = f"{safe_stem}_{tag_hash}" if tag_hash else safe_stem
+
+        if len(rendered) == 1:
+            pno, im = rendered[0]
             im.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
-            out_path = os.path.join(out_dir, f"{prefix}_p{pno}.jpg")
+            out_path = os.path.join(resolved_out_dir, f"{prefix}_p{pno}.jpg")
             _save_atomic_jpg(im, out_path, quality=90)
-        finally:
+            out_paths.append(out_path)
+            return out_paths
+
+        # 每 4 页拼成 1 张 2×2 高清网格（最多 2 张图覆盖 8 页，既清晰又符合 vision.js 限额）
+        font = ImageFont.load_default()
+        for chunk_idx in range(0, len(rendered), 4):
+            group = rendered[chunk_idx:chunk_idx + 4]
+            cols = 2
+            rows = (len(group) + 1) // 2
+            cell_w = min(980, max(im.width for _, im in group))
+            cell_h = min(1320, max(im.height for _, im in group))
+            # 控制拼图整体不超过 2048x2048，避免被视觉预处理再次重缩放降质
+            gap = 12
+            max_cw = (2048 - gap * (cols + 1)) // cols
+            max_ch = (2048 - gap * (rows + 1)) // rows
+            cell_w = min(cell_w, max_cw)
+            cell_h = min(cell_h, max_ch)
+
+            canvas_w = cols * cell_w + gap * (cols + 1)
+            canvas_h = rows * cell_h + gap * (rows + 1)
+            canvas = Image.new("RGB", (canvas_w, canvas_h), (244, 245, 247))
+            try:
+                draw = ImageDraw.Draw(canvas)
+                for pos, (pno, im) in enumerate(group):
+                    r = pos // cols
+                    c = pos % cols
+                    x0 = gap + c * (cell_w + gap)
+                    y0 = gap + r * (cell_h + gap)
+                    tile = im.copy()
+                    try:
+                        tile.thumbnail((cell_w, cell_h), Image.Resampling.LANCZOS)
+                        dx = x0 + (cell_w - tile.width) // 2
+                        dy = y0 + (cell_h - tile.height) // 2
+                        canvas.paste(tile, (dx, dy))
+                    finally:
+                        try:
+                            tile.close()
+                        except Exception:
+                            pass
+                    draw.rectangle([x0, y0, x0 + cell_w - 1, y0 + cell_h - 1], outline=(200, 204, 212), width=2)
+                    tag = f"P{pno}"
+                    draw.rectangle([x0 + 6, y0 + 6, x0 + 54, y0 + 30], fill=(24, 28, 36))
+                    draw.text((x0 + 14, y0 + 12), tag, fill=(255, 255, 255), font=font)
+
+                p_start = group[0][0]
+                p_end = group[-1][0]
+                out_path = os.path.join(
+                    resolved_out_dir, f"{prefix}_p{p_start}-{p_end}.jpg")
+                _save_atomic_jpg(canvas, out_path, quality=88)
+                out_paths.append(out_path)
+            finally:
+                try:
+                    canvas.close()
+                except Exception:
+                    pass
+        return out_paths
+    except Exception:
+        for p in out_paths:
+            try:
+                if os.path.isfile(p):
+                    os.unlink(p)
+            except OSError:
+                pass
+        raise
+    finally:
+        for _, im in rendered:
             try:
                 im.close()
             except Exception:
                 pass
-        return [out_path]
 
-    # 每 4 页拼成 1 张 2×2 高清网格（最多 2 张图覆盖 8 页，既清晰又符合 vision.js 限额）
-    font = ImageFont.load_default()
-    for chunk_idx in range(0, len(rendered), 4):
-        group = rendered[chunk_idx:chunk_idx + 4]
-        cols = 2
-        rows = (len(group) + 1) // 2
-        cell_w = min(980, max(im.width for _, im in group))
-        cell_h = min(1320, max(im.height for _, im in group))
-        # 控制拼图整体不超过 2048x2048，避免被视觉预处理再次重缩放降质
-        gap = 12
-        max_cw = (2048 - gap * (cols + 1)) // cols
-        max_ch = (2048 - gap * (rows + 1)) // rows
-        cell_w = min(cell_w, max_cw)
-        cell_h = min(cell_h, max_ch)
 
-        canvas_w = cols * cell_w + gap * (cols + 1)
-        canvas_h = rows * cell_h + gap * (rows + 1)
-        canvas = Image.new("RGB", (canvas_w, canvas_h), (244, 245, 247))
-        draw = ImageDraw.Draw(canvas)
+def _clamp_int_param(value, default: int, lo: int, hi: int) -> int:
+    try:
+        f = float(value)
+    except Exception:
+        return int(default)
+    if not math.isfinite(f):
+        return int(default)
+    try:
+        v = int(f)
+    except Exception:
+        return int(default)
+    return max(int(lo), min(int(hi), v))
 
-        for pos, (pno, im) in enumerate(group):
-            r = pos // cols
-            c = pos % cols
-            x0 = gap + c * (cell_w + gap)
-            y0 = gap + r * (cell_h + gap)
-            tile = im.copy()
-            tile.thumbnail((cell_w, cell_h), Image.Resampling.LANCZOS)
-            dx = x0 + (cell_w - tile.width) // 2
-            dy = y0 + (cell_h - tile.height) // 2
-            canvas.paste(tile, (dx, dy))
-            draw.rectangle([x0, y0, x0 + cell_w - 1, y0 + cell_h - 1], outline=(200, 204, 212), width=2)
-            tag = f"P{pno}"
-            draw.rectangle([x0 + 6, y0 + 6, x0 + 54, y0 + 30], fill=(24, 28, 36))
-            draw.text((x0 + 14, y0 + 12), tag, fill=(255, 255, 255), font=font)
 
-        p_start = group[0][0]
-        p_end = group[-1][0]
-        out_path = os.path.join(out_dir, f"{prefix}_p{p_start}-{p_end}.jpg")
-        try:
-            _save_atomic_jpg(canvas, out_path, quality=88)
-        finally:
+def _clamp_pdf_params(max_chars, max_text_pages, max_scan_pages):
+    return (
+        _clamp_int_param(max_chars, DEFAULT_MAX_CHARS, 1, MAX_CHARS_LIMIT),
+        _clamp_int_param(max_text_pages, DEFAULT_PDF_TEXT_PAGES, 1, MAX_PDF_TEXT_PAGES_LIMIT),
+        _clamp_int_param(max_scan_pages, DEFAULT_PDF_SCAN_PAGES, 1, MAX_PDF_SCAN_PAGES_LIMIT),
+    )
+
+
+def _read_file_head(path: str, nbytes: int = 1024) -> bytes:
+    try:
+        with open(path, "rb") as fp:
+            return fp.read(max(0, int(nbytes)))
+    except Exception:
+        return b""
+
+
+def _is_pdf_magic(path: str) -> bool:
+    return b"%PDF-" in _read_file_head(path, 1024)
+
+
+def _page_has_visual(page) -> bool:
+    """轻量判断页面是否有图片/绘图，避免对超复杂页面物化数十万条 get_drawings()。"""
+    try:
+        if page.get_images():
+            return True
+    except Exception:
+        pass
+    try:
+        if hasattr(page, "read_contents"):
             try:
-                canvas.close()
+                contents = page.read_contents() or b""
             except Exception:
-                pass
-            for _, g_im in group:
-                try:
-                    g_im.close()
-                except Exception:
-                    pass
-        out_paths.append(out_path)
-
-    return out_paths
+                contents = b""
+            # 内容流本身已经很大，说明页面路径/图形极多，直接判为视觉页
+            if isinstance(contents, (bytes, bytearray)) and len(contents) > 256 * 1024:
+                return True
+        drawings = page.get_drawings()
+        return len(drawings or []) >= 4
+    except Exception:
+        return False
 
 
 def _extract_pdf_inproc(
@@ -792,6 +1252,15 @@ def _extract_pdf_inproc(
     max_text_pages: int = DEFAULT_PDF_TEXT_PAGES,
     max_scan_pages: int = DEFAULT_PDF_SCAN_PAGES,
 ) -> dict:
+    max_chars, max_text_pages, max_scan_pages = _clamp_pdf_params(
+        max_chars, max_text_pages, max_scan_pages)
+    if not _is_pdf_magic(path):
+        return {
+            "ok": False,
+            "kind": "pdf",
+            "text": "",
+            "note": "不是有效的 PDF 文件（缺少 %PDF- 魔数）",
+        }
     pymupdf = _import_pymupdf()
     if pymupdf is None:
         return {
@@ -802,7 +1271,15 @@ def _extract_pdf_inproc(
             "note": "本机未安装 PDF 解析组件 PyMuPDF",
         }
 
-    doc = pymupdf.open(path)
+    try:
+        doc = pymupdf.open(path, filetype="pdf")
+    except Exception as exc:
+        return {
+            "ok": False,
+            "kind": "pdf",
+            "text": "",
+            "note": f"PDF 打开失败：{str(exc)[:120]}",
+        }
     try:
         if getattr(doc, "needs_pass", False):
             if not doc.authenticate(""):
@@ -823,21 +1300,35 @@ def _extract_pdf_inproc(
         rich_text_pages = 0
         scan_candidates = []
         text_limit = min(page_count, max_text_pages)
+        budget_chars = max(1, int(max_chars)) + 400
+        extracted_chars = 0
+        budget_exceeded = False
 
         for idx in range(text_limit):
             page = doc[idx]
-            raw_t = page.get_text("text") or ""
-            cleaned_t = _clean_text_block(raw_t)
-            non_ws = len(re.sub(r"\s+", "", cleaned_t))
-            non_ws_total += non_ws
-            if non_ws >= 15:
-                page_texts.append(f"[第 {idx + 1} 页]\n{cleaned_t}")
-            if non_ws >= 25:
-                rich_text_pages += 1
-            if len(scan_candidates) < max_scan_pages:
-                has_visual = bool(page.get_images()) or len(page.get_drawings() or []) >= 4
-                if non_ws < 40 and (has_visual or non_ws == 0):
-                    scan_candidates.append(idx)
+            if not budget_exceeded:
+                raw_t = page.get_text("text") or ""
+                cleaned_t = _clean_text_block(raw_t)
+                non_ws = len(re.sub(r"\s+", "", cleaned_t))
+                non_ws_total += non_ws
+                if non_ws >= 15:
+                    # 单页文本也限制在预算附近，避免超长页撑爆内存
+                    block_text = cleaned_t[:budget_chars]
+                    page_texts.append(f"[第 {idx + 1} 页]\n{block_text}")
+                    extracted_chars += len(block_text)
+                if non_ws >= 25:
+                    rich_text_pages += 1
+                if len(scan_candidates) < max_scan_pages:
+                    has_visual = _page_has_visual(page)
+                    if non_ws < 40 and (has_visual or non_ws == 0):
+                        scan_candidates.append(idx)
+                if extracted_chars >= max_chars or non_ws_total >= max_chars:
+                    budget_exceeded = True
+            else:
+                # 文本预算已满：停止全文提取，保留轻量扫描页候选判定能力
+                if len(scan_candidates) < max_scan_pages:
+                    if _page_has_visual(page):
+                        scan_candidates.append(idx)
 
         need_vision = False
         render_indices = []
@@ -852,10 +1343,11 @@ def _extract_pdf_inproc(
             render_indices = scan_candidates[:max_scan_pages]
 
         image_paths = []
-        if need_vision and render_indices and out_dir:
+        if need_vision and render_indices:
             stem = os.path.splitext(os.path.basename(path))[0]
             tag_hash = _file_sha1_head(path, 8)
-            image_paths = _render_pdf_scan_sheets(doc, render_indices, out_dir, stem, tag_hash=tag_hash)
+            image_paths = _render_pdf_scan_sheets(
+                doc, render_indices, out_dir, stem, tag_hash=tag_hash)
 
         snippet, truncated, total = _truncate_text("\n\n".join(page_texts), max_chars)
         return {
@@ -883,6 +1375,8 @@ def _extract_pdf(
     max_text_pages: int = DEFAULT_PDF_TEXT_PAGES,
     max_scan_pages: int = DEFAULT_PDF_SCAN_PAGES,
 ) -> dict:
+    max_chars, max_text_pages, max_scan_pages = _clamp_pdf_params(
+        max_chars, max_text_pages, max_scan_pages)
     if _import_pymupdf() is not None:
         return _extract_pdf_inproc(path, out_dir, max_chars, max_text_pages, max_scan_pages)
 
@@ -904,7 +1398,7 @@ def _extract_pdf(
         "--pdf-json",
         os.path.abspath(path),
         "--out-dir",
-        os.path.abspath(out_dir or os.path.dirname(path)),
+        os.path.abspath(out_dir) if str(out_dir or "").strip() else "",
         "--max-chars",
         str(int(max_chars)),
         "--max-text-pages",
@@ -960,11 +1454,32 @@ def analyze_document(
         size = 0
     if size <= 0:
         return {"ok": False, "kind": "file", "filename": display_name, "text": "", "image_paths": [], "note": "文件是空的"}
-    ext = normalize_doc_ext(display_name)
-    if ext not in READABLE_DOC_EXTS:
-        ext = normalize_doc_ext(fpath)
+    max_chars, max_text_pages, max_scan_pages = _clamp_pdf_params(
+        max_chars, max_text_pages, max_scan_pages)
+    disk_ext = normalize_doc_ext(fpath)
+    display_ext = normalize_doc_ext(display_name)
+    # 本地文件优先按真实磁盘扩展名判定；磁盘无扩展名时才回落外部传入文件名
+    ext = disk_ext if disk_ext in READABLE_DOC_EXTS else display_ext
     if ext not in READABLE_DOC_EXTS:
         return {"ok": False, "kind": "file", "filename": display_name, "text": "", "image_paths": [], "note": "暂不支持该文件格式"}
+    head = _read_file_head(fpath, 1024)
+    is_pdf_magic = b"%PDF-" in head
+    if ext == ".pdf" and not is_pdf_magic:
+        alt_ext = ""
+        if disk_ext in READABLE_DOC_EXTS and disk_ext != ".pdf":
+            alt_ext = disk_ext
+        elif display_ext in READABLE_DOC_EXTS and display_ext != ".pdf":
+            alt_ext = display_ext
+        if alt_ext and size <= MAX_DOC_BYTES:
+            ext = alt_ext
+        else:
+            return {
+                "ok": False, "kind": "pdf", "filename": display_name,
+                "text": "", "image_paths": [],
+                "note": "不是有效的 PDF 文件（缺少 %PDF- 魔数）",
+            }
+    elif ext != ".pdf" and is_pdf_magic and ".pdf" in (disk_ext, display_ext):
+        ext = ".pdf"
 
     size_limit = MAX_PDF_BYTES if ext == ".pdf" else MAX_DOC_BYTES
     if size > size_limit:
@@ -978,7 +1493,7 @@ def analyze_document(
         if ext == ".pdf":
             res = _extract_pdf(
                 fpath,
-                out_dir or os.path.dirname(fpath),
+                out_dir,
                 max_chars=max_chars,
                 max_text_pages=max_text_pages,
                 max_scan_pages=max_scan_pages,
@@ -1070,19 +1585,43 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     if args.pdf_json:
-        res = _extract_pdf_inproc(
-            args.pdf_json,
-            args.out_dir or os.path.dirname(args.pdf_json),
-            max_chars=args.max_chars,
-            max_text_pages=args.max_text_pages,
-            max_scan_pages=args.max_scan_pages,
-        )
+        pdf_path = str(args.pdf_json or "").strip()
+        max_chars, max_text_pages, max_scan_pages = _clamp_pdf_params(
+            args.max_chars, args.max_text_pages, args.max_scan_pages)
+        if not pdf_path or not os.path.isfile(pdf_path):
+            res = {
+                "ok": False, "kind": "pdf", "text": "",
+                "note": "文件不在本地",
+            }
+        else:
+            try:
+                size = os.path.getsize(pdf_path)
+            except Exception:
+                size = 0
+            if size <= 0:
+                res = {
+                    "ok": False, "kind": "pdf", "text": "",
+                    "note": "文件是空的",
+                }
+            elif size > MAX_PDF_BYTES:
+                res = {
+                    "ok": False, "kind": "pdf", "text": "",
+                    "note": f"文件过大（{size // (1024 * 1024)} MB，上限 {MAX_PDF_BYTES // (1024 * 1024)} MB）",
+                }
+            else:
+                res = _extract_pdf_inproc(
+                    pdf_path,
+                    args.out_dir or "",
+                    max_chars=max_chars,
+                    max_text_pages=max_text_pages,
+                    max_scan_pages=max_scan_pages,
+                )
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if args.doc_json:
         res = analyze_document(
             args.doc_json,
-            out_dir=args.out_dir or os.path.dirname(args.doc_json),
+            out_dir=args.out_dir or "",
             max_chars=args.max_chars,
             max_text_pages=args.max_text_pages,
             max_scan_pages=args.max_scan_pages,

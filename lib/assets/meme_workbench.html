@@ -455,9 +455,24 @@ let URL_TOKEN = (() => {
 const $ = (id) => document.getElementById(id)
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]))
 const withToken = (u) => {
-  const full = String(u || '').startsWith('/') ? (APP_BASE + u) : String(u || '')
+  const raw = String(u || '')
+  if (!raw) return raw
+  let full = raw
+  if (/^\/(?!\/)/.test(raw)) {
+    full = APP_BASE + raw
+  } else if (!/^https?:\/\//i.test(raw)) {
+    return raw
+  }
   if (!URL_TOKEN || !full || full.includes('token=')) return full
-  return full + (full.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(URL_TOKEN)
+  try {
+    const origin = location.origin
+    const parsed = new URL(full, origin)
+    if (parsed.origin !== origin) return raw
+    parsed.searchParams.set('token', URL_TOKEN)
+    return parsed.toString()
+  } catch {
+    return full
+  }
 }
 
 function pickErr(r, fallback = '') {
@@ -475,6 +490,21 @@ let authNoticeAt = 0
 function notifyAuthExpired(status) {
   try { sessionStorage.removeItem('wx_bridge_token') } catch {}
   URL_TOKEN = ''
+  try {
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      document.querySelectorAll('img[src]').forEach((img) => {
+        const raw = img.getAttribute('src') || ''
+        if (!raw.includes('token=')) return
+        try {
+          const parsed = new URL(raw, location.origin)
+          if (!parsed.searchParams.has('token')) return
+          parsed.searchParams.delete('token')
+          const next = parsed.origin === location.origin ? (parsed.pathname + parsed.search + parsed.hash) : parsed.href
+          img.setAttribute('src', next)
+        } catch {}
+      })
+    }
+  } catch {}
   const now = Date.now()
   if (now - authNoticeAt < 2500) return
   authNoticeAt = now
@@ -588,7 +618,9 @@ const state = {
   items: [],
   selected: new Set(),
   editing: null,
+  editorSessionId: 0,
   activeRetagJobId: '',
+  activeRetagJobIds: [],
   activeRedrawJobId: '',
   activeBatchId: '',
   filledRedrawJobIds: new Set(),
@@ -606,6 +638,10 @@ let bgPollInFlight = false
 let bgPollImmediate = false
 let librarySeq = 0
 let libraryAbort = null
+let historySeq = 0
+let historyAbort = null
+let retagHideTimer = null
+let retagPollInFlight = false
 
 function isDocumentHidden() {
   try { return typeof document !== 'undefined' && document.hidden === true } catch { return false }
@@ -681,11 +717,14 @@ async function loadPacks() {
     const r = await apiGet('/memes/packs')
     if (!r || !r.ok) return
     state.packs = r.packs || []
+    let activePackChanged = false
     if (state.activePackId !== 'all' && !state.packs.some((p) => p.id === state.activePackId)) {
       state.activePackId = (state.packs[0] && state.packs[0].id) || 'dsh-meme-user'
+      activePackChanged = true
     }
     renderPackBar()
     renderPackSelects()
+    if (activePackChanged) await loadLibrary()
   } catch (e) {
     console.warn('[workbench] loadPacks failed', e)
   }
@@ -693,14 +732,16 @@ async function loadPacks() {
 
 function renderPackBar() {
   const bar = $('packBar')
-  const totalAll = state.packs.reduce((a, p) => a + (p.count || 0), 0)
+  const totalAll = state.packs.reduce((a, p) => a + (Number(p.count) || 0), 0)
   const chips = [
     `<div class="pack-chip ${state.activePackId === 'all' ? 'active' : ''}" data-pack="all">全部图库 <span class="badge">${totalAll}</span></div>`,
     ...state.packs.map((p) => {
-      const bad = (p.untaggedCount || 0) + (p.suspectCount || 0)
+      const untagged = Number(p.untaggedCount) || 0
+      const suspect = Number(p.suspectCount) || 0
+      const bad = untagged + suspect
       return `<div class="pack-chip ${state.activePackId === p.id ? 'active' : ''}" data-pack="${esc(p.id)}">`
-        + `${esc(p.name)} <span class="badge">${p.count}</span>`
-        + (bad > 0 ? `<span class="badge warn" title="未标 ${p.untaggedCount} / 疑似 ${p.suspectCount}">!${bad}</span>` : '')
+        + `${esc(p.name)} <span class="badge">${Number(p.count) || 0}</span>`
+        + (bad > 0 ? `<span class="badge warn" title="未标 ${untagged} / 疑似 ${suspect}">!${bad}</span>` : '')
         + `</div>`
     }),
   ]
@@ -718,12 +759,18 @@ function renderPackBar() {
 }
 
 function renderPackSelects() {
-  const opts = state.packs.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}（${esc(p.id)} · ${p.count}张）</option>`).join('')
-  $('historyPackSelect').innerHTML = opts
-  $('batchPackSelect').innerHTML = opts
-  if (state.activePackId && state.activePackId !== 'all') {
-    $('historyPackSelect').value = state.activePackId
-    $('batchPackSelect').value = state.activePackId
+  const opts = state.packs.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}（${esc(p.id)} · ${Number(p.count) || 0}张）</option>`).join('')
+  const ids = (state.packs || []).map((p) => p.id)
+  const fallbackId = state.activePackId && state.activePackId !== 'all' && ids.includes(state.activePackId)
+    ? state.activePackId
+    : (ids[0] || 'dsh-meme-user')
+  for (const selId of ['historyPackSelect', 'batchPackSelect']) {
+    const sel = $(selId)
+    if (!sel) continue
+    const prev = sel.value
+    sel.innerHTML = opts
+    if (prev && ids.includes(prev)) sel.value = prev
+    else sel.value = fallbackId
   }
 }
 
@@ -748,17 +795,29 @@ async function loadLibrary() {
       toast('加载图库失败：' + pickErr(r, '未知错误'), 'err')
       return
     }
+    const total = Number(r.total) || 0
+    const totalPages = Math.max(1, Math.ceil(total / state.pageSize))
+    if (state.page > totalPages) {
+      state.page = Math.max(1, totalPages)
+      return loadLibrary()
+    }
     state.items = r.items || []
-    state.total = r.total || 0
+    state.total = total
     const qc = r.qualityCounts || {}
-    $('qc-all').textContent = qc.all || 0
-    $('qc-untagged').textContent = qc.untagged || 0
-    $('qc-suspect').textContent = qc.suspect || 0
-    $('qc-ok').textContent = qc.ok || 0
+    $('qc-all').textContent = Number(qc.all) || 0
+    $('qc-untagged').textContent = Number(qc.untagged) || 0
+    $('qc-suspect').textContent = Number(qc.suspect) || 0
+    $('qc-ok').textContent = Number(qc.ok) || 0
     const sel = $('tagSelect')
     const cur = sel.value
-    sel.innerHTML = '<option value="">全部情绪分类</option>' + (r.tags || []).map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')
-    sel.value = cur
+    const tags = r.tags || []
+    sel.innerHTML = '<option value="">全部情绪分类</option>' + tags.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')
+    if (cur && tags.includes(cur)) {
+      sel.value = cur
+    } else {
+      sel.value = ''
+      if (cur) state.tag = ''
+    }
     renderMemeGrid()
     renderPager()
   } catch (e) {
@@ -828,10 +887,10 @@ function renderMemeGrid() {
 }
 
 function renderPager() {
-  const totalPages = Math.max(1, Math.ceil(state.total / state.pageSize))
+  const totalPages = Math.max(1, Math.ceil((Number(state.total) || 0) / state.pageSize))
   $('memePager').innerHTML = `
     <button class="sm" id="prevPageBtn" ${state.page <= 1 ? 'disabled' : ''}>上一页</button>
-    <span style="font-size:12px;color:var(--muted);">第 ${state.page} / ${totalPages} 页（共 ${state.total} 张）</span>
+    <span style="font-size:12px;color:var(--muted);">第 ${Number(state.page) || 0} / ${totalPages} 页（共 ${Number(state.total) || 0} 张）</span>
     <button class="sm" id="nextPageBtn" ${state.page >= totalPages ? 'disabled' : ''}>下一页</button>`
   $('prevPageBtn').onclick = () => { if (state.page > 1) { state.page -= 1; loadLibrary() } }
   $('nextPageBtn').onclick = () => { if (state.page < totalPages) { state.page += 1; loadLibrary() } }
@@ -845,6 +904,7 @@ function updateBatchSelectBar() {
 
 // ---------- 右侧编辑器抽屉 ----------
 function openEditor(item) {
+  state.editorSessionId = (Number(state.editorSessionId) || 0) + 1
   state.editing = item
   state.activeRedrawJobId = ''
   $('edTitle').textContent = `编辑 · ${item.packId}`
@@ -868,6 +928,7 @@ function openEditor(item) {
 }
 
 function closeEditor() {
+  state.editorSessionId = (Number(state.editorSessionId) || 0) + 1
   $('editorMask').classList.add('hidden')
   state.editing = null
   state.activeRedrawJobId = ''
@@ -886,8 +947,15 @@ function renderEditorTagChips(activeTag) {
 
 // ---------- 历史画图收图 ----------
 async function loadHistoryDraws() {
+  const seq = ++historySeq
+  if (historyAbort) {
+    try { historyAbort.abort() } catch {}
+  }
+  const ctrl = new AbortController()
+  historyAbort = ctrl
   try {
-    const r = await apiGet('/draw/history', { limit: '48', offset: '0' })
+    const r = await apiGet('/draw/history', { limit: '48', offset: '0' }, { signal: ctrl.signal })
+    if (seq !== historySeq || ctrl.signal.aborted) return
     if (!r || !r.ok) { toast('读取历史画图失败', 'err'); return }
     const grid = $('historyGrid')
     const list = r.items || []
@@ -933,7 +1001,10 @@ async function loadHistoryDraws() {
     grid.appendChild(card)
     }
   } catch (e) {
+    if (seq !== historySeq || ctrl.signal.aborted) return
     toast('读取历史画图失败：' + pickErr(e, '网络异常'), 'err')
+  } finally {
+    if (historyAbort === ctrl) historyAbort = null
   }
 }
 
@@ -1008,6 +1079,18 @@ async function pollDrawStatus() {
   } catch {}
 }
 
+function registerRetagJob(jobId) {
+  if (!jobId) return
+  if (!Array.isArray(state.activeRetagJobIds)) state.activeRetagJobIds = []
+  if (!state.activeRetagJobIds.includes(jobId)) state.activeRetagJobIds.push(jobId)
+  state.activeRetagJobId = jobId
+  if (retagHideTimer !== null) {
+    clearTimeout(retagHideTimer)
+    retagHideTimer = null
+  }
+  $('retagJobBanner').classList.remove('hidden')
+}
+
 function renderRedrawProgress(job) {
   $('edRedrawArea').classList.remove('hidden')
   if (job.status === 'queued' || job.status === 'running') {
@@ -1035,6 +1118,7 @@ function renderRedrawProgress(job) {
       $('edTag').value = job.suggestedMeta.tag || $('edTag').value
       $('edCaption').value = job.suggestedMeta.caption || $('edCaption').value
       $('edKeywords').value = job.suggestedMeta.keywords || $('edKeywords').value
+      renderEditorTagChips($('edTag').value)
     }
   } else if (job.status === 'paused_for_auth') {
     $('edRedrawStatus').textContent = '⚠ 队列因登录/验证码暂停，请在顶部完成恢复。'
@@ -1073,11 +1157,20 @@ function renderBatchMonitor(batch) {
 }
 
 async function pollRetagStatus() {
-  if (!state.activeRetagJobId) return
+  if (retagPollInFlight) return
+  const jobId = state.activeRetagJobId
+  if (!jobId) return
+  retagPollInFlight = true
+  let pollNext = false
   try {
-    const r = await apiGet('/memes/retag/status', { jobId: state.activeRetagJobId })
+    const r = await apiGet('/memes/retag/status', { jobId })
+    if (state.activeRetagJobId !== jobId) return
     if (!r || !r.ok || !r.job) return
     const j = r.job
+    if (retagHideTimer !== null) {
+      clearTimeout(retagHideTimer)
+      retagHideTimer = null
+    }
     $('retagJobBanner').classList.remove('hidden')
     const pct = j.total ? Math.round((j.done / j.total) * 100) : 100
     $('retagProgressFill').style.width = pct + '%'
@@ -1086,11 +1179,27 @@ async function pollRetagStatus() {
       : `批量重打标${j.status === 'cancelled' ? '已取消' : '完成'}：成功 ${j.updated}，失败 ${j.failed}`
     $('retagJobSub').textContent = j.currentPath ? `当前处理：${j.currentPath}` : ''
     if (j.status !== 'running') {
-      state.activeRetagJobId = ''
+      const remaining = (state.activeRetagJobIds || []).filter((id) => id !== jobId)
+      state.activeRetagJobIds = remaining
+      if (state.activeRetagJobId === jobId) {
+        state.activeRetagJobId = remaining.length ? remaining[remaining.length - 1] : ''
+      }
       await Promise.all([loadPacks(), loadLibrary()])
-      setTimeout(() => $('retagJobBanner').classList.add('hidden'), 4500)
+      if (state.activeRetagJobId) {
+        pollNext = true
+      } else {
+        const hideTimer = setTimeout(() => {
+          if (state.activeRetagJobId || (state.activeRetagJobIds || []).length) return
+          $('retagJobBanner').classList.add('hidden')
+          if (retagHideTimer === hideTimer) retagHideTimer = null
+        }, 4500)
+        retagHideTimer = hideTimer
+      }
     }
-  } catch {}
+  } catch {} finally {
+    retagPollInFlight = false
+    if (pollNext && state.activeRetagJobId) void pollRetagStatus()
+  }
 }
 
 async function pollBackground() {
@@ -1173,6 +1282,7 @@ function bindEvents() {
       return
     }
     const name = prompt('输入图库中文名称（如 小鲸鱼Q版表情）：', id)
+    if (name === null) return
     const btn = $('newPackBtn')
     btn.disabled = true
     try {
@@ -1247,7 +1357,7 @@ function bindEvents() {
     btn.disabled = true
     try {
       const r = await apiPost('/memes/retag/batch', { packId: state.activePackId, mode: 'suspect', limit: 80 }, { timeoutMs: 60000 })
-      if (r && r.ok && r.jobId) { state.activeRetagJobId = r.jobId; pollRetagStatus(); toast(`已启动清洗任务（共 ${r.total} 张）`, 'ok') }
+      if (r && r.ok && r.jobId) { registerRetagJob(r.jobId); pollRetagStatus(); toast(`已启动清洗任务（共 ${r.total} 张）`, 'ok') }
       else toast(pickErr(r, '没有待清洗条目'), r && r.ok ? undefined : 'err')
     } catch (e) {
       toast('启动清洗失败：' + pickErr(e, '网络异常'), 'err')
@@ -1264,7 +1374,7 @@ function bindEvents() {
     btn.disabled = true
     try {
       const r = await apiPost('/memes/retag/batch', { packId: state.activePackId, mode: 'force', limit: 120 }, { timeoutMs: 60000 })
-      if (r && r.ok && r.jobId) { state.activeRetagJobId = r.jobId; pollRetagStatus(); toast(`已启动全包重标（共 ${r.total} 张）`, 'ok') }
+      if (r && r.ok && r.jobId) { registerRetagJob(r.jobId); pollRetagStatus(); toast(`已启动全包重标（共 ${r.total} 张）`, 'ok') }
       else toast('启动全包重标失败：' + pickErr(r, '未知错误'), 'err')
     } catch (e) {
       toast('启动全包重标失败：' + pickErr(e, '网络异常'), 'err')
@@ -1308,7 +1418,7 @@ function bindEvents() {
           submittedPacks += 1
           submittedTotal += Number(r.total) || paths.length
           for (const rel of paths) state.selected.delete(`${pid}::${rel}`)
-          state.activeRetagJobId = r.jobId
+          registerRetagJob(r.jobId)
           updateBatchSelectBar()
           pollRetagStatus()
         } else {
@@ -1330,12 +1440,24 @@ function bindEvents() {
     }
   }
   $('cancelRetagBtn').onclick = async () => {
-    if (!state.activeRetagJobId) return
+    const jobIds = [...new Set([...(state.activeRetagJobIds || []), state.activeRetagJobId].filter(Boolean))]
+    if (!jobIds.length) return
     const btn = $('cancelRetagBtn')
     if (btn.disabled) return
     btn.disabled = true
     try {
-      await apiPost('/memes/retag/cancel', { jobId: state.activeRetagJobId })
+      let okCount = 0
+      let failReason = ''
+      for (const jobId of jobIds) {
+        const r = await apiPost('/memes/retag/cancel', { jobId })
+        if (r && r.ok) okCount += 1
+        else if (!failReason) failReason = pickErr(r, '未知错误')
+      }
+      if (okCount > 0) {
+        toast(`已取消 ${okCount} 个重标任务`)
+        pollRetagStatus()
+      }
+      if (failReason) toast('取消任务失败：' + failReason, 'err')
     } catch (e) {
       toast('取消任务失败：' + pickErr(e, '网络异常'), 'err')
     } finally {
@@ -1379,16 +1501,22 @@ function bindEvents() {
 
   const runSingleRetag = async (apply, btn) => {
     if (!state.editing) return
-    const actBtn = btn || (apply ? $('edRetagApplyBtn') : $('edRetagPreviewBtn'))
-    if (actBtn && actBtn.disabled) return
-    if (actBtn) actBtn.disabled = true
+    const ed = state.editing
+    const sid = state.editorSessionId
+    const previewBtn = $('edRetagPreviewBtn')
+    const applyBtn = $('edRetagApplyBtn')
+    const actBtn = btn || (apply ? applyBtn : previewBtn)
+    if ((previewBtn && previewBtn.disabled) || (applyBtn && applyBtn.disabled) || (actBtn && actBtn.disabled)) return
+    if (previewBtn) previewBtn.disabled = true
+    if (applyBtn) applyBtn.disabled = true
     try {
       const r = await apiPost('/memes/retag/one', {
-        packId: state.editing.packId,
-        relPath: state.editing.relPath,
+        packId: ed.packId,
+        relPath: ed.relPath,
         userHint: $('edRetagHint').value.trim(),
         apply,
       }, { timeoutMs: 60000 })
+      if (state.editorSessionId !== sid) return
       if (!r || !r.ok) { toast('AI 重标失败：' + pickErr(r, '未知错误'), 'err'); return }
       $('edTag').value = r.after.tag
       $('edCaption').value = r.after.caption
@@ -1402,9 +1530,10 @@ function bindEvents() {
       if (apply) { toast('AI 重标已写回图库', 'ok'); await Promise.all([loadPacks(), loadLibrary()]) }
       else toast('已生成重标建议，确认后点击「保存修改」')
     } catch (e) {
-      toast('AI 重标失败：' + pickErr(e, '网络异常'), 'err')
+      if (state.editorSessionId === sid) toast('AI 重标失败：' + pickErr(e, '网络异常'), 'err')
     } finally {
-      if (actBtn) actBtn.disabled = false
+      if (previewBtn) previewBtn.disabled = false
+      if (applyBtn) applyBtn.disabled = false
     }
   }
   $('edRetagPreviewBtn').onclick = () => runSingleRetag(false, $('edRetagPreviewBtn'))
@@ -1412,21 +1541,35 @@ function bindEvents() {
 
   const doDelete = async (block) => {
     if (!state.editing) return
-    if (!confirm(`确定删除「${state.editing.caption || state.editing.relPath}」${block ? '并永久拉黑指纹' : ''}吗？`)) return
-    const actBtn = block ? $('edDeleteBlockBtn') : $('edDeleteBtn')
-    if (actBtn && actBtn.disabled) return
-    if (actBtn) actBtn.disabled = true
+    const ed = state.editing
+    const sid = state.editorSessionId
+    if (!confirm(`确定删除「${ed.caption || ed.relPath}」${block ? '并永久拉黑指纹' : ''}吗？`)) return
+    const deleteBtn = $('edDeleteBtn')
+    const deleteBlockBtn = $('edDeleteBlockBtn')
+    const actBtn = block ? deleteBlockBtn : deleteBtn
+    if ((deleteBtn && deleteBtn.disabled) || (deleteBlockBtn && deleteBlockBtn.disabled) || (actBtn && actBtn.disabled)) return
+    if (deleteBtn) deleteBtn.disabled = true
+    if (deleteBlockBtn) deleteBlockBtn.disabled = true
     try {
-      const r = await apiPost('/memes/delete', { packId: state.editing.packId, relPath: state.editing.relPath, block })
+      const r = await apiPost('/memes/delete', { packId: ed.packId, relPath: ed.relPath, block })
+      if (r && r.ok) {
+        state.selected.delete(`${ed.packId}::${ed.relPath}`)
+        updateBatchSelectBar()
+      }
+      if (state.editorSessionId !== sid) {
+        if (r && r.ok) await Promise.all([loadPacks(), loadLibrary()])
+        return
+      }
       if (r && r.ok) {
         toast(block ? '已删除并拉黑指纹' : '已删除', 'ok')
         closeEditor()
         await Promise.all([loadPacks(), loadLibrary()])
       } else toast('删除失败：' + pickErr(r, '未知错误'), 'err')
     } catch (e) {
-      toast('删除失败：' + pickErr(e, '网络异常'), 'err')
+      if (state.editorSessionId === sid) toast('删除失败：' + pickErr(e, '网络异常'), 'err')
     } finally {
-      if (actBtn) actBtn.disabled = false
+      if (deleteBtn) deleteBtn.disabled = false
+      if (deleteBlockBtn) deleteBlockBtn.disabled = false
     }
   }
   $('edDeleteBtn').onclick = () => doDelete(false)
@@ -1435,18 +1578,24 @@ function bindEvents() {
   // 单张重绘
   $('edRedrawStartBtn').onclick = async () => {
     if (!state.editing) return
+    const ed = state.editing
+    const sid = state.editorSessionId
     const btn = $('edRedrawStartBtn')
     if (btn.disabled) return
     btn.disabled = true
+    const prompt = $('edRedrawPrompt').value.trim()
+    const style = $('edRedrawStyle').value.trim()
+    const keepCharacter = $('edRedrawKeepChar').checked
     try {
       const r = await apiPost('/memes/redraw/start', {
-        packId: state.editing.packId,
-        relPath: state.editing.relPath,
-        prompt: $('edRedrawPrompt').value.trim(),
-        style: $('edRedrawStyle').value.trim(),
-        keepCharacter: $('edRedrawKeepChar').checked,
+        packId: ed.packId,
+        relPath: ed.relPath,
+        prompt,
+        style,
+        keepCharacter,
         stickerFriendly: true,
       }, { timeoutMs: 30000 })
+      if (state.editorSessionId !== sid) return
       if (r && r.ok) {
         state.activeRedrawJobId = r.jobId
         state.filledRedrawJobIds.delete(r.jobId)
@@ -1458,35 +1607,44 @@ function bindEvents() {
         toast('发起重绘失败：' + pickErr(r, '未知错误'), 'err')
       }
     } catch (e) {
-      toast('发起重绘失败：' + pickErr(e, '网络异常'), 'err')
+      if (state.editorSessionId === sid) toast('发起重绘失败：' + pickErr(e, '网络异常'), 'err')
     } finally {
       btn.disabled = false
     }
   }
   const commitRedraw = async (mode, btn) => {
     const actBtn = btn || (mode === 'replace' ? $('edRedrawReplaceBtn') : $('edRedrawSaveNewBtn'))
-    if (!state.activeRedrawJobId) return
-    if (actBtn && actBtn.disabled) return
-    if (actBtn) actBtn.disabled = true
+    const jobId = state.activeRedrawJobId
+    if (!jobId) return
+    const ed = state.editing
+    const sid = state.editorSessionId
+    const saveNewBtn = $('edRedrawSaveNewBtn')
+    const replaceBtn = $('edRedrawReplaceBtn')
+    if ((saveNewBtn && saveNewBtn.disabled) || (replaceBtn && replaceBtn.disabled) || (actBtn && actBtn.disabled)) return
+    if (saveNewBtn) saveNewBtn.disabled = true
+    if (replaceBtn) replaceBtn.disabled = true
+    const payload = {
+      jobId,
+      mode,
+      targetPackId: ed ? ed.packId : 'dsh-meme-user',
+      tag: $('edTag').value.trim(),
+      caption: $('edCaption').value.trim(),
+      keywords: $('edKeywords').value.trim(),
+      ocrText: $('edOcrText').value.trim(),
+    }
     try {
-      const r = await apiPost('/memes/redraw/commit', {
-        jobId: state.activeRedrawJobId,
-        mode,
-        targetPackId: state.editing ? state.editing.packId : 'dsh-meme-user',
-        tag: $('edTag').value.trim(),
-        caption: $('edCaption').value.trim(),
-        keywords: $('edKeywords').value.trim(),
-        ocrText: $('edOcrText').value.trim(),
-      }, { timeoutMs: 60000 })
+      const r = await apiPost('/memes/redraw/commit', payload, { timeoutMs: 60000 })
+      if (state.editorSessionId !== sid) return
       if (r && r.ok) {
         toast(r.说 || '重绘已入库', 'ok')
         await Promise.all([loadPacks(), loadLibrary()])
         pollDrawStatus()
       } else toast('入库失败：' + pickErr(r, '未知错误'), 'err')
     } catch (e) {
-      toast('入库失败：' + pickErr(e, '网络异常'), 'err')
+      if (state.editorSessionId === sid) toast('入库失败：' + pickErr(e, '网络异常'), 'err')
     } finally {
-      if (actBtn) actBtn.disabled = false
+      if (saveNewBtn) saveNewBtn.disabled = false
+      if (replaceBtn) replaceBtn.disabled = false
     }
   }
   $('edRedrawSaveNewBtn').onclick = () => commitRedraw('new', $('edRedrawSaveNewBtn'))
@@ -1532,9 +1690,12 @@ function bindEvents() {
       const customLines = $('batchCustomEmotions').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
       for (const line of customLines) {
         const [p, t] = line.split(/[|｜]/)
-        emotions.push({ label: (p || '').trim().slice(0, 12), prompt: (p || '').trim(), textOnImage: (t || '').trim() })
+        const prompt = (p || '').trim()
+        if (!prompt) continue
+        emotions.push({ label: prompt.slice(0, 12), prompt, textOnImage: (t || '').trim() })
       }
       if (!emotions.length) { toast('请至少勾选或输入 1 个情绪', 'err'); return }
+      if (emotions.length > 20) { toast('单批最多只能生成 20 张表情，请减少勾选或自定义条目', 'err'); return }
       const r = await apiPost('/memes/batch-generate/start', {
         personaId: $('batchPersonaSelect').value,
         refVariant: $('batchVariantSelect').value,

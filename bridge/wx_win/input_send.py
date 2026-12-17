@@ -1021,6 +1021,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
 
     temp_images = []
     prepared_images = []
+    skipped_images = []
 
     def _ime_now():
         try:
@@ -1322,11 +1323,17 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             return "ime", "输入法正在组合/选词（%s），绝不写入，延后发送" % (why or "IME")
         idle = _idle_now()
         threshold = max(_POPOUT_FG_IDLE_MS, float(typing_threshold or 0))
+        local_at = _local_self_action["at"]
+        since_local_key = None
+        if local_at is not None:
+            since_local_key = max(
+                0.0, (time.monotonic() - local_at) * 1000.0)
         defer, why2 = should_defer_focus_action(
             active, idle, fg_is_target,
             typing_threshold_ms=threshold,
             since_self_send_ms=_since_self_now(),
             self_send_grace_ms=_self_grace,
+            since_local_key_ms=since_local_key,
         )
         if defer:
             if (background and not active and not fg_is_target
@@ -1371,6 +1378,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 result["说"] = "独立子窗已最小化或隐藏，需等空闲再恢复"
                 return result
             # 严禁调 SW_SHOWNOACTIVATE 制造最小化僵尸态；走安全还原并沉底还焦点
+            if not _focus_guard("恢复独立子窗"):
+                return result
             _reveal_hidden_main_window(hwnd, log)
             sleep(0.35)
         root = auto.ControlFromHandle(hwnd)
@@ -1505,6 +1514,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                         log("✨ 独立子窗纯后台真 @ 查库已确认（免降级双发）")
                         return True
                 # 降级：先复检门禁（防耗时窗口内主人刚切回微信/拉起输入法），再保留提醒人名字走 ValuePattern
+                if _cancelled():
+                    return False
                 guarded_fallback = _background_guard(edit, not allow_focus_fallback)
                 if guarded_fallback:
                     _set_defer(*guarded_fallback)
@@ -1517,6 +1528,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             try:
                 pattern = edit.GetValuePattern()
                 if pattern is not None:
+                    if _cancelled():
+                        return False
                     pattern.SetValue(seg)
                     sleep(0.12)
                     # 注意：绝不在 post_enter_fn 回车前把焦点硬拽走；若微信刚才把
@@ -1570,6 +1583,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 if not _focus_guard("SendKeys 回车"):
                     _try_clear_own_residue(edit, background=True)
                     return False
+                if _cancelled():
+                    return False
                 try:
                     _send_keys_local(edit, "{Enter}")
                     sleep(0.08)
@@ -1590,6 +1605,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     return False
                 if not _focus_guard("补回车"):
                     _try_clear_own_residue(edit, background=True)
+                    return False
+                if _cancelled():
                     return False
                 try:
                     _send_keys_local(edit, "{Enter}")
@@ -1614,6 +1631,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 if not result.get("defer"):
                     log("⚠ 独立子窗输入框清不空，放弃这条以免发重")
                 return False
+            if _cancelled():
+                return False
             try:
                 with clipboard_guard():
                     if not set_clipboard(seg):
@@ -1625,6 +1644,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     # 的空框才算「微信吃掉了」，避免粘贴失败被误判为已发送。
                     if not _focus_guard("粘贴"):
                         _sync_own_residue(edit)
+                        return False
+                    if _cancelled():
                         return False
                     _send_keys_local(edit, "{Ctrl}v")
                     # 等微信读完剪贴板再恢复主人的文本，免得粘成空
@@ -1638,6 +1659,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                         pasted is not None and _norm(pasted) == _norm(seg))
                     if not _focus_guard("粘贴后回车"):
                         _sync_own_residue(edit)
+                        return False
+                    if _cancelled():
                         return False
                     _send_keys_local(edit, "{Enter}")
                     sleep(0.35)
@@ -1657,6 +1680,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             if not _focus_guard("粘贴后补回车"):
                 _try_clear_own_residue(edit, background=True)
                 return False
+            if _cancelled():
+                return False
             try:
                 _send_keys_local(edit, "{Enter}")
                 sleep(0.08)
@@ -1672,16 +1697,19 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
 
         if text:
             pending_mentions = mention_specs
-            for segment in split_text(text):
+            segments = [s for s in split_text(text) if s]
+            for idx, segment in enumerate(segments):
                 if _cancelled():
                     return _cancel_result()
-                if not segment:
-                    continue
                 if _call_segment_fn(segment_sent, segment) or already_sent(segment, 25):
                     log("独立子窗：这句刚发过，跳过：%s" % segment[:30])
                     _call_segment_fn(mark_sent, segment)
                     result["文字已发"] += 1
                     pending_mentions = []
+                    if _cancelled():
+                        if idx == len(segments) - 1:
+                            text_completed = True
+                        return _cancel_result()
                     continue
                 if not _send_segment(segment, seg_mentions=pending_mentions):
                     if _cancelled():
@@ -1694,7 +1722,8 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 on_text_sent(segment)
                 result["文字已发"] += 1
                 if _cancelled():
-                    text_completed = True
+                    if idx == len(segments) - 1:
+                        text_completed = True
                     return _cancel_result()
                 sleep(0.25)
             text_completed = True
@@ -1711,9 +1740,11 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 temp_images.append(local)
             if not local:
                 log("⚠ 独立子窗：图拿不到，跳过")
+                skipped_images.append(path)
                 continue
             local, prepared = prepare_image(local)
             if not local:
+                skipped_images.append(path)
                 continue
             if prepared:
                 prepared_images.append(prepared)
@@ -1764,6 +1795,35 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     if _cancelled():
                         return _cancel_result()
                     if not _focus_guard("发图回车"):
+                        # 发图回车门禁未过：非抢焦点尝试清掉刚贴入的 U+FFFC 占位符，
+                        # 避免残留污染后续后台输入；清不掉则留下明确提示。
+                        cleaned = False
+                        try:
+                            cur_img_now = read_control_value(edit)
+                            if (cur_img_now is not None
+                                    and not draft_has_content_ignoring_image(cur_img_now)):
+                                pattern = edit.GetValuePattern()
+                                if pattern is not None:
+                                    pattern.SetValue("")
+                                    cleaned = True
+                        except Exception:
+                            cleaned = False
+                        if not cleaned:
+                            try:
+                                cleaned = bool(clear_popout_input(
+                                    edit, allow_keyboard=False))
+                            except Exception:
+                                cleaned = False
+                        try:
+                            after_clean = read_control_value(edit)
+                            if after_clean is not None and not draft_has_content(after_clean):
+                                cleaned = True
+                        except Exception:
+                            pass
+                        if cleaned:
+                            log("🧹 发图回车门禁未过，已非抢焦点清理贴图占位符")
+                        else:
+                            log("⚠ 发图回车门禁未过，输入框可能残留贴图占位符 U+FFFC，后续按残留处理")
                         return result
                     _send_keys_local(edit, "{Enter}")
                     sleep(0.08)
@@ -1804,6 +1864,12 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         result["说"] = repr(exc)
         return result
     finally:
+        if text_completed:
+            result["text_sent"] = True
+        if skipped_images:
+            result["partial"] = True
+            result["skipped_images"] = list(skipped_images)
+            result["skipped_images_count"] = len(skipped_images)
         # 失败/中断路径统一登记「仍精确等于自身写入原文」的残留，下一轮才认得出，
         # 不会把它当主人草稿把队列锁死。主人补过字的内容绝不登记。
         try:
@@ -1816,25 +1882,36 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 os.unlink(path)
             except Exception:
                 pass
-        if cfg.get("副屏常驻", True) and allow_focus_fallback:
-            # 发送前子窗本来不在前台，且当前没有 IME 组合：温和泊回虚拟屏 /
-            # 副屏并沉底；单屏环境由 park_window_to_monitor 内部退化为 sink。
-            if fg_before != hwnd and not ime_before:
-                park_window_to_monitor(
-                    hwnd, cfg=cfg, is_main=False, fg_hwnd=None, log=log)
-            else:
-                sink_window(hwnd, log)
-        elif cfg.get("副屏常驻", True) and fg_before != hwnd and not ime_before:
-            # 纯后台快通道同样顺手把滞留在物理屏的非前台子窗无焦点挪去泊车屏
-            park_window_to_monitor(
-                hwnd, cfg=cfg, is_main=False, fg_hwnd=_fg_now(), log=log)
+        # 泊车前实时采样 IME，绝不再用发送前的过期 ime_before；命中 defer 时不强行泊车。
+        try:
+            fg_hwnd_now = _fg_now()
+        except Exception:
+            fg_hwnd_now = 0
+        ime_after, ime_after_reason = _ime_now()
+        try:
+            if not result.get("defer") and cfg.get("副屏常驻", True):
+                if allow_focus_fallback:
+                    # 发送前子窗本来不在前台，且当前没有 IME 组合：温和泊回虚拟屏 /
+                    # 副屏并沉底；单屏环境由 park_window_to_monitor 内部退化为 sink。
+                    if fg_before != hwnd and not ime_after:
+                        park_window_to_monitor(
+                            hwnd, cfg=cfg, is_main=False,
+                            fg_hwnd=fg_hwnd_now, log=log)
+                    else:
+                        sink_window(hwnd, log)
+                elif fg_before != hwnd and not ime_after:
+                    # 纯后台快通道同样顺手把滞留在物理屏的非前台子窗无焦点挪去泊车屏
+                    park_window_to_monitor(
+                        hwnd, cfg=cfg, is_main=False,
+                        fg_hwnd=fg_hwnd_now, log=log)
+        except Exception:
+            pass
         # 纯后台模式未碰过任何焦点，不做额外前台切换；否则兜底再还一次给主人原来的窗口
         if allow_focus_fallback:
             _restore_foreground_now()
         # 发送后遥测：纯后台快通道若把微信顶到前台，必须留下明确现场
         try:
             fg_after = _fg_now()
-            ime_after, ime_after_reason = _ime_now()
             idle_after = _idle_now()
             log("🔍 独立子窗遥测 后：fg=%s ime=%s idle=%sms%s" % (
                 fg_after, ime_after, idle_after,

@@ -1405,7 +1405,8 @@ def test_restore_window_never_parks_main_to_virtual():
              "was_on_physical_open": False},
             {"副屏常驻": True},
         )
-    assert FakeWin32Gui.shown == [(888, 6)]
+    # R5-11：使用 SW_SHOWMINNOACTIVE(7) 最小化还原，避免 SW_MINIMIZE(6) 主动切换前景激活窗
+    assert FakeWin32Gui.shown == [(888, 7)]
 
 
 def test_ensure_gui_main_window_passes_main_hwnd_and_recovers_misbound():

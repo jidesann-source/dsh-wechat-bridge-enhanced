@@ -625,53 +625,78 @@ def parse_room_ext(buf):
     结构（实测）：外层 field1(0x0a) 串起每个成员，成员内 field1=wxid、field2=群名片、field3=1。
     群名片为空表示这人没设群名片（用个人昵称）。解析不了就返回 []，调用方原样显示。
     """
-    data = bytes(buf or b"")
+    if not isinstance(buf, (bytes, bytearray, memoryview)):
+        return []
+    try:
+        data = bytes(buf)
+    except Exception:
+        return []
     out = []
 
     def varint(b, i):
         v = 0
         shift = 0
-        while i < len(b):
+        while i < len(b) and shift < 70:
             x = b[i]
             i += 1
             v |= (x & 0x7f) << shift
             if not (x & 0x80):
-                return v, i
+                return v, i, True
             shift += 7
-        return v, i
+        return v, i, False
 
     i = 0
-    while i < len(data):
-        if data[i] != 0x0a:
-            break
-        i += 1
-        ln, i = varint(data, i)
-        chunk = data[i:i + ln]
-        i += ln
-        wxid = ""
-        name = ""
-        j = 0
-        while j < len(chunk):
-            tag = chunk[j]
-            j += 1
-            wt = tag & 0x07
-            if wt == 2:
-                l, j = varint(chunk, j)
-                val = chunk[j:j + l]
-                j += l
-                if tag == 0x0a:
-                    wxid = val.decode("utf-8", "replace")
-                elif tag == 0x12:
-                    name = val.decode("utf-8", "replace")
-            elif wt == 0:
-                _, j = varint(chunk, j)
-            elif wt == 1:
-                j += 8
-            elif wt == 5:
-                j += 4
-            else:
+    try:
+        while i < len(data):
+            if data[i] != 0x0a:
                 break
-        out.append((wxid, name))
+            i += 1
+            ln, i, ok = varint(data, i)
+            if not ok or ln < 0 or ln > len(data) - i:
+                break
+            chunk = data[i:i + ln]
+            i += ln
+            wxid = ""
+            name = ""
+            j = 0
+            corrupted = False
+            while j < len(chunk):
+                tag = chunk[j]
+                j += 1
+                wt = tag & 0x07
+                if wt == 2:
+                    l, j, ok = varint(chunk, j)
+                    if not ok or l < 0 or l > len(chunk) - j:
+                        corrupted = True
+                        break
+                    val = chunk[j:j + l]
+                    j += l
+                    if tag == 0x0a:
+                        wxid = val.decode("utf-8", "replace")
+                    elif tag == 0x12:
+                        name = val.decode("utf-8", "replace")
+                elif wt == 0:
+                    _, j, ok = varint(chunk, j)
+                    if not ok:
+                        corrupted = True
+                        break
+                elif wt == 1:
+                    if j + 8 > len(chunk):
+                        corrupted = True
+                        break
+                    j += 8
+                elif wt == 5:
+                    if j + 4 > len(chunk):
+                        corrupted = True
+                        break
+                    j += 4
+                else:
+                    break
+            if corrupted and not wxid and not name:
+                break
+            out.append((wxid, name))
+    except Exception:
+        return out
     return out
 
 def build_name_map(pairs, personal):
@@ -713,23 +738,58 @@ ROOM_NAME_TTL = 7 * 86400      # 7 天没在缓存里见到才删（缓存抽风
 
 def merge_room_names(entries, pairs, personal, now):
     """把一次读到的 [(wxid, 群名片)] 并进已有的表（按 wxid 合并、改名覆盖）。"""
-    out = {k: dict(v) for k, v in (entries or {}).items()}
-    for wxid, gname in pairs or []:
+    out = {}
+    if isinstance(entries, dict):
+        for k, v in entries.items():
+            if not k or not isinstance(v, dict):
+                continue
+            try:
+                out[k] = dict(v)
+            except Exception:
+                continue
+    now_v = _数(now, 0.0)
+    personal_map = personal if isinstance(personal, dict) else {}
+    try:
+        pair_iter = list(pairs or [])
+    except Exception:
+        pair_iter = []
+    for item in pair_iter:
+        try:
+            wxid, gname = item[0], item[1]
+        except Exception:
+            continue
+        wxid = str(wxid or "").strip()
         if not wxid:
             continue
+        gname = str(gname or "").strip()
         旧 = out.get(wxid) or {}
+        if not isinstance(旧, dict):
+            旧 = {}
         新 = dict(旧)
         新["群名片"] = gname if gname else (旧.get("群名片") or "")
-        新["昵称"] = (personal or {}).get(wxid) or (旧.get("昵称") or "")
-        新["见过"] = now
+        pname = personal_map.get(wxid)
+        新["昵称"] = str(pname or 旧.get("昵称") or "")
+        新["见过"] = now_v
         out[wxid] = 新
     return out
 
 
 def prune_room_names(entries, now, ttl_sec=ROOM_NAME_TTL):
     """删掉太久没见过的成员（防止表无限长）。"""
-    return {k: v for k, v in (entries or {}).items()
-            if now - float((v or {}).get("见过") or 0) <= ttl_sec}
+    if not isinstance(entries, dict):
+        return {}
+    now_v = _数(now, 0.0)
+    ttl = _数(ttl_sec, ROOM_NAME_TTL)
+    if ttl < 0:
+        ttl = 0.0
+    out = {}
+    for k, v in entries.items():
+        if not k or not isinstance(v, dict):
+            continue
+        seen = _数(v.get("见过"), 0.0)
+        if now_v - seen <= ttl:
+            out[k] = v
+    return out
 
 
 def name_map_from_table(entries):
@@ -812,9 +872,35 @@ JITTER_MAX = 0.25                # 批次拟人抖动上限 ±25%
 
 def _数(v, 默认=0.0):
     try:
-        return float(v)
+        d = float(默认)
     except Exception:
-        return float(默认)
+        d = 0.0
+    if not math.isfinite(d):
+        d = 0.0
+    try:
+        n = float(v)
+    except Exception:
+        return d
+    if not math.isfinite(n):
+        return d
+    return n
+
+
+def _整(v, 默认=0):
+    try:
+        d = int(默认)
+    except Exception:
+        d = 0
+    try:
+        f = float(v)
+    except Exception:
+        return d
+    if not math.isfinite(f):
+        return d
+    try:
+        return int(f)
+    except Exception:
+        return d
 
 
 def recent_stats(recent, now, window=FLOOD_WINDOW_SEC):
@@ -824,9 +910,14 @@ def recent_stats(recent, now, window=FLOOD_WINDOW_SEC):
     「高频对线」= 最近 window 秒里至少 3 个人，且每个人至少 2 条。
     """
     now = _数(now)
+    window = max(0.0, _数(window))
     人数 = {}
     条数 = 0
-    for item in recent or []:
+    try:
+        items = list(recent or [])
+    except Exception:
+        items = []
+    for item in items:
         if isinstance(item, dict):
             t = _数(item.get("t"))
             sid = str(item.get("sid") or item.get("谁") or "")
@@ -840,9 +931,12 @@ def recent_stats(recent, now, window=FLOOD_WINDOW_SEC):
         龄 = now - t
         if t and 0 <= 龄 <= window:
             条数 += 1
-            人数[sid] = 人数.get(sid, 0) + 1
-    对线 = len(人数) >= FLOOD_SENDERS and all(
-        n >= FLOOD_SENDER_MSGS for n in 人数.values())
+            if sid:
+                人数[sid] = 人数.get(sid, 0) + 1
+    对线 = sum(
+        1 for k, n in 人数.items()
+        if k and n >= FLOOD_SENDER_MSGS
+    ) >= FLOOD_SENDERS
     return {
         "count": 条数,
         "senders": len(人数),
@@ -878,34 +972,50 @@ def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=Non
     base_min = max(0.0, _数(批最短秒))
     base_silence = max(0.0, _数(批静默秒))
     base_max = max(0.0, _数(批最长秒))
-    rows = list(rows or [])
+    try:
+        rows = [r for r in (rows or []) if isinstance(r, dict)]
+    except Exception:
+        rows = []
     at_me = any(bool(r.get("at")) for r in rows)
-    streak = max(0, int(backoff_streak or 0))
-    consec = max(0, int(consecutive_replies or 0))
-    cd_streak = (max(1, int(cooldown_streak))
+    streak = max(0, _整(backoff_streak, 0))
+    consec = max(0, _整(consecutive_replies, 0))
+    cd_streak = (max(1, _整(cooldown_streak, HOT_COOLDOWN_STREAK))
                  if cooldown_streak is not None else HOT_COOLDOWN_STREAK)
     jit = max(-JITTER_MAX, min(JITTER_MAX, _数(jitter)))
+    idle = max(0.0, _数(idle))
+    last_spoke = _数(last_spoke_at, 0.0)
     stats = recent_stats(
         recent if recent is not None else
         [{"t": r.get("t"), "sid": r.get("sid")} for r in rows],
         now)
-    最新 = max([_数(r.get("t")) for r in rows if _数(r.get("t"))] or [now])
+    row_ts = [_数(r.get("t")) for r in rows]
+    row_ts = [t for t in row_ts if math.isfinite(t) and t > 0]
+    最新 = max(row_ts) if row_ts else 0.0
 
     def 结果(tier, mn, silence, mx, reason, reset=False, apply_backoff=True,
            apply_jitter=True, cooldown=False):
+        mn = max(0.0, _数(mn))
+        silence = max(0.0, _数(silence))
+        mx = max(0.0, _数(mx))
+        min_cap = max(BACKOFF_MIN_CAP_SEC, base_min)
         active = bool(apply_backoff) and not reset and streak >= BACKOFF_STREAK
         if active:
-            mn = min(BACKOFF_MIN_CAP_SEC, mn * BACKOFF_FACTOR)
+            mn = min(min_cap, mn * BACKOFF_FACTOR)
         if apply_jitter and jit != 0.0:
             if mn > 0.0:
-                mn = min(BACKOFF_MIN_CAP_SEC, max(4.0, mn * (1.0 + jit)))
+                mn = min(min_cap, max(4.0, mn * (1.0 + jit)))
             if silence > 0.0:
                 silence = max(3.5, silence * (1.0 + jit * 0.6))
+        if mx > 0.0:
+            mn = min(mn, mx)
+        silence = min(silence, mx)
+        mn = max(0.0, mn)
+        silence = max(0.0, silence)
         return {
             "tier": tier,
-            "min": round(max(0.0, mn), 1),
-            "silence": round(max(0.0, silence), 1),
-            "max": round(max(0.0, mx), 1),
+            "min": round(mn, 1),
+            "silence": round(silence, 1),
+            "max": round(mx, 1),
             "backoff": active,
             "backoff_streak": 0 if (reset or not apply_backoff) else streak,
             "backoff_reset": bool(reset),
@@ -931,18 +1041,20 @@ def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=Non
                         "（高频对线）" if stats["high"] else ""))
 
     # 连聊降温：未被点名却连续自发接话 >= cooldown_streak 轮，主动退出热聊/慢聊快接，放慢留白
-    if consec >= cd_streak and last_spoke_at and 0 <= now - _数(last_spoke_at) <= COOLDOWN_RESET_SEC:
-        cd_min = min(BACKOFF_MIN_CAP_SEC, max(base_min, SLOW_MIN_SEC) * COOLDOWN_FACTOR)
+    if consec >= cd_streak and last_spoke > 0 and 0 <= now - last_spoke <= COOLDOWN_RESET_SEC:
+        cd_min = min(
+            max(BACKOFF_MIN_CAP_SEC, base_min),
+            max(base_min, SLOW_MIN_SEC) * COOLDOWN_FACTOR)
         return 结果(TIER_COOLDOWN, cd_min, max(base_silence, 9.0), max(base_max, 110.0),
                     "连续自发接话 %d 轮，主动放慢呼吸感" % consec, cooldown=True)
 
-    热聊 = (last_spoke_at and 0 <= now - _数(last_spoke_at) <= HOT_WINDOW_SEC
-            and 最新 > _数(last_spoke_at))
+    热聊 = (last_spoke > 0 and 0 <= now - last_spoke <= HOT_WINDOW_SEC
+            and 最新 > last_spoke)
     if 热聊:
         return 结果(TIER_HOT, min(base_min, HOT_MIN_SEC), base_silence, base_max,
-                    "上次发言 %.0f 秒前，之后有人接话" % (now - _数(last_spoke_at)))
+                    "上次发言 %.0f 秒前，之后有人接话" % (now - last_spoke))
 
-    if len(rows) <= 2 and idle >= base_silence:
+    if 1 <= len(rows) <= 2 and idle >= base_silence:
         return 结果(TIER_SLOW, min(base_min, SLOW_MIN_SEC), base_silence, base_max,
                     "本批 %d 条，已静默 %.0f 秒" % (len(rows), idle))
 
@@ -963,16 +1075,17 @@ def backoff_after(streak, event, idle_sec=0.0,
     if ev in ("发言", "点名", "speak", "mention"):
         return 0
     if ev in ("不回", "silence"):
-        return min(999, max(0, int(streak or 0)) + 1)
-    return max(0, int(streak or 0))
+        return min(999, max(0, _整(streak, 0)) + 1)
+    return max(0, _整(streak, 0))
 
 
 def backoff_active(streak, threshold=BACKOFF_STREAK):
-    return int(streak or 0) >= threshold
+    return _整(streak, 0) >= _整(threshold, BACKOFF_STREAK)
 
 
 def backoff_label(streak, threshold=BACKOFF_STREAK):
-    n = max(0, int(streak or 0))
+    n = max(0, _整(streak, 0))
+    threshold = _整(threshold, BACKOFF_STREAK)
     if n <= 0:
         return "无"
     return "连续%d批[不回]%s" % (n, "（生效）" if n >= threshold else "（未生效）")
@@ -990,6 +1103,8 @@ def pacing_summary(pacing):
 
 
 TAKEOVER_CONFIRM = 2      # 名字被另一个 wxid 接手：连续看到这么多次才清旧归属
+TAKEOVER_PENDING_TTL = 1800.0   # 待定项 30 分钟未再次确认自动作废
+TAKEOVER_PENDING_MAX = 500      # 待定项条数上限，防止脏输入无限膨胀
 
 
 def resolve_takeover(entries, pairs, pending, now):
@@ -1000,8 +1115,30 @@ def resolve_takeover(entries, pairs, pending, now):
 
     返回 (新的表, 新的待定)。
     """
-    table = {k: dict(v) for k, v in (entries or {}).items()}
-    pend = {k: dict(v) for k, v in (pending or {}).items()}
+    now_v = _数(now, 0.0)
+    table = {}
+    if isinstance(entries, dict):
+        for k, v in entries.items():
+            if not k or not isinstance(v, dict):
+                continue
+            try:
+                table[k] = dict(v)
+            except Exception:
+                continue
+
+    pend = {}
+    if isinstance(pending, dict):
+        for k, v in pending.items():
+            if not k or not isinstance(v, dict):
+                continue
+            try:
+                p = dict(v)
+            except Exception:
+                continue
+            ts = _数(p.get("时间", p.get("ts", p.get("t", 0))), 0.0)
+            if ts > 0 and now_v - ts > TAKEOVER_PENDING_TTL:
+                continue
+            pend[k] = p
 
     owner_of = {}
     for w, e in table.items():
@@ -1010,8 +1147,17 @@ def resolve_takeover(entries, pairs, pending, now):
             owner_of.setdefault(g, set()).add(w)
 
     seen = {}
-    for w, g in pairs or []:
-        g = (g or "").strip()
+    try:
+        pair_iter = list(pairs or [])
+    except Exception:
+        pair_iter = []
+    for item in pair_iter:
+        try:
+            w, g = item[0], item[1]
+        except Exception:
+            continue
+        w = str(w or "").strip()
+        g = str(g or "").strip()
         if w and g:
             seen.setdefault(g, set()).add(w)
 
@@ -1023,9 +1169,15 @@ def resolve_takeover(entries, pairs, pending, now):
         w = next(iter(ws))
         p = pend.get(g) or {}
         if p.get("wxid") == w:
-            p = {"wxid": w, "次数": int(p.get("次数") or 0) + 1}
+            ts = _数(p.get("时间", p.get("ts", p.get("t", 0))), 0.0)
+            if ts > 0 and now_v - ts > TAKEOVER_PENDING_TTL:
+                p = {"wxid": w, "次数": 1}
+            else:
+                p = {"wxid": w, "次数": max(0, _整(p.get("次数"), 0)) + 1}
         else:
             p = {"wxid": w, "次数": 1}
+        p["时间"] = now_v
+        p["ts"] = now_v
         if int(p.get("次数") or 0) >= TAKEOVER_CONFIRM:
             for old in olds:
                 e = dict(table.get(old) or {})
@@ -1034,6 +1186,18 @@ def resolve_takeover(entries, pairs, pending, now):
             pend.pop(g, None)
         else:
             pend[g] = p
+
+    # 已不存在于本次快照的待定项作废；对总量做硬上限（保留最新时间戳）
+    for g in list(pend.keys()):
+        if g not in seen:
+            pend.pop(g, None)
+    if len(pend) > TAKEOVER_PENDING_MAX:
+        newest = sorted(
+            pend.items(),
+            key=lambda kv: _数((kv[1] or {}).get("时间", 0), 0.0),
+            reverse=True,
+        )
+        pend = dict(newest[:TAKEOVER_PENDING_MAX])
     return table, pend
 
 
@@ -1069,7 +1233,11 @@ def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
     has_ai = False
     has_other_human = False
     has_human_at = False
-    for r in rows or []:
+    try:
+        row_items = list(rows or [])
+    except Exception:
+        row_items = []
+    for r in row_items:
         if not isinstance(r, dict):
             continue
         sid = str(r.get("sid") or "").strip()
@@ -1077,9 +1245,14 @@ def classify_batch_senders(rows, ai_accounts=None, is_master_fn=None):
         # 无真实发送者 ID 的匿名/系统/撤回占位消息绝不计作真人插话（防止误解冻 AI 乒乓停火）
         if not sid and (not name or name == "群友"):
             continue
-        if is_master_fn is not None and is_master_fn(sid, name):
-            has_master = True
-            continue
+        if callable(is_master_fn):
+            try:
+                is_master_hit = bool(is_master_fn(sid, name))
+            except Exception:
+                is_master_hit = False
+            if is_master_hit:
+                has_master = True
+                continue
         if ai_set and ((sid and sid.lower() in ai_set) or (name and name.lower() in ai_set)):
             has_ai = True
             continue
@@ -1112,9 +1285,9 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
       - 非停火期：超过闲置窗口自动清旧计数；有真人/主人发言清 ai_streak；
         已满阈值且无真人插话 -> 进入停火并拦截。
     """
-    now = float(now)
-    n_ai = max(0, int(ai_limit or 0))
-    n_cool = max(0.0, float(cool_sec or 0.0))
+    now = _数(now, 0.0)
+    n_ai = max(0, _整(ai_limit, 0))
+    n_cool = max(0.0, _数(cool_sec, 0.0))
     info = classify_batch_senders(rows, ai_accounts, is_master_fn)
     batch_tag = {
         "only_ai": info["only_ai"],
@@ -1127,9 +1300,9 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
     cur = _empty_pingpong_state()
     if isinstance(state, dict):
         cur.update({
-            "ai_streak": max(0, int(state.get("ai_streak") or 0)),
-            "last_reply_at": float(state.get("last_reply_at") or 0.0),
-            "muted_until": float(state.get("muted_until") or 0.0),
+            "ai_streak": max(0, _整(state.get("ai_streak"), 0)),
+            "last_reply_at": max(0.0, _数(state.get("last_reply_at"), 0.0)),
+            "muted_until": max(0.0, _数(state.get("muted_until"), 0.0)),
             "mute_kind": str(state.get("mute_kind") or ""),
             "keep_alive": bool(state.get("keep_alive")),
         })
@@ -1172,18 +1345,18 @@ def record_pingpong_reply(state, batch_tag, now,
                           cool_sec=AI_PINGPONG_COOL_SEC,
                           keep_alive=False):
     """小鲸鱼真实发出一条群回复后，更新乒乓计数；若 keep_alive=True 则尊重模型自主续聊，不挂停火冷却。"""
-    now = float(now)
-    n_ai = max(0, int(ai_limit or 0))
-    n_cool = max(0.0, float(cool_sec or 0.0))
+    now = _数(now, 0.0)
+    n_ai = max(0, _整(ai_limit, 0))
+    n_cool = max(0.0, _数(cool_sec, 0.0))
     if n_ai <= 0 or not isinstance(batch_tag, dict):
         return _empty_pingpong_state()
 
     cur = _empty_pingpong_state()
     if isinstance(state, dict):
         cur.update({
-            "ai_streak": max(0, int(state.get("ai_streak") or 0)),
-            "last_reply_at": float(state.get("last_reply_at") or 0.0),
-            "muted_until": float(state.get("muted_until") or 0.0),
+            "ai_streak": max(0, _整(state.get("ai_streak"), 0)),
+            "last_reply_at": max(0.0, _数(state.get("last_reply_at"), 0.0)),
+            "muted_until": max(0.0, _数(state.get("muted_until"), 0.0)),
             "mute_kind": str(state.get("mute_kind") or ""),
             "keep_alive": bool(state.get("keep_alive")),
         })

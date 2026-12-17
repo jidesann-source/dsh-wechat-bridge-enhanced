@@ -3207,7 +3207,8 @@ def test_wx_window_restore_window_sink_keeps_iconic():
             {"hwnd": 555, "foreground": 321, "visible": True, "iconic": True},
             {"副屏常驻": True},
         )
-    assert calls == [(555, 6)]
+    # R5-11：使用 SW_SHOWMINNOACTIVE(7) 最小化还原，避免 SW_MINIMIZE(6) 主动切换前景激活窗
+    assert calls == [(555, 7)]
 
 
 # ---------------------------------------------------------------------------

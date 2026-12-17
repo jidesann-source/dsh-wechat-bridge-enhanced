@@ -127,7 +127,17 @@ _IME_CACHE = {"ts": 0.0, "result": (False, "")}
 
 DWMWA_CLOAKED = 14
 
-_PID_CACHE = {"ts": 0.0, "pids": set(), "ttl": 5.0}
+_PID_CACHE = {"ts": 0.0, "pids": None, "ttl": 5.0}
+
+_PID_LOCK = threading.Lock()
+
+
+def _mono_now():
+    """单调时钟；单测替换 time 模块无 monotonic 时退回 time.time。"""
+    try:
+        return time.monotonic()
+    except Exception:
+        return time.time()
 
 _FULLSCREEN_IGNORE_PROCS = frozenset({
     "explorer.exe",
@@ -329,21 +339,31 @@ def is_wechat_process_name(name):
 
 
 def wechat_pids(ttl=5.0, force=False):
-    """当前微信进程 PID 集合；psutil 不可用 / 查询失败时返回空集合。"""
-    now = time.time()
+    """当前微信进程 PID 集合；psutil 不可用 / 查询失败返回 None（不写缓存）。
+
+    枚举成功但没有微信进程时返回空 ``set()``，与「枚举失败」严格区分：
+    后者不能污染缓存，前者在窗口归属判断里表示当前没有任何微信窗口。
+    """
+    now = _mono_now()
     try:
         cached_ttl = float(ttl)
     except Exception:
         cached_ttl = 5.0
-    cached = _PID_CACHE.get("pids") or set()
-    if not force and now - float(_PID_CACHE.get("ts") or 0) < cached_ttl:
-        return set(cached)
-    out = set()
+    with _PID_LOCK:
+        cached = _PID_CACHE.get("pids")
+        try:
+            cached_ts = float(_PID_CACHE.get("ts") or 0.0)
+        except Exception:
+            cached_ts = 0.0
+        if (not force and cached is not None
+                and 0.0 <= now - cached_ts < cached_ttl):
+            return set(cached)
     try:
         import psutil
     except Exception:
-        return out
+        return None
     try:
+        out = set()
         for proc in psutil.process_iter(["pid", "name"]):
             try:
                 info = proc.info or {}
@@ -352,10 +372,11 @@ def wechat_pids(ttl=5.0, force=False):
             except Exception:
                 continue
     except Exception:
-        pass
-    _PID_CACHE["ts"] = now
-    _PID_CACHE["pids"] = set(out)
-    _PID_CACHE["ttl"] = cached_ttl
+        return None
+    with _PID_LOCK:
+        _PID_CACHE["ts"] = _mono_now()
+        _PID_CACHE["pids"] = set(out)
+        _PID_CACHE["ttl"] = cached_ttl
     return set(out)
 
 
@@ -369,8 +390,16 @@ def _pid_of(hwnd):
 
 
 def _hwnd_belongs_to_wechat(hwnd, pids):
-    if not pids:
+    # pids is None：psutil 不可用 / 枚举异常 → 兜底放行；
+    # pids 为空集合：枚举成功但当前没有微信进程 → 不再放行任何同标题窗口。
+    if pids is None:
         return True
+    try:
+        pids = set(pids)
+    except Exception:
+        return True
+    if not pids:
+        return False
     pid = _pid_of(hwnd)
     if pid is None:
         # 查不到就放行：宁可多认一个窗口，也别把真微信挡在外面
@@ -471,10 +500,11 @@ def find_main_window(log=None, pids=None):
         return None
     if pids is None:
         pids = wechat_pids()
-    try:
-        pids = set(int(x) for x in (pids or ()))
-    except Exception:
-        pids = set()
+    if pids is not None:
+        try:
+            pids = set(int(x) for x in pids)
+        except Exception:
+            pids = None
 
     hits = []
 
@@ -566,8 +596,17 @@ def _snapshot_restore_foreground(snap):
         if user32 is None:
             return
         current = user32.GetForegroundWindow()
-        if fg and fg != current and user32.IsWindow(fg) \
-                and window_belongs_to_wechat(current):
+        if not fg or fg == current or not user32.IsWindow(fg):
+            return
+        if not window_belongs_to_wechat(current):
+            return
+        # 优先走 AttachThreadInput 温和还焦点；但旧单测的极简 FakeUser32
+        # 只有 GetForegroundWindow/IsWindow/SetForegroundWindow，缺少线程
+        # 输入 API 时优雅回退直接 SetForegroundWindow。
+        if (hasattr(user32, "AttachThreadInput")
+                and hasattr(user32, "GetWindowThreadProcessId")):
+            restore_foreground_safely(fg, log=None, current_hwnd=current)
+        else:
             user32.SetForegroundWindow(fg)
     except Exception:
         pass
@@ -692,7 +731,30 @@ def fix_window(cfg=None, log=None, force=False):
         if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
             # 窗口被收进托盘/隐藏或处于最小化僵尸态时，走安全还原：
             # SW_RESTORE + 修正正常坐标 + 沉底 + 还焦点，避免制造半吊子僵尸窗。
-            _reveal_hidden_main_window(hwnd, log)
+            # 固定窗口还原最小化主窗前必须尊重 IME / 打字检测：主人正在输入
+            # 时不抢窗口、不搅乱输入焦点。
+            try:
+                from . import guards as _guards
+
+                _ime_on, _ime_why = _guards.detect_ime_active(log)
+                _idle_ms = _guards.get_idle_ms()
+                _typing, _typing_why = _guards.has_typing_activity(
+                    _idle_ms, _ime_on)
+                if _typing:
+                    log("窗口固定：检测到输入活动（%s），暂不还原最小化主窗" % (
+                        _typing_why or _ime_why or "typing"))
+                    return False
+            except Exception:
+                pass
+            if not _reveal_hidden_main_window(hwnd, log):
+                log("窗口固定：主窗安全还原失败，跳过 SetWindowPos")
+                return False
+            try:
+                if win32gui.IsIconic(hwnd):
+                    log("窗口固定：主窗仍处于最小化，跳过 SetWindowPos")
+                    return False
+            except Exception:
+                return False
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
         target = _repair_offscreen_target(target, list_active_monitors())
         if (not force) and abs(left - target[0]) <= 2 \
@@ -789,35 +851,49 @@ def restore_window(snap, cfg=None, log=None):
             return
         if cfg.get("副屏常驻", True):
             sink_window(hwnd, log)
-            # 原本最小化的微信：沉底后继续保持最小化，绝不因 sink 露出脸
-            if snap.get("iconic"):
-                try:
-                    win32gui.ShowWindow(hwnd, 6)      # SW_MINIMIZE
-                except Exception:
-                    pass
+        # 原本藏在托盘的微信：无激活隐藏回去；原本最小化：用无激活最小化
+        # SW_SHOWMINNOACTIVE(7)，绝不制造抢焦点僵尸窗。隐藏/最小化后仍还焦点。
+        if not snap.get("visible", True):
+            try:
+                win32gui.ShowWindow(hwnd, 0)          # SW_HIDE
+            except Exception:
+                pass
             _snapshot_restore_foreground(snap)
             return
-        if not snap.get("visible", True):
-            win32gui.ShowWindow(hwnd, 0)          # SW_HIDE
-            return
         if snap.get("iconic"):
-            win32gui.ShowWindow(hwnd, 6)          # SW_MINIMIZE
+            try:
+                win32gui.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)  # 7
+            except Exception:
+                pass
+            _snapshot_restore_foreground(snap)
             return
         _snapshot_restore_foreground(snap)
     except Exception:
         pass
 
 
-def watch_minimized(hwnd, log=None):
-    """发送期间盯着窗口有没有被拉起来（只记录，不动手），返回停止 Event。"""
+def watch_minimized(hwnd, log=None, max_sec=120.0):
+    """发送期间盯着窗口有没有被拉起来（只记录，不动手），返回停止 Event。
+
+    用 ``stopped.wait(0.25)`` 可被调用方立即唤醒退出，并限制最大存活时长
+    （默认 120 秒），防止异常路径漏停时留下永久孤儿线程。
+    """
     import threading
 
     log = log or _noop
     stopped = threading.Event()
+    try:
+        max_life = max(0.0, float(max_sec))
+    except Exception:
+        max_life = 120.0
 
     def _run():
         reported = False
+        started = _mono_now()
         while not stopped.is_set():
+            if _mono_now() - started >= max_life:
+                stopped.set()
+                break
             try:
                 import win32gui
 
@@ -827,7 +903,8 @@ def watch_minimized(hwnd, log=None):
                         reported = True
             except Exception:
                 pass
-            time.sleep(0.25)
+            if stopped.wait(0.25):
+                break
 
     threading.Thread(target=_run, daemon=True).start()
     return stopped
@@ -854,19 +931,65 @@ def strong_foreground(hwnd, log=None):
         user32 = _compat_user32(ctypes)
         if user32 is None:
             return False
-        fg = user32.GetForegroundWindow()
-        tid_fg = user32.GetWindowThreadProcessId(fg, None)
-        tid_me = user32.GetWindowThreadProcessId(hwnd, None)
-        attached = False
-        if tid_fg and tid_me and tid_fg != tid_me:
-            attached = bool(user32.AttachThreadInput(tid_me, tid_fg, True))
         try:
-            user32.SetForegroundWindow(hwnd)
-            user32.BringWindowToTop(hwnd)
+            target = int(hwnd or 0)
+        except Exception:
+            return False
+        if not target:
+            return False
+        is_win_fn = getattr(user32, "IsWindow", None)
+        if is_win_fn is not None:
+            try:
+                if not bool(is_win_fn(target)):
+                    log("强设前台失败：目标窗口不存在 %s" % target)
+                    return False
+            except Exception:
+                pass
+        fg = user32.GetForegroundWindow()
+        hung_fn = getattr(user32, "IsHungAppWindow", None)
+        if fg and hung_fn is not None:
+            try:
+                if bool(hung_fn(fg)):
+                    log("强设前台跳过：当前前台窗口消息泵无响应 %s" % fg)
+                    return False
+            except Exception:
+                pass
+        kernel32 = _compat_kernel32(ctypes)
+        tid_me = 0
+        if kernel32 is not None:
+            try:
+                tid_me = int(kernel32.GetCurrentThreadId() or 0)
+            except Exception:
+                tid_me = 0
+        tid_fg = 0
+        try:
+            if fg:
+                tid_fg = int(user32.GetWindowThreadProcessId(fg, None) or 0)
+        except Exception:
+            tid_fg = 0
+        attached = False
+        if tid_me and tid_fg and tid_fg != tid_me:
+            try:
+                attached = bool(user32.AttachThreadInput(tid_me, tid_fg, True))
+            except Exception:
+                attached = False
+        ok = False
+        try:
+            try:
+                ok = bool(user32.SetForegroundWindow(target))
+            except Exception:
+                ok = False
+            try:
+                user32.BringWindowToTop(target)
+            except Exception:
+                pass
         finally:
             if attached:
-                user32.AttachThreadInput(tid_me, tid_fg, False)
-        return True
+                try:
+                    user32.AttachThreadInput(tid_me, tid_fg, False)
+                except Exception:
+                    pass
+        return bool(ok)
     except Exception as exc:
         log("强设前台失败：", repr(exc))
         return False
@@ -1009,6 +1132,8 @@ def is_main_window_ready_for_uia(hwnd, *, responsive_fn=None, timeout_ms=400):
             return False
         if win32gui.IsIconic(handle):
             return False
+        if _is_window_cloaked(handle):
+            return False
         rect = _rect_ints(win32gui.GetWindowRect(handle))
         if not rect:
             return False
@@ -1022,17 +1147,43 @@ def is_main_window_ready_for_uia(hwnd, *, responsive_fn=None, timeout_ms=400):
         return False
 
 
+def _is_window_cloaked(hwnd):
+    """检查窗口是否被 DWM cloak（Win11 托盘/隐藏窗口仍可能 IsWindowVisible）。"""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        dwmapi = _priv_dwmapi()
+        if dwmapi is None:
+            return False
+        with _PROCESS_PROTO_LOCK:
+            if _PROCESS_PROTO_STATE.get("dwmapi") is not dwmapi:
+                _set_proc_proto(
+                    dwmapi, "DwmGetWindowAttribute",
+                    [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD],
+                    ctypes.c_long,
+                )
+                _PROCESS_PROTO_STATE["dwmapi"] = dwmapi
+        cloaked = ctypes.c_int(0)
+        ret = dwmapi.DwmGetWindowAttribute(
+            int(hwnd), DWMWA_CLOAKED, ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked))
+        return int(ret) == 0 and int(cloaked.value or 0) != 0
+    except Exception:
+        return False
+
+
 def wait_main_window_ready_for_uia(
     hwnd, *, timeout=1.2, interval=0.2, sleep=time.sleep, responsive_fn=None, timeout_ms=400
 ):
     """轮询等待主窗完成恢复并响应消息泵；超时返回 False，绝不硬闯未就绪 UIA。"""
-    deadline = time.time() + max(0.0, float(timeout or 0.0))
+    deadline = _mono_now() + max(0.0, float(timeout or 0.0))
     while True:
         if is_main_window_ready_for_uia(
             hwnd, responsive_fn=responsive_fn, timeout_ms=timeout_ms
         ):
             return True
-        if time.time() >= deadline:
+        if _mono_now() >= deadline:
             return False
         try:
             sleep(max(0.05, float(interval or 0.2)))

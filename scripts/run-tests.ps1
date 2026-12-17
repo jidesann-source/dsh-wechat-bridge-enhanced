@@ -94,6 +94,10 @@ Write-Host "=== 3g. Python: deep audit regression tests ===" -ForegroundColor Cy
 if ($LASTEXITCODE -ne 0) { throw "test_deep_audit_py_outbox.py failed" }
 & $Python "$root\tests\test_deep_audit_py_inbound.py" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { throw "test_deep_audit_py_inbound.py failed" }
+& $Python "$root\tests\test_deep_audit_r45_py_doc_batch.py" | Select-Object -Last 8
+if ($LASTEXITCODE -ne 0) { throw "test_deep_audit_r45_py_doc_batch.py failed" }
+& $Python "$root\tests\test_deep_audit_r45_py_win.py" | Select-Object -Last 8
+if ($LASTEXITCODE -ne 0) { throw "test_deep_audit_r45_py_win.py failed" }
 
 Write-Host "=== 4. Node: test_host_logic.mjs ===" -ForegroundColor Cyan
 & $node --test "$root\tests\test_host_logic.mjs" | Select-Object -Last 8
@@ -132,7 +136,7 @@ Write-Host "=== 5h. Node: bridge longevity 2026-12-18 regression tests ===" -For
 if ($LASTEXITCODE -ne 0) { throw "Node bridge longevity 2026-12-18 regression tests failed" }
 
 Write-Host "=== 5i. Node: deep audit regression tests ===" -ForegroundColor Cyan
-& $node --test "$root\tests\test_deep_audit_w1a.mjs" "$root\tests\test_deep_audit_w2a.mjs" "$root\tests\test_deep_audit_w2b.mjs" "$root\tests\test_deep_audit_w3a.mjs" "$root\tests\test_deep_audit_w3b.mjs" | Select-Object -Last 10
+& $node --test "$root\tests\test_deep_audit_w1a.mjs" "$root\tests\test_deep_audit_w2a.mjs" "$root\tests\test_deep_audit_w2b.mjs" "$root\tests\test_deep_audit_w3a.mjs" "$root\tests\test_deep_audit_w3b.mjs" "$root\tests\test_deep_audit_r45_node_core.mjs" "$root\tests\test_deep_audit_r45_fe_state.mjs" "$root\tests\test_deep_audit_r45_fe_wb.mjs" | Select-Object -Last 10
 if ($LASTEXITCODE -ne 0) { throw "Node deep audit regression tests failed" }
 
 Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green
