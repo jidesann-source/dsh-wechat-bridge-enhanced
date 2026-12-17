@@ -7,12 +7,12 @@
 from __future__ import annotations
 
 import os
-import re
 import threading
 import time
 import types
 import unicodedata
-from contextlib import nullcontext
+import ctypes
+import ctypes.wintypes as wt
 
 from .process_main import (
     DWMWA_CLOAKED, GCS_COMPSTR, GUI_INCOMPOSITION, IMC_GETOPENSTATUS,
@@ -36,6 +36,113 @@ from .process_main import (
     strong_foreground, watch_minimized, wechat_is_foreground, wechat_pids,
     window_belongs_to_wechat,
 )
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("flags", wt.DWORD),
+        ("hwndActive", wt.HWND),
+        ("hwndFocus", wt.HWND),
+        ("hwndCapture", wt.HWND),
+        ("hwndMenuOwner", wt.HWND),
+        ("hwndMoveSize", wt.HWND),
+        ("hwndCaret", wt.HWND),
+        ("rcCaret", wt.RECT),
+    ]
+
+
+_ENUM_WINDOWS_PROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+_GUARDS_PROTO_LOCK = threading.Lock()
+_GUARDS_PROTO_STATE = {"user32": None, "imm32": None, "dwmapi": None}
+
+
+def _set_win32_proto(owner, name, argtypes=None, restype=None):
+    """单个 Win32 函数原型设置失败不影响其余函数（兼容测试替身）。"""
+    try:
+        fn = getattr(owner, name)
+    except Exception:
+        return
+    if argtypes is not None:
+        try:
+            fn.argtypes = argtypes
+        except Exception:
+            pass
+    if restype is not None:
+        try:
+            fn.restype = restype
+        except Exception:
+            pass
+
+
+def _ensure_guards_user32_protos(user32):
+    """加锁的一次性懒初始化 guards 用到的 user32 函数原型。"""
+    with _GUARDS_PROTO_LOCK:
+        if _GUARDS_PROTO_STATE.get("user32") is user32:
+            return
+        _set_win32_proto(user32, "GetForegroundWindow", restype=wt.HWND)
+        _set_win32_proto(
+            user32, "GetWindowThreadProcessId",
+            [wt.HWND, ctypes.POINTER(wt.DWORD)], wt.DWORD,
+        )
+        _set_win32_proto(
+            user32, "GetGUIThreadInfo",
+            [wt.DWORD, ctypes.POINTER(GUITHREADINFO)], wt.BOOL,
+        )
+        _set_win32_proto(
+            user32, "SendMessageTimeoutW",
+            [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
+             wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t)],
+            ctypes.c_size_t,
+        )
+        _set_win32_proto(
+            user32, "EnumWindows",
+            [_ENUM_WINDOWS_PROC, wt.LPARAM], wt.BOOL,
+        )
+        _set_win32_proto(user32, "IsWindowVisible", [wt.HWND], wt.BOOL)
+        _set_win32_proto(user32, "IsIconic", [wt.HWND], wt.BOOL)
+        _set_win32_proto(user32, "GetClassNameW", [wt.HWND, wt.LPWSTR, ctypes.c_int], ctypes.c_int)
+        _set_win32_proto(user32, "GetWindowRect", [wt.HWND, ctypes.POINTER(wt.RECT)], wt.BOOL)
+        _set_win32_proto(user32, "GetProcessWindowStation", restype=wt.HANDLE)
+        _set_win32_proto(
+            user32, "GetUserObjectInformationW",
+            [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
+             ctypes.POINTER(wt.DWORD)],
+            wt.BOOL,
+        )
+        _set_win32_proto(
+            user32, "OpenInputDesktop", [wt.DWORD, wt.BOOL, wt.DWORD], wt.HANDLE,
+        )
+        _set_win32_proto(user32, "CloseDesktop", [wt.HANDLE], wt.BOOL)
+        _GUARDS_PROTO_STATE["user32"] = user32
+
+
+def _ensure_guards_imm32_protos(imm32):
+    """加锁的一次性懒初始化 imm32 函数原型。"""
+    with _GUARDS_PROTO_LOCK:
+        if _GUARDS_PROTO_STATE.get("imm32") is imm32:
+            return
+        _set_win32_proto(imm32, "ImmGetDefaultIMEWnd", [wt.HWND], wt.HWND)
+        _set_win32_proto(imm32, "ImmGetContext", [wt.HWND], wt.HANDLE)
+        _set_win32_proto(
+            imm32, "ImmGetCompositionStringW",
+            [wt.HANDLE, wt.DWORD, ctypes.c_void_p, wt.DWORD], wt.LONG,
+        )
+        _set_win32_proto(imm32, "ImmReleaseContext", [wt.HWND, wt.HANDLE], wt.BOOL)
+        _GUARDS_PROTO_STATE["imm32"] = imm32
+
+
+def _ensure_guards_dwmapi_protos(dwmapi):
+    """加锁的一次性懒初始化 dwmapi 函数原型。"""
+    with _GUARDS_PROTO_LOCK:
+        if _GUARDS_PROTO_STATE.get("dwmapi") is dwmapi:
+            return
+        _set_win32_proto(
+            dwmapi, "DwmGetWindowAttribute",
+            [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD], ctypes.c_long,
+        )
+        _GUARDS_PROTO_STATE["dwmapi"] = dwmapi
+
 
 def _ime_rect_plausible(rect):
     """候选 / 组字悬浮窗尺寸是否合理（普通应用大窗、全屏、屏外一律不认）。"""
@@ -96,6 +203,7 @@ def is_ime_candidate_window(class_name, process_name, rect=None, visible=True,
 def _ime_composition_length(imm32, focus_hwnd):
     """只读查询当前输入法组合串长度；异常/无组合返回 0。"""
     try:
+        _ensure_guards_imm32_protos(imm32)
         hwnd = int(focus_hwnd or 0)
         if not hwnd:
             return 0
@@ -146,32 +254,8 @@ def detect_ime_active(log=None):
         pass
 
     try:
-        import ctypes
-        import ctypes.wintypes as wt
-
         user32 = _priv_user32()
-
-        class GUITHREADINFO(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wt.DWORD),
-                ("flags", wt.DWORD),
-                ("hwndActive", wt.HWND),
-                ("hwndFocus", wt.HWND),
-                ("hwndCapture", wt.HWND),
-                ("hwndMenuOwner", wt.HWND),
-                ("hwndMoveSize", wt.HWND),
-                ("hwndCaret", wt.HWND),
-                ("rcCaret", wt.RECT),
-            ]
-
-        try:
-            user32.GetForegroundWindow.restype = wt.HWND
-            user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-            user32.GetWindowThreadProcessId.restype = wt.DWORD
-            user32.GetGUIThreadInfo.argtypes = [wt.DWORD, ctypes.POINTER(GUITHREADINFO)]
-            user32.GetGUIThreadInfo.restype = wt.BOOL
-        except Exception:
-            pass
+        _ensure_guards_user32_protos(user32)
 
         fg = int(user32.GetForegroundWindow() or 0)
         if not fg:
@@ -196,22 +280,9 @@ def detect_ime_active(log=None):
         if focus:
             try:
                 imm32 = _priv_imm32()
-                imm32.ImmGetDefaultIMEWnd.argtypes = [wt.HWND]
-                imm32.ImmGetDefaultIMEWnd.restype = wt.HWND
-                imm32.ImmGetContext.argtypes = [wt.HWND]
-                imm32.ImmGetContext.restype = wt.HANDLE
-                imm32.ImmGetCompositionStringW.argtypes = [
-                    wt.HANDLE, wt.DWORD, ctypes.c_void_p, wt.DWORD,
-                ]
-                imm32.ImmGetCompositionStringW.restype = wt.LONG
-                imm32.ImmReleaseContext.argtypes = [wt.HWND, wt.HANDLE]
+                _ensure_guards_imm32_protos(imm32)
                 ime_wnd = int(imm32.ImmGetDefaultIMEWnd(focus) or 0)
                 if ime_wnd:
-                    user32.SendMessageTimeoutW.argtypes = [
-                        wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM,
-                        wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t),
-                    ]
-                    user32.SendMessageTimeoutW.restype = ctypes.c_size_t
                     opened = ctypes.c_size_t(0)
                     sent = user32.SendMessageTimeoutW(
                         ime_wnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0,
@@ -228,22 +299,12 @@ def detect_ime_active(log=None):
         try:
             hits = []
             proc_cache = {}
+            try:
+                dwmapi = _priv_dwmapi()
+                _ensure_guards_dwmapi_protos(dwmapi)
+            except Exception:
+                dwmapi = None
             with _WIN32_ENUM_LOCK:
-                user32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(
-                    wt.BOOL, wt.HWND, wt.LPARAM), wt.LPARAM]
-                user32.IsWindowVisible.argtypes = [wt.HWND]
-                user32.IsIconic.argtypes = [wt.HWND]
-                user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-                user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
-                try:
-                    dwmapi = _priv_dwmapi()
-                    dwmapi.DwmGetWindowAttribute.argtypes = [
-                        wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD,
-                    ]
-                    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
-                except Exception:
-                    dwmapi = None
-
                 def _enum_proc(hwnd, _lparam):
                     try:
                         if not user32.IsWindowVisible(hwnd):
@@ -289,7 +350,7 @@ def detect_ime_active(log=None):
                         return True
                     return True
 
-                callback = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)(_enum_proc)
+                callback = _ENUM_WINDOWS_PROC(_enum_proc)
                 user32.EnumWindows(callback, 0)
             if hits:
                 return _cached((True, "IME 候选/组字窗：" + hits[0]))
@@ -658,23 +719,10 @@ def is_desktop_locked(log=None):
     """检测当前 Windows 桌面是否已锁屏或处于安全桌面（<1ms 只读系统调用）。"""
     log = log or _noop
     try:
-        import ctypes
-        import ctypes.wintypes as wt
-
         user32 = _priv_user32()
+        _ensure_guards_user32_protos(user32)
         uoi_name = 2
         desktop_readobjects = 0x0001
-
-        user32.GetProcessWindowStation.restype = wt.HANDLE
-        user32.GetUserObjectInformationW.argtypes = [
-            wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
-            ctypes.POINTER(wt.DWORD),
-        ]
-        user32.GetUserObjectInformationW.restype = wt.BOOL
-        user32.OpenInputDesktop.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-        user32.OpenInputDesktop.restype = wt.HANDLE
-        user32.CloseDesktop.argtypes = [wt.HANDLE]
-        user32.CloseDesktop.restype = wt.BOOL
 
         ws = user32.GetProcessWindowStation()
         if not ws:

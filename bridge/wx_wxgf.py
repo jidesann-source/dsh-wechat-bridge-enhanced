@@ -47,6 +47,7 @@ WXGF_MAX_PIXELS = 4096 * 4096
 WXGF_DEFAULT_TOTAL_TIMEOUT = 15.0
 _WXGF_DEADLINE: ContextVar[float] = ContextVar("wxgf_deadline", default=0.0)
 _WXGF_PARSE_MODE: ContextVar[str] = ContextVar("wxgf_parse_mode", default="")
+_WXGF_MAX_PIXELS: ContextVar[int] = ContextVar("wxgf_max_pixels", default=WXGF_MAX_PIXELS)
 
 
 def _wxgf_warn(reason, message, **fields):
@@ -497,11 +498,21 @@ def _decode_single_hevc_stream(
             return []
 
         frames: List["Image.Image"] = []
+        max_pixels = int(_WXGF_MAX_PIXELS.get() or WXGF_MAX_PIXELS)
         for i in range(1, max(1, int(limit)) + 1):
             p = os.path.join(td, f"f_{i:03d}.png")
             if os.path.isfile(p) and os.path.getsize(p) > 0:
                 try:
                     with Image.open(p) as im:
+                        # raw_fallback 等无 SPS/头尺寸的畸形流也必须复核实际解出帧的像素数。
+                        if im.width > 0 and im.height > 0 and im.width * im.height > max_pixels:
+                            _wxgf_warn(
+                                "pixel_limit",
+                                "WXGF 解码失败：解出帧像素超过上限",
+                                width=im.width, height=im.height,
+                                maxPixels=max_pixels, parseMode="pixel_limit",
+                            )
+                            return []
                         im.load()
                         frames.append(im.copy())
                 except Exception as exc:
@@ -716,11 +727,13 @@ def decode_wxgf(
     deadline = (time.monotonic() + float(total_timeout)) if total_timeout and float(total_timeout) > 0 else 0.0
     token = _WXGF_DEADLINE.set(deadline)
     mode_token = _WXGF_PARSE_MODE.set("")
+    pixels_token = _WXGF_MAX_PIXELS.set(int(max_pixels))
     try:
         return _decode_wxgf_impl(data, limit=limit, ffmpeg_exe=ffmpeg_exe, max_bytes=max_bytes, max_pixels=max_pixels)
     finally:
         _WXGF_DEADLINE.reset(token)
         _WXGF_PARSE_MODE.reset(mode_token)
+        _WXGF_MAX_PIXELS.reset(pixels_token)
 
 
 def _frame_is_blank(fr: "Image.Image") -> bool:
@@ -783,8 +796,15 @@ def wxgf_to_image_bytes(
                 data, limit=24, ffmpeg_exe=ffmpeg_exe,
                 total_timeout=remain, max_bytes=max_bytes, max_pixels=max_pixels,
             )
+            if not res2.frames:
+                _wxgf_warn(
+                    "timeout" if res2.timed_out else "no_frames",
+                    "WXGF 落盘二轮探测无可用帧",
+                    parseMode=res2.parse_mode, timedOut=bool(res2.timed_out),
+                )
+                return None
             chosen = _choose_nonblank_frame(res2.frames)
-            if chosen is None and res2.frames:
+            if chosen is None:
                 chosen = res2.frames[0]
     if chosen is None:
         chosen = res.frames[0]

@@ -15,14 +15,9 @@
 
 from __future__ import annotations
 
-import os
-import re
 import sys
-import threading
 import time
 import types
-import unicodedata
-from contextlib import nullcontext
 
 from wx_batch import match_popout_window
 

@@ -2,28 +2,15 @@
 # -*- coding: utf-8 -*-
 """DSH 微信桥本地数据库只读侧：寻址/解密/引用正文/游标补拉/媒体登记/旁路补采。"""
 
-import argparse
-import base64
-from collections import deque, OrderedDict
-import contextlib
-import hashlib
+from collections import deque
 import html
 import json
-import logging
-from logging.handlers import RotatingFileHandler
 import os
-import random
 import re
-import signal
 import sys
-import tempfile
-import shutil
 import threading
 import time
 import traceback
-import unicodedata
-import urllib.error
-import urllib.request
 
 # 嵌入式 python312._pth 不会自动把脚本目录加入 sys.path，这里显式补上。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -84,7 +71,6 @@ _prepare_image_for_paste = prepare_image_for_paste
 _clipboard_text_guard = clipboard_text_guard
 _设置剪贴板文本 = set_clipboard_text
 import wx_config
-import wx_db_reader as _self_mod
 from wx_config import (
     ARGS, DSH, TOKEN, ONLY_CHATS, SEND_ENABLED, SKIP_OLDER, POLL_SEC,
     ALIASES, CLI_ALIASES, DEFAULT_ALIASES, DEFAULT_批量群,
@@ -863,16 +849,25 @@ def _补引用svrid(fps, *texts):
 
 # 当前本机账号身份快照（wxid + 昵称/备注/触发词），供模块级 引用正文 判断「引用你」。
 _本机身份缓存 = {"wxid": "", "names": []}
+_listener_lock = threading.Lock()
 
 
-def _记录本机身份(wxid="", names=None):
-    """更新本机身份快照，供模块级引用解析判断被引用者是不是自己。"""
+def _记录本机身份(wxid="", names=None, replace=False, reset=False):
+    """更新本机身份快照，供模块级引用解析判断被引用者是不是自己。
+
+    默认只累加昵称/备注；传 ``replace=True`` 或 ``reset=True`` 时按本次
+    传入值整体替换/重置快照，避免换号或重连后残留旧账号身份。
+    """
     try:
         cur = str(wxid or "").strip()
-        if cur:
+        full_replace = bool(replace or reset)
+        if full_replace:
+            _本机身份缓存["wxid"] = cur
+        elif cur:
             _本机身份缓存["wxid"] = cur
         merged = []
-        for name in list(_本机身份缓存.get("names") or []) + list(names or []):
+        base_names = [] if full_replace else list(_本机身份缓存.get("names") or [])
+        for name in base_names + list(names or []):
             s = str(name or "").strip()
             if s and s not in merged:
                 merged.append(s)
@@ -1803,14 +1798,19 @@ def install_db_reader(ctx):
     # 以 CFG_TS 为版本号缓存：refresh_config() 一完成，下一次解析就用新触发词。
     SELF_NAMES = []
     _自称缓存 = {"cfg_ts": None, "names": []}
+    _自称锁 = threading.Lock()
 
     def 当前本机自称():
-        if _自称缓存["cfg_ts"] != CFG_TS:
-            _新自称 = 本机自称()
-            SELF_NAMES[:] = list(_新自称)
-            _自称缓存["names"] = list(_新自称)
-            _自称缓存["cfg_ts"] = CFG_TS
-        return SELF_NAMES
+        with _自称锁:
+            if _自称缓存["cfg_ts"] == CFG_TS:
+                return list(SELF_NAMES)
+        _新自称 = 本机自称()
+        with _自称锁:
+            if _自称缓存["cfg_ts"] != CFG_TS:
+                SELF_NAMES[:] = list(_新自称)
+                _自称缓存["names"] = list(_新自称)
+                _自称缓存["cfg_ts"] = CFG_TS
+            return list(SELF_NAMES)
 
     SELF_NAMES = 当前本机自称()
 
@@ -1885,46 +1885,68 @@ def install_db_reader(ctx):
 
     def _重建数据库连接():
         _t0 = time.time()
-        try:
-            from wechatauto import WeChatDB as _WeChatDB
-            new_db = _WeChatDB()
-        except Exception as _dbe:
-            log_error("db", "微信库打开失败", event="db.open", ok=False,
-                      errType=type(_dbe).__name__, err=str(_dbe)[:200],
-                      costMs=round((time.time() - _t0) * 1000.0, 1))
-            return False
-        try:
-            _old_listener = ctx.shared.get("listener")
-            if _old_listener is not None:
-                _old_listener.stop()
-        except Exception:
-            pass
-        new_me = getattr(new_db, "wxid", "")
-        ctx.publish({"db": new_db, "me": new_me})
-        try:
-            ctx.shared["gui_box"]["gui"] = None
-        except Exception:
-            pass
-        _上次在线pids["pids"] = frozenset(wechat_pids(force=True) or [])
-        _上次在线pids["saw_empty"] = False
-        with 媒体下载锁:
-            媒体["下载器"] = None
-        with _cache_lock:
-            name_cache.clear()
-            _别名缓存.clear()
-            _自称缓存["cfg_ts"] = None
-        try:
-            from wechatauto.db import Listener as _Listener
-        except Exception:
-            _Listener = ctx.shared.get("Listener")
-        new_listener = _Listener(new_db, interval=0.4)
-        new_listener.add_all(ctx.shared.get("on_message"))
-        new_listener.start()
-        ctx.publish({"listener": new_listener})
-        log_info("db", "微信数据库与监听已重连", event="db.open", ok=True,
-                 dbFile=str(getattr(new_db, "db_dir", "") or getattr(new_db, "db_file", "") or ""),
-                 costMs=round((time.time() - _t0) * 1000.0, 1), wxid=new_me or "?")
-        return True
+        with _listener_lock:
+            try:
+                from wechatauto import WeChatDB as _WeChatDB
+                new_db = _WeChatDB()
+            except Exception as _dbe:
+                log_error("db", "微信库打开失败", event="db.open", ok=False,
+                          errType=type(_dbe).__name__, err=str(_dbe)[:200],
+                          costMs=round((time.time() - _t0) * 1000.0, 1))
+                return False
+            try:
+                _old_listener = ctx.shared.get("listener")
+                if _old_listener is not None:
+                    _old_listener.stop()
+            except Exception:
+                pass
+            try:
+                _old_db = ctx.shared.get("db")
+                if _old_db is not None and _old_db is not new_db:
+                    close_fn = getattr(_old_db, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            except Exception:
+                pass
+            new_me = getattr(new_db, "wxid", "")
+            ctx.publish({"db": new_db, "me": new_me})
+            try:
+                ctx.shared["gui_box"]["gui"] = None
+            except Exception:
+                pass
+            _上次在线pids["pids"] = frozenset(wechat_pids(force=True) or [])
+            _上次在线pids["saw_empty"] = False
+            with 媒体下载锁:
+                媒体["下载器"] = None
+            with _cache_lock:
+                name_cache.clear()
+                _别名缓存.clear()
+                with _自称锁:
+                    _自称缓存["cfg_ts"] = None
+            try:
+                from wechatauto.db import Listener as _Listener
+            except Exception:
+                _Listener = ctx.shared.get("Listener")
+            new_listener = _Listener(new_db, interval=0.4)
+            new_listener.add_all(ctx.shared.get("on_message"))
+            new_listener.start()
+            ctx.publish({"listener": new_listener})
+            try:
+                _new_info = new_db.get_self_info() or {}
+                _记录本机身份(
+                    new_me or getattr(new_db, "wxid", ""),
+                    [_new_info.get("nick_name"), _new_info.get("remark")],
+                    replace=True,
+                )
+            except Exception:
+                try:
+                    _记录本机身份(new_me, [], replace=True)
+                except Exception:
+                    pass
+            log_info("db", "微信数据库与监听已重连", event="db.open", ok=True,
+                     dbFile=str(getattr(new_db, "db_dir", "") or getattr(new_db, "db_file", "") or ""),
+                     costMs=round((time.time() - _t0) * 1000.0, 1), wxid=new_me or "?")
+            return True
 
     def _运维线程():
         """每 30 秒心跳 & 微信在线探活；异常弹一次通知；启动 5 分钟后每 6 小时清理旧文件。"""

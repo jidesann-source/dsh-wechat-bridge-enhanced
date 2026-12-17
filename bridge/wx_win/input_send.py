@@ -10,8 +10,6 @@ import os
 import re
 import threading
 import time
-import types
-import unicodedata
 from contextlib import nullcontext
 
 from wx_batch import match_popout_window
@@ -145,6 +143,79 @@ def clear_popout_input(edit, allow_keyboard=True, guard=None):
     return value is not None and not draft_has_content(value)
 
 
+_BG_USER32_PROTO_LOCK = threading.Lock()
+_BG_USER32_PROTO_READY = set()
+_CLIPBOARD_PROTO_LOCK = threading.Lock()
+_CLIPBOARD_PROTO_READY = set()
+
+
+def _ensure_bg_user32_protos(user32):
+    """按句柄对象一次性声明后台消息/窗口 API 原型（防 64 位 HANDLE 被截断）。"""
+    key = id(user32)
+    if key in _BG_USER32_PROTO_READY:
+        return user32
+    with _BG_USER32_PROTO_LOCK:
+        if key in _BG_USER32_PROTO_READY:
+            return user32
+        try:
+            import ctypes as _ct
+            from ctypes import wintypes as _wt
+
+            user32.IsWindow.argtypes = [_wt.HWND]
+            user32.IsWindow.restype = _wt.BOOL
+            user32.IsWindowVisible.argtypes = [_wt.HWND]
+            user32.IsWindowVisible.restype = _wt.BOOL
+            user32.PostMessageW.argtypes = [
+                _wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM,
+            ]
+            user32.PostMessageW.restype = _wt.BOOL
+            user32.ClientToScreen.argtypes = [_wt.HWND, _ct.POINTER(_wt.POINT)]
+            user32.ClientToScreen.restype = _wt.BOOL
+            user32.GetForegroundWindow.argtypes = []
+            user32.GetForegroundWindow.restype = _wt.HWND
+        except Exception:
+            pass
+        _BG_USER32_PROTO_READY.add(key)
+    return user32
+
+
+def _resolve_bg_user32(ctypes_mod):
+    """真实 ctypes 走带原型的私有 user32；单测假 ctypes 直接返回其 windll.user32。"""
+    if getattr(ctypes_mod, "WinDLL", None) is not None:
+        return _ensure_bg_user32_protos(_priv_user32())
+    return ctypes_mod.windll.user32
+
+
+def _ensure_clipboard_protos(ctypes_mod, user32, kernel32):
+    """锁内一次性声明剪贴板/全局内存 API 原型，避免反复无锁覆写函数对象。"""
+    key = (id(user32), id(kernel32))
+    if key in _CLIPBOARD_PROTO_READY:
+        return
+    with _CLIPBOARD_PROTO_LOCK:
+        if key in _CLIPBOARD_PROTO_READY:
+            return
+        try:
+            kernel32.GlobalAlloc.restype = ctypes_mod.c_void_p
+            kernel32.GlobalAlloc.argtypes = [ctypes_mod.c_uint, ctypes_mod.c_size_t]
+            kernel32.GlobalLock.restype = ctypes_mod.c_void_p
+            kernel32.GlobalLock.argtypes = [ctypes_mod.c_void_p]
+            kernel32.GlobalUnlock.argtypes = [ctypes_mod.c_void_p]
+            kernel32.GlobalUnlock.restype = ctypes_mod.c_int
+            kernel32.GlobalFree.restype = ctypes_mod.c_void_p
+            kernel32.GlobalFree.argtypes = [ctypes_mod.c_void_p]
+            user32.SetClipboardData.restype = ctypes_mod.c_void_p
+            user32.SetClipboardData.argtypes = [ctypes_mod.c_uint, ctypes_mod.c_void_p]
+            user32.OpenClipboard.argtypes = [ctypes_mod.c_void_p]
+            user32.OpenClipboard.restype = ctypes_mod.c_int
+            user32.EmptyClipboard.restype = ctypes_mod.c_int
+            user32.CloseClipboard.restype = ctypes_mod.c_int
+            user32.RegisterClipboardFormatW.restype = ctypes_mod.c_uint
+            user32.RegisterClipboardFormatW.argtypes = [ctypes_mod.c_wchar_p]
+        except Exception:
+            pass
+        _CLIPBOARD_PROTO_READY.add(key)
+
+
 def post_enter_background(hwnd, edit=None):
     """尝试纯后台向独立子窗投递回车消息（PostMessageW），不抢前台、不设焦点。
 
@@ -154,7 +225,7 @@ def post_enter_background(hwnd, edit=None):
     try:
         import ctypes
 
-        user32 = ctypes.windll.user32
+        user32 = _resolve_bg_user32(ctypes)
         target = 0
         if edit is not None:
             try:
@@ -239,16 +310,7 @@ def put_image_dib(path, log=None):
 
     user32 = _priv_user32()
     kernel32 = _priv_kernel32()
-    kernel32.GlobalAlloc.restype = ctypes.c_void_p
-    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
-    kernel32.GlobalLock.restype = ctypes.c_void_p
-    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalFree.restype = ctypes.c_void_p
-    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
-    user32.SetClipboardData.restype = ctypes.c_void_p
-    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    _ensure_clipboard_protos(ctypes, user32, kernel32)
     try:
         if not _open_clipboard_retry(user32):
             log("⚠ 剪贴板打不开")
@@ -298,18 +360,7 @@ def put_file_hdrop(path, log=None):
 
     user32 = _priv_user32()
     kernel32 = _priv_kernel32()
-    kernel32.GlobalAlloc.restype = ctypes.c_void_p
-    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
-    kernel32.GlobalLock.restype = ctypes.c_void_p
-    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-    kernel32.GlobalFree.restype = ctypes.c_void_p
-    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
-    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
-    user32.SetClipboardData.restype = ctypes.c_void_p
-    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-    user32.RegisterClipboardFormatW.restype = ctypes.c_uint
-    user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+    _ensure_clipboard_protos(ctypes, user32, kernel32)
 
     def _alloc_global(data):
         handle = kernel32.GlobalAlloc(0x0002 | 0x0040, len(data))
@@ -542,7 +593,7 @@ def _close_at_popups_safely(popup_hwnds, sleep=time.sleep):
     try:
         import ctypes
 
-        u32 = ctypes.windll.user32
+        u32 = _resolve_bg_user32(ctypes)
         for ph in alive:
             if u32.IsWindow(ph) and u32.IsWindowVisible(ph):
                 u32.PostMessageW(ph, 0x0100, 0x1B, 0x00010001)
@@ -570,7 +621,7 @@ def _bg_clear_edit_box(hwnd, edit_ctrl, sleep=time.sleep, popup_hwnds=None):
     try:
         import ctypes
 
-        u32 = ctypes.windll.user32
+        u32 = _resolve_bg_user32(ctypes)
         for _ in range(min(40, len(val) + 6)):
             if not (read_control_value(edit_ctrl) or ""):
                 return True
@@ -602,7 +653,7 @@ def write_mentions_and_text_bg(hwnd, edit_ctrl, mentions, text, *,
         import ctypes
         import ctypes.wintypes as wt
 
-        u32 = ctypes.windll.user32
+        u32 = _resolve_bg_user32(ctypes)
         target_hwnd = int(hwnd)
         rect = edit_ctrl.BoundingRectangle
         pt = wt.POINT(0, 0)
@@ -895,7 +946,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         try:
             import ctypes
 
-            return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+            return int(_resolve_bg_user32(ctypes).GetForegroundWindow() or 0)
         except Exception:
             return 0
 

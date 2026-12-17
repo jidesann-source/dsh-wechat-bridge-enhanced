@@ -2,26 +2,17 @@
 # -*- coding: utf-8 -*-
 """DSH 微信桥发送侧：send_one / outbox_loop / 发送熔断 / 兜底通道 / ACK 上报 / 自动弹窗。"""
 
-import argparse
-import base64
-from collections import deque, OrderedDict
 import contextlib
-import hashlib
-import html
 import json
-import logging
-from logging.handlers import RotatingFileHandler
 import os
 import random
 import re
-import signal
 import sys
 import tempfile
 import shutil
 import threading
 import time
 import traceback
-import unicodedata
 import urllib.error
 import urllib.request
 
@@ -137,6 +128,21 @@ def install_outbox(ctx):
                 pass
             send_guard["stuck_thread"] = None
         return max(0.0, float(send_guard.get("cooldown_until") or 0.0) - now)
+
+    def _清空gui缓存():
+        try:
+            if isinstance(gui_box, dict):
+                gui_box["gui"] = None
+        except Exception:
+            pass
+
+    def _读gui缓存():
+        try:
+            if isinstance(gui_box, dict):
+                return gui_box.get("gui")
+        except Exception:
+            pass
+        return None
 
     def _acquire_send_lock(timeout=4.0):
         lock = send_lock_box[0]
@@ -1028,7 +1034,7 @@ def install_outbox(ctx):
                                     except Exception:
                                         可见 = False
                                 if 可见:
-                                    gui = gui_box.get("gui")
+                                    gui = _读gui缓存()
                                     if gui is not None:
                                         # 只读缓存引擎，不在保活线程里新建/激活窗口
                                         u = getattr(gui, "_uia", None)
@@ -1970,7 +1976,7 @@ def install_outbox(ctx):
                         if _cancelled():
                             return {"ok": False, "cancelled": True, "说": "发送超时取消"}
                         if not ok:
-                            gui_box["gui"] = None      # 下次重建
+                            _清空gui缓存()             # 下次重建
                             return {"ok": False, "说": "文字没发出去（微信窗口没接住）"}
                         # 发成功也要补回车：wechatauto 只认「粘贴成功」，
                         # 回车落空它照样报成功，字会留在框里。多按几次，
@@ -2090,7 +2096,7 @@ def install_outbox(ctx):
                                 return {"ok": False, "cancelled": True, "说": "重试发图超时取消"}
                             # 第一次多半是窗口被抢/被挡 —— 重建窗口再来一次，别直接把图丢掉
                             log("✗ 发图失败，重建窗口重试一次：%s" % p)
-                            gui_box["gui"] = None
+                            _清空gui缓存()
                             if _cancelled():
                                 return {"ok": False, "cancelled": True, "说": "重试发图超时取消"}
                             _defer = _ime_defer("重试发图")
@@ -2156,7 +2162,7 @@ def install_outbox(ctx):
                 log("✗ 发送失败（%s）：%s: %r" % (chat, type(e).__name__, e))
                 log("  关键栈帧：\n%s" % traceback.format_exc(limit=3).rstrip())
                 if not _cancelled():
-                    gui_box["gui"] = None    # 下次重建
+                    _清空gui缓存()           # 下次重建
                 return {"ok": False, "sendMode": "main_win", "说": repr(e)}
             finally:
                 if 守护 is not None:
@@ -2538,7 +2544,8 @@ def install_outbox(ctx):
                                 else calc_typing_delay(item.get("text") or "")
                             if delay > 0:
                                 log("拟人停顿 %.1f 秒（拆条第 %d 条）" % (delay, index + 1))
-                                time.sleep(delay)
+                                if _stop_event.wait(delay):
+                                    break
                         elif index == 0:
                             # 群聊首条也加轻量阅读+打字拟人停顿（带随机抖动），避免模型回完 1 秒准点秒弹
                             if str(item.get("chat") or "") in (CFG.get("批量群") or []):
@@ -2548,18 +2555,50 @@ def install_outbox(ctx):
                                 )
                                 if first_delay > 0:
                                     log("拟人停顿 %.1f 秒（群聊首条打字）" % first_delay)
-                                    time.sleep(first_delay)
+                                    if _stop_event.wait(first_delay):
+                                        break
 
                     # ⭐ 发送放进子线程带超时：微信窗口被最小化/被抢焦点时，UIA 有可能一直等下去，
                     #    以前就这么把整条出站循环堵死了 —— 后面的消息全卡在这儿不发。
                     _guard_wait = _send_guard_wait_seconds()
                     if _guard_wait > 0:
                         _now_guard = time.time()
+                        _guard_attempt = int(延后次数 or 0) + 1
+                        _guard_first = 首次延后 or _now_guard
+                        _guard_elapsed = max(0.0, _now_guard - _guard_first)
+                        if _guard_elapsed >= 180.0 or _guard_attempt > 30:
+                            log_warn("outbox", "发送熔断延后超时，放弃本条并 ACK 失败", trace=_trace,
+                                     event="uia.defer", outboxId=_outbox_id,
+                                     groupId=gid, chat=item_chat, ok=False,
+                                     deferCount=_guard_attempt,
+                                     deferReason="send_guard", costMs=0.0)
+                            log("⚠ 发送熔断冷却累计超限（累计 %.0fs，第 %d 次），放弃本条并清理同组尾巴：%s" % (
+                                _guard_elapsed, _guard_attempt, str(item.get("chat") or "")))
+                            _确认(item, False,
+                                  "发送熔断冷却延后超时（累计 %.0fs，%d 次）：%s" % (
+                                      _guard_elapsed, _guard_attempt, str(item.get("说") or "")),
+                                  gid, send_mode="", send_cost_ms=0.0,
+                                  defer_count=_guard_attempt,
+                                  defer_reason="send_guard")
+                            if gid:
+                                已放弃组[gid] = _now_guard
+                                _keep = []
+                                for _e in 延迟待发:
+                                    _egid = str((_e.get("item") or {}).get("groupId") or "").strip()
+                                    if _egid == gid:
+                                        _确认(_e["item"], False,
+                                              "同组头条延后超时，放弃剩余", gid,
+                                              drop=True)
+                                    else:
+                                        _keep.append(_e)
+                                延迟待发 = _keep
+                                失败组.add(gid)
+                            continue
                         _until = _now_guard + min(30.0, max(2.0, _guard_wait))
                         延迟待发.append({
                             "item": item,
-                            "retries": 延后次数,
-                            "first_defer_at": 首次延后 or _now_guard,
+                            "retries": _guard_attempt,
+                            "first_defer_at": _guard_first,
                             "until": _until,
                             "defer_reason": "send_guard",
                         })
@@ -2593,7 +2632,10 @@ def install_outbox(ctx):
                     线.join(timeout=_send_timeout)
                     if 线.is_alive():
                         _cancel_ev.set()
-                        gui_box["gui"] = None
+                        try:
+                            gui_box["gui"] = None
+                        except Exception:
+                            pass
                         send_guard["stuck_thread"] = 线
                         send_guard["cooldown_until"] = time.time() + 30.0
                         log("⚠ 健康告警：发送超时（>%ds，微信窗口多半卡住了），已取消并熔断冷却 30s；"

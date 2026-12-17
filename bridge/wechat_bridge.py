@@ -8,27 +8,11 @@ DSH · 微信桥接（不注入、不修改微信）
 """
 
 import argparse
-import base64
-from collections import deque, OrderedDict
-import contextlib
-import hashlib
-import html
-import json
-import logging
-from logging.handlers import RotatingFileHandler
 import os
-import random
-import re
 import signal
 import sys
-import tempfile
-import shutil
 import threading
-import time
 import traceback
-import unicodedata
-import urllib.error
-import urllib.request
 
 
 # 嵌入式 python312._pth 不会自动把脚本目录加入 sys.path。
@@ -453,14 +437,15 @@ def main():
 
     try:
         while not ctx._stop_event.wait(30):
-            listener = ctx.shared.get("listener")
-            th = getattr(listener, "_thread", None)
-            if th is not None and not th.is_alive():
-                log("监听线程掉了，重新拉起")
-                try:
-                    listener.start()
-                except Exception:
-                    log("拉不起来：", traceback.format_exc(limit=2))
+            with wd._listener_lock:
+                listener = ctx.shared.get("listener")
+                th = getattr(listener, "_thread", None)
+                if th is not None and not th.is_alive():
+                    log("监听线程掉了，重新拉起")
+                    try:
+                        listener.start()
+                    except Exception:
+                        log("拉不起来：", traceback.format_exc(limit=2))
     except KeyboardInterrupt:
         log("收到 Ctrl+C，退出")
     finally:

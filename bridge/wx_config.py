@@ -2,25 +2,15 @@
 # -*- coding: utf-8 -*-
 """DSH 微信桥配置/日志/状态容器与兼容同步层。"""
 
-import argparse
-import base64
-from collections import deque, OrderedDict
+from collections import OrderedDict
 import contextlib
-import hashlib
-import html
 import json
-import logging
-from logging.handlers import RotatingFileHandler
 import os
-import random
 import re
-import signal
 import sys
 import tempfile
-import shutil
 import threading
 import time
-import traceback
 import unicodedata
 import urllib.error
 import urllib.request
@@ -106,25 +96,9 @@ LOG_HOME = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), "
 LOG_HOME_PATH = wx_logger.LOG_HOME_PATH
 LOG_MAX_BYTES = wx_logger.LOG_MAX_BYTES
 LOG_BACKUP_COUNT = wx_logger.LOG_BACKUP_COUNT
-_LOG = None
-_LOG_LOCK = threading.Lock()
 
 # 可选的小补丁：同目录有 uia_compat.py 就加载（某些微信小版本需要）
 UIA_COMPAT = True
-
-
-class _SafeRotatingFileHandler(RotatingFileHandler):
-    """Windows 下若旧进程或外部工具占用日志文件，滚动重命名遇 PermissionError 时静默跳过。"""
-
-    def doRollover(self):
-        try:
-            super().doRollover()
-        except PermissionError:
-            if self.stream is None and not self.delay:
-                try:
-                    self.stream = self._open()
-                except Exception:
-                    pass
 
 
 def make_rotating_handler(path, max_bytes=LOG_MAX_BYTES, backup_count=LOG_BACKUP_COUNT):
@@ -133,12 +107,7 @@ def make_rotating_handler(path, max_bytes=LOG_MAX_BYTES, backup_count=LOG_BACKUP
 
 
 def _get_logger():
-    global _LOG
-    if _LOG is not None:
-        return _LOG
-    logger = wx_logger.get_text_logger(fallback_path=LOG_PATH)
-    _LOG = logger
-    return logger
+    return wx_logger.get_text_logger(fallback_path=LOG_PATH)
 
 
 def log(*a, **kw):
@@ -468,6 +437,44 @@ def _浮点(value, default=0.0, cap=None):
     return min(number, float(cap)) if cap is not None else number
 
 
+def _整数(value=None, default=0, min_value=None, max_value=None, **kwargs):
+    """配置里的整数：坏值退默认、可按上下限钳制；保留显式 0。"""
+    if "值" in kwargs:
+        value = kwargs.pop("值")
+    if "默认值" in kwargs:
+        default = kwargs.pop("默认值")
+    if "最小值" in kwargs:
+        min_value = kwargs.pop("最小值")
+    if "最大值" in kwargs:
+        max_value = kwargs.pop("最大值")
+    try:
+        if isinstance(value, bool):
+            number = int(value)
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return default
+            number = int(text)
+        else:
+            number = int(value)
+    except Exception:
+        try:
+            if isinstance(value, str) and value.strip():
+                number = int(float(value.strip()))
+            else:
+                return default
+        except Exception:
+            return default
+    try:
+        if min_value is not None:
+            number = max(int(min_value), number)
+        if max_value is not None:
+            number = min(int(max_value), number)
+    except Exception:
+        return default
+    return number
+
+
 def refresh_config():
     """问宿主要一次配置。设置页改完不用重启桥接。"""
     r = http_json("/dsh-wechat-bridge/state?lite=1")
@@ -480,7 +487,7 @@ def refresh_config():
         src = dict(disk)
         src.update(c)
         new_cfg = {
-            "群上下文条数": max(0, min(50, int(src.get("群上下文条数") or 0))),
+            "群上下文条数": _整数(src.get("群上下文条数"), 0, 0, 50),
             "日记": bool(src.get("日记", True)),
             "日记目录": str(src.get("日记目录") or "").strip(),
             "主人": [str(x).strip() for x in (src.get("主人") or []) if str(x).strip()],
@@ -502,28 +509,19 @@ def refresh_config():
                 [str(x).strip() for x in (src.get("批量群") or []) if str(x).strip()]
                 if "批量群" in src else list(DEFAULT_批量群)
             ),
-            "群回复间隔秒": max(0.0, float(
-                src.get("群回复间隔秒") if src.get("群回复间隔秒") is not None else 0)),
-            "群每小时上限": max(0.0, float(
-                src.get("群每小时上限") if src.get("群每小时上限") is not None else 0)),
+            "群回复间隔秒": _浮点(src.get("群回复间隔秒"), 0.0),
+            "群每小时上限": _浮点(src.get("群每小时上限"), 0.0),
             # 群里消息被读到的时候已经过了多久，就算过期：宁可沉默也别补聊旧话题
-            "群过期秒": max(0.0, float(
-                src.get("群过期秒") if src.get("群过期秒") is not None else 90)),
-            "批最短秒": max(0.0, float(
-                src.get("批最短秒") if src.get("批最短秒") is not None else 30)),
-            "批静默秒": max(0.0, float(
-                src.get("批静默秒") if src.get("批静默秒") is not None else 7)),
-            "批最长秒": max(0.0, float(
-                src.get("批最长秒") if src.get("批最长秒") is not None else 90)),
-            "批过期秒": max(0.0, float(
-                src.get("批过期秒") if src.get("批过期秒") is not None else 120)),
+            "群过期秒": _浮点(src.get("群过期秒"), 90.0),
+            "批最短秒": _浮点(src.get("批最短秒"), 30.0),
+            "批静默秒": _浮点(src.get("批静默秒"), 7.0),
+            "批最长秒": _浮点(src.get("批最长秒"), 90.0),
+            "批过期秒": _浮点(src.get("批过期秒"), 120.0),
             "批自适应": bool(src.get("批自适应", True)),
             "AI乒乓防线": bool(src.get("AI乒乓防线", True)),
             "AI乒乓账号": normalize_ai_accounts(src.get("AI乒乓账号")),
-            "AI乒乓上限": max(0, min(20, int(
-                src.get("AI乒乓上限") if src.get("AI乒乓上限") is not None else AI_PINGPONG_LIMIT))),
-            "AI乒乓冷却秒": max(0.0, min(3600.0, float(
-                src.get("AI乒乓冷却秒") if src.get("AI乒乓冷却秒") is not None else AI_PINGPONG_COOL_SEC))),
+            "AI乒乓上限": _整数(src.get("AI乒乓上限"), AI_PINGPONG_LIMIT, 0, 20),
+            "AI乒乓冷却秒": _浮点(src.get("AI乒乓冷却秒"), AI_PINGPONG_COOL_SEC, 3600.0),
             "优先独立子窗": bool(src.get("优先独立子窗", True)),
             "启动自动弹子窗": bool(src.get("启动自动弹子窗", True)),
             "副屏常驻": bool(src.get("副屏常驻", True)),
@@ -550,18 +548,19 @@ def refresh_config():
             "调试模式截止": max(0, int(_浮点(src.get("调试模式截止"), 0))),
             "日志结构化事件": bool(src.get("日志结构化事件", True)),
         }
-        _broadcast("CFG", new_cfg)
-        # 设置页改完「点名触发词」立即合并进全局 ALIASES，无需重启桥接。
-        _broadcast("ALIASES", resolve_mention_aliases(new_cfg.get("点名触发词"), CLI_ALIASES))
-        _broadcast("CFG_TS", time.time())
-        try:
-            apply_log_policy(
-                level=new_cfg.get("日志级别"),
-                debug_until_ms=new_cfg.get("调试模式截止"),
-                events_enabled=new_cfg.get("日志结构化事件"),
-            )
-        except Exception:
-            pass
+        with _cfg_lock_ctx():
+            _broadcast("CFG", new_cfg)
+            # 设置页改完「点名触发词」立即合并进全局 ALIASES，无需重启桥接。
+            _broadcast("ALIASES", resolve_mention_aliases(new_cfg.get("点名触发词"), CLI_ALIASES))
+            _broadcast("CFG_TS", time.time())
+            try:
+                apply_log_policy(
+                    level=new_cfg.get("日志级别"),
+                    debug_until_ms=new_cfg.get("调试模式截止"),
+                    events_enabled=new_cfg.get("日志结构化事件"),
+                )
+            except Exception:
+                pass
         return True
     except Exception as e:
         log_warn("cfg", "解析配置失败", exc=e, event="config.refresh_error")
@@ -637,28 +636,36 @@ def register_sync_module(mod):
         _SYNC_MODULES.append(mod)
 
 
+def _cfg_lock_ctx():
+    """使用 BridgeContext.cfg_lock 串行化配置广播；独立单测无上下文时退化为空上下文。"""
+    ctx = _ACTIVE_CTX
+    lock = getattr(ctx, "cfg_lock", None) if ctx is not None else None
+    return lock if lock is not None else contextlib.nullcontext()
+
+
 def _broadcast(name, value):
     """同步更新配置/全局开关，兼容测试里对 wechat_bridge.CFG / ALIASES 等的 monkeypatch。"""
-    globals()[name] = value
-    for _m in list(_SYNC_MODULES):
-        if _m is sys.modules.get(__name__):
-            continue
-        try:
-            setattr(_m, name, value)
-        except Exception:
-            pass
-    _bm = sys.modules.get("wechat_bridge")
-    if _bm is not None and name in vars(_bm):
-        try:
-            vars(_bm)[name] = value
-        except Exception:
-            pass
-    if _ACTIVE_CTX is not None:
-        try:
-            setattr(_ACTIVE_CTX, name, value)
-            _ACTIVE_CTX.shared[name] = value
-        except Exception:
-            pass
+    with _cfg_lock_ctx():
+        globals()[name] = value
+        for _m in list(_SYNC_MODULES):
+            if _m is sys.modules.get(__name__):
+                continue
+            try:
+                setattr(_m, name, value)
+            except Exception:
+                pass
+        _bm = sys.modules.get("wechat_bridge")
+        if _bm is not None and name in vars(_bm):
+            try:
+                vars(_bm)[name] = value
+            except Exception:
+                pass
+        if _ACTIVE_CTX is not None:
+            try:
+                setattr(_ACTIVE_CTX, name, value)
+                _ACTIVE_CTX.shared[name] = value
+            except Exception:
+                pass
 
 
 class BridgeContext:

@@ -7363,3 +7363,65 @@ test('host.js：出站 groupId 在途锁定与成功 ack 解锁唤醒等待者',
   const 唤醒位置 = ack段.indexOf('if (已认领项) 唤醒出站等待者()')
   assert.ok(唤醒位置 > ack段.indexOf('if (!成 && 已认领项)'))
 })
+
+test('P2 ND-08：resolveUsagePython 统一解析 venv / 配置解释器 / runtime Python', async () => {
+  const { resolveUsagePython } = await import('../lib/agy_runner.js')
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const 原环境 = {}
+  for (const k of ['USERPROFILE', 'HOME', 'DSH_HOME', 'DSH_WECHAT_PYTHON']) 原环境[k] = process.env[k]
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-nd08-python-'))
+  try {
+    const dshHome = path.join(base, '.dsh')
+    process.env.USERPROFILE = base
+    process.env.HOME = base
+    process.env.DSH_HOME = dshHome
+    process.env.DSH_WECHAT_PYTHON = ''
+    const venv = path.join(dshHome, 'wechat-bridge-venv', 'Scripts', 'python.exe')
+    const runtime = path.join(dshHome, 'wechat-bridge-runtime', 'python', 'python.exe')
+    const custom = path.join(base, 'custom-python.exe')
+    fs.mkdirSync(path.dirname(runtime), { recursive: true })
+    fs.mkdirSync(path.dirname(venv), { recursive: true })
+    fs.writeFileSync(runtime, 'runtime')
+    fs.writeFileSync(custom, 'custom')
+    assert.equal(resolveUsagePython(custom), custom, '无 venv 时配置解释器优先于 runtime')
+    assert.equal(resolveUsagePython(path.join(base, 'missing.exe')), runtime, '配置不存在时回落 runtime')
+    fs.writeFileSync(venv, 'venv')
+    assert.equal(resolveUsagePython(custom), venv, 'venv 存在时优先于配置解释器与 runtime')
+  } finally {
+    for (const [k, v] of Object.entries(原环境)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    try { fs.rmSync(base, { recursive: true, force: true }) } catch {}
+  }
+})
+
+test('P2 ND-09：normalizeReminderList 保留 queued 状态与 outboxId，重启读盘不回落 pending', () => {
+  const now = Date.now()
+  const list = normalizeReminderList([
+    {
+      id: 'queued-1',
+      chat: '测试群',
+      text: '排队中的提醒',
+      dueAt: now + 60_000,
+      createdAt: now,
+      status: 'queued',
+      outboxId: 'outbox-queued-1',
+    },
+    {
+      id: 'bad-status',
+      chat: '测试群',
+      text: '未知状态回落',
+      dueAt: now + 60_000,
+      createdAt: now,
+      status: 'weird',
+    },
+  ], now)
+  assert.equal(list.length, 2)
+  const queued = list.find((x) => x.id === 'queued-1')
+  assert.equal(queued.status, 'queued')
+  assert.equal(queued.outboxId, 'outbox-queued-1')
+  assert.equal(list.find((x) => x.id === 'bad-status').status, 'pending')
+})

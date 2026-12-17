@@ -439,6 +439,594 @@ def test_log_wrappers_tolerate_level_field_conflict():
         wx_logger.apply_log_policy(level="INFO", debug_until_ms=0, events_enabled=False)
 
 
+def test_py01_identity_replace_and_listener_lock_source():
+    import wx_db_reader
+
+    old = dict(wx_db_reader._本机身份缓存)
+    old_names = list(old.get("names") or [])
+    try:
+        wx_db_reader._本机身份缓存["wxid"] = "wxid_old"
+        wx_db_reader._本机身份缓存["names"] = ["旧昵称"]
+        wx_db_reader._记录本机身份("wxid_new", ["新昵称"], replace=True)
+        assert wx_db_reader._本机身份缓存["wxid"] == "wxid_new"
+        assert wx_db_reader._本机身份缓存["names"] == ["新昵称"]
+
+        wx_db_reader._记录本机身份("wxid_reset", ["重置昵称"], reset=True)
+        assert wx_db_reader._本机身份缓存["wxid"] == "wxid_reset"
+        assert wx_db_reader._本机身份缓存["names"] == ["重置昵称"]
+    finally:
+        wx_db_reader._本机身份缓存.clear()
+        wx_db_reader._本机身份缓存.update(old)
+        wx_db_reader._本机身份缓存["names"] = old_names
+
+    db_src = open(os.path.join(BRIDGE, "wx_db_reader.py"), encoding="utf-8").read()
+    assert "_listener_lock = threading.Lock()" in db_src
+    assert "with _listener_lock:" in db_src
+    assert 'close_fn = getattr(_old_db, "close", None)' in db_src
+    assert "replace=True" in db_src
+    bridge_src = open(os.path.join(BRIDGE, "wechat_bridge.py"), encoding="utf-8").read()
+    assert "with wd._listener_lock:" in bridge_src
+
+
+def test_py02_media_bg_semaphore_bounds_and_reinject_released():
+    import threading as _threading
+    import test_emoji_appmsg_type8 as t8
+    import wx_inbound
+
+    src = open(os.path.join(BRIDGE, "wx_inbound.py"), encoding="utf-8").read()
+    assert "_media_bg_sem = threading.Semaphore(3)" in src
+    assert "with _http_bg_sem" not in src.split("def _媒体后台解析槽", 1)[1].split(
+        "def install_inbound", 1)[0]
+
+    tmp, funcs, capture, _ = t8._setup_inbound()
+    old_sem = wx_inbound._media_bg_sem
+    old_transcribe = wx_inbound.transcribe_voice
+    old_new_trace = wx_inbound.new_trace_id
+    gate = _threading.Event()
+    active = {"n": 0, "max": 0, "entered": 0}
+    seen = []
+
+    class FakeDL:
+        def download_voice(self, username, local_id, save_dir=None, shard=None, to_wav=True):
+            return os.path.join(str(save_dir), "voice_test.wav")
+
+    funcs["媒体"]["下载器"] = FakeDL()
+    wx_inbound._media_bg_sem = _threading.Semaphore(1)
+
+    def fake_transcribe(path, cfg):
+        active["n"] += 1
+        active["entered"] += 1
+        active["max"] = max(active["max"], active["n"])
+        gate.wait(2.0)
+        active["n"] -= 1
+        return "你好", ""
+
+    wx_inbound.transcribe_voice = fake_transcribe
+
+    def probe_new_trace():
+        got = wx_inbound._media_bg_sem.acquire(blocking=False)
+        if got:
+            wx_inbound._media_bg_sem.release()
+        seen.append(got)
+        return old_new_trace()
+
+    wx_inbound.new_trace_id = probe_new_trace
+    threads = []
+    try:
+        for i in range(2):
+            msg = {
+                "username": "wxid_test", "type": "语音",
+                "local_id": 13000 + i, "sender_username": "wxid_test",
+                "create_time": time.time() + i, "content": "1",
+            }
+            th = _threading.Thread(
+                target=funcs["_语音转写线程"],
+                args=(msg, None, {"duration_sec": 1, "fallback_text": "[语音 1秒]"}),
+                daemon=True,
+            )
+            th.start()
+            threads.append(th)
+        deadline = time.time() + 2.0
+        while active["entered"] < 1 and time.time() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.15)
+        assert active["entered"] == 1, active
+        assert active["max"] == 1, active
+        gate.set()
+        for th in threads:
+            th.join(3.0)
+            assert not th.is_alive(), "重投 on_message 不得在持有媒体信号量时死锁"
+        assert active["max"] == 1
+        assert seen and all(seen), "重投 on_message 前必须已释放 _media_bg_sem：%r" % (seen,)
+    finally:
+        gate.set()
+        for th in threads:
+            th.join(1.0)
+        wx_inbound._media_bg_sem = old_sem
+        wx_inbound.transcribe_voice = old_transcribe
+        wx_inbound.new_trace_id = old_new_trace
+
+
+def test_py03_win32_structs_top_level_and_locked_lazy_protos():
+    import types as _types
+    import wx_win.monitors as monitors
+    import wx_win.guards as guards
+
+    mon_src = open(monitors.__file__, encoding="utf-8").read()
+    guard_src = open(guards.__file__, encoding="utf-8").read()
+    assert mon_src.count("class DISPLAY_DEVICEW(") == 1
+    assert mon_src.count("class MONITORINFOEXW(") == 1
+    assert guard_src.count("class GUITHREADINFO(") == 1
+    assert "_MONITORS_PROTO_LOCK" in mon_src and "with _MONITORS_PROTO_LOCK:" in mon_src
+    assert "_GUARDS_PROTO_LOCK" in guard_src and "with _GUARDS_PROTO_LOCK:" in guard_src
+    assert hasattr(monitors, "DISPLAY_DEVICEW")
+    assert hasattr(monitors, "MONITORINFOEXW")
+    assert hasattr(guards, "GUITHREADINFO")
+
+    class _Fn:
+        def __init__(self):
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *a, **k):
+            return 0
+
+    user32_names = (
+        "EnumDisplayDevicesW", "GetMonitorInfoW", "EnumDisplayMonitors",
+        "GetDpiForWindow", "MonitorFromPoint", "GetWindowPlacement",
+        "SetWindowPlacement", "GetForegroundWindow", "GetWindowThreadProcessId",
+        "GetGUIThreadInfo", "SendMessageTimeoutW", "EnumWindows",
+        "IsWindowVisible", "IsIconic", "GetClassNameW", "GetWindowRect",
+        "GetProcessWindowStation", "GetUserObjectInformationW",
+        "OpenInputDesktop", "CloseDesktop",
+    )
+    fake_user32 = _types.SimpleNamespace(**{n: _Fn() for n in user32_names})
+    cb_a = monitors._ensure_monitor_user32_protos(fake_user32)
+    cb_b = monitors._ensure_monitor_user32_protos(fake_user32)
+    assert cb_a is cb_b
+    assert fake_user32.EnumDisplayDevicesW.argtypes is not None
+    assert fake_user32.EnumDisplayMonitors.argtypes is not None
+    assert fake_user32.EnumDisplayDevicesW.restype is not None
+
+    guards._ensure_guards_user32_protos(fake_user32)
+    guards._ensure_guards_user32_protos(fake_user32)
+    assert fake_user32.GetGUIThreadInfo.argtypes is not None
+    assert fake_user32.SendMessageTimeoutW.argtypes is not None
+    assert fake_user32.EnumWindows.argtypes is not None
+
+    fake_imm = _types.SimpleNamespace(**{
+        n: _Fn() for n in (
+            "ImmGetDefaultIMEWnd", "ImmGetContext",
+            "ImmGetCompositionStringW", "ImmReleaseContext",
+        )
+    })
+    guards._ensure_guards_imm32_protos(fake_imm)
+    assert fake_imm.ImmGetContext.argtypes is not None
+    assert fake_imm.ImmReleaseContext.argtypes is not None
+    assert fake_imm.ImmGetCompositionStringW.argtypes is not None
+
+    fake_dwm = _types.SimpleNamespace(DwmGetWindowAttribute=_Fn())
+    guards._ensure_guards_dwmapi_protos(fake_dwm)
+    assert fake_dwm.DwmGetWindowAttribute.argtypes is not None
+
+
+def test_py04_int_and_refresh_config_single_field_tolerance():
+    import wx_batch
+    import wx_config
+
+    assert wx_config._整数("abc", 7) == 7
+    assert wx_config._整数("", 7) == 7
+    assert wx_config._整数(None, 7) == 7
+    assert wx_config._整数("0", 7) == 0
+    assert wx_config._整数(0, 7) == 0
+    assert wx_config._整数("12", 7) == 12
+    assert wx_config._整数(-3, 7, 0, 50) == 0
+    assert wx_config._整数(100, 7, 0, 50) == 50
+    assert wx_config._整数(值="5", 默认值=2, 最小值=0, 最大值=9) == 5
+
+    old_http = wx_config.http_json
+    old_disk = wx_config._读磁盘配置
+    old_bc = wx_config._broadcast
+    old_apply = wx_config.apply_log_policy
+    captured = {}
+
+    def fake_bc(name, value):
+        captured[name] = value
+
+    try:
+        wx_config._读磁盘配置 = lambda: {}
+        wx_config._broadcast = fake_bc
+        wx_config.apply_log_policy = lambda **kw: None
+        wx_config.http_json = lambda path, **kw: {"ok": True, "配置": {
+            "群上下文条数": "abc",
+            "群回复间隔秒": "",
+            "群每小时上限": "oops",
+            "群过期秒": 0,
+            "批最短秒": "abc",
+            "批静默秒": 0,
+            "批最长秒": "12.5",
+            "批过期秒": None,
+            "AI乒乓上限": "x",
+            "AI乒乓冷却秒": 0,
+        }}
+        assert wx_config.refresh_config() is True
+        cfg = captured["CFG"]
+        assert cfg["群上下文条数"] == 0
+        assert cfg["群回复间隔秒"] == 0.0
+        assert cfg["群每小时上限"] == 0.0
+        assert cfg["群过期秒"] == 0.0
+        assert cfg["批最短秒"] == 30.0
+        assert cfg["批静默秒"] == 0.0
+        assert cfg["批最长秒"] == 12.5
+        assert cfg["批过期秒"] == 120.0
+        assert cfg["AI乒乓上限"] == wx_batch.AI_PINGPONG_LIMIT
+        assert cfg["AI乒乓冷却秒"] == 0.0
+
+        captured.clear()
+        wx_config.http_json = lambda path, **kw: {"ok": True, "配置": {}}
+        assert wx_config.refresh_config() is True
+        cfg2 = captured["CFG"]
+        assert cfg2["群上下文条数"] == 0
+        assert cfg2["群回复间隔秒"] == 0.0
+        assert cfg2["群每小时上限"] == 0.0
+        assert cfg2["群过期秒"] == 90.0
+        assert cfg2["批最短秒"] == 30.0
+        assert cfg2["批静默秒"] == 7.0
+        assert cfg2["批最长秒"] == 90.0
+        assert cfg2["批过期秒"] == 120.0
+        assert cfg2["AI乒乓上限"] == wx_batch.AI_PINGPONG_LIMIT
+        assert cfg2["AI乒乓冷却秒"] == wx_batch.AI_PINGPONG_COOL_SEC
+    finally:
+        wx_config.http_json = old_http
+        wx_config._读磁盘配置 = old_disk
+        wx_config._broadcast = old_bc
+        wx_config.apply_log_policy = old_apply
+
+
+def test_py05_outbox_stop_wait_and_send_guard_cap_source():
+    src = open(os.path.join(BRIDGE, "wx_outbox.py"), encoding="utf-8").read()
+    assert "time.sleep(delay)" not in src
+    assert "time.sleep(first_delay)" not in src
+    assert "_stop_event.wait(delay)" in src
+    assert "_stop_event.wait(first_delay)" in src
+    assert "_guard_elapsed >= 180.0 or _guard_attempt > 30" in src
+    assert 'defer_reason="send_guard"' in src
+    assert '_确认(item, False,\n                                  "发送熔断冷却延后超时' in src
+    assert "_清空gui缓存()" in src
+    assert '_读gui缓存()' in src
+
+
+def test_py06_agy_win32_protos_and_dbg_log_self_limit():
+    import wx_agy_hidden
+    import wx_agy_usage
+
+    if sys.platform == "win32":
+        user32_names = (
+            "GetWindowThreadProcessId", "GetWindowTextW", "ShowWindow",
+            "IsWindowVisible", "GetClassNameW", "EnumWindows",
+            "SetWinEventHook", "GetMessageW", "TranslateMessage",
+            "DispatchMessageW",
+        )
+        kernel32_names = (
+            "OpenProcess", "QueryFullProcessImageNameW", "CloseHandle",
+            "WaitForSingleObject",
+        )
+        for mod in (wx_agy_hidden, wx_agy_usage):
+            for name in user32_names:
+                fn = getattr(mod.user32, name)
+                assert getattr(fn, "argtypes", None) is not None, "%s.user32.%s argtypes" % (mod.__name__, name)
+                assert getattr(fn, "restype", None) is not None, "%s.user32.%s restype" % (mod.__name__, name)
+            for name in kernel32_names:
+                fn = getattr(mod.kernel32, name)
+                assert getattr(fn, "argtypes", None) is not None, "%s.kernel32.%s argtypes" % (mod.__name__, name)
+                assert getattr(fn, "restype", None) is not None, "%s.kernel32.%s restype" % (mod.__name__, name)
+
+    with tempfile.TemporaryDirectory() as td:
+        for mod in (wx_agy_hidden, wx_agy_usage):
+            old_log = mod.DEBUG_LOG
+            old_max = mod.DEBUG_LOG_MAX_BYTES
+            try:
+                mod.DEBUG_LOG = os.path.join(td, os.path.basename(old_log))
+                mod.DEBUG_LOG_MAX_BYTES = 200
+                mod._dbg("x" * 300)
+                mod._dbg("latest-marker")
+                content = open(mod.DEBUG_LOG, encoding="utf-8").read()
+                assert "latest-marker" in content
+                assert "x" * 300 not in content
+                assert os.path.getsize(mod.DEBUG_LOG) < 200
+            finally:
+                mod.DEBUG_LOG = old_log
+                mod.DEBUG_LOG_MAX_BYTES = old_max
+
+
+def test_py07_wxgf_pixel_limit_raw_fallback_cleanup_prefix_and_second_probe():
+    import types as _types
+    import wx_ops
+
+    with tempfile.TemporaryDirectory() as td:
+        now = 2_000_000_000.0
+        old_dir = os.path.join(td, "wxgf_old_dirs")
+        os.makedirs(old_dir)
+        os.utime(old_dir, (now - 7200, now - 7200))
+        res = wx_ops.cleanup_temp_files(temp_dir=td, max_age_sec=3600, now=now)
+        assert res["deleted"] == 1 and not os.path.exists(old_dir)
+
+    # raw_fallback 无 SPS/头宽高时，解帧后仍要复核像素上限。
+    from PIL import Image
+    warnings = []
+    real_run = wx_wxgf.subprocess.run
+    orig_parse = wx_wxgf.parse_wxgf
+    orig_find = wx_wxgf._find_ffmpeg
+    orig_warn = wx_wxgf._wxgf_warn
+    container = wx_wxgf.WxgfContainer(
+        header=None,
+        streams=[wx_wxgf.WxgfStream(0, 0, b"rawstream", "unknown", None)],
+        parse_mode="raw_fallback",
+    )
+    try:
+        def fake_run(cmd, **kwargs):
+            out_pat = cmd[-1]
+            p = out_pat.replace("%03d", "001")
+            Image.new("RGB", (8, 8), (10, 20, 30)).save(p, format="PNG")
+            return _types.SimpleNamespace(returncode=0, stderr=b"")
+
+        wx_wxgf.parse_wxgf = lambda _d: container
+        wx_wxgf._find_ffmpeg = lambda: "ffmpeg"
+        wx_wxgf.subprocess.run = fake_run
+        wx_wxgf._wxgf_warn = lambda reason, *a, **k: warnings.append((reason, a, k)) or ""
+        res = wx_wxgf.decode_wxgf(b"x" * 64, limit=1, max_pixels=10, total_timeout=2.0)
+        assert res.frames == []
+        assert res.parse_mode == "raw_fallback"
+        assert any(w[0] == "pixel_limit" for w in warnings), warnings
+    finally:
+        wx_wxgf.subprocess.run = real_run
+        wx_wxgf.parse_wxgf = orig_parse
+        wx_wxgf._find_ffmpeg = orig_find
+        wx_wxgf._wxgf_warn = orig_warn
+
+    # 触发二轮探测但二轮超时无帧 → WARN + None；<4 帧全白仍保持非 None（既有红线单测另行覆盖）。
+    blank = Image.new("RGB", (8, 8), (255, 255, 255))
+    calls = []
+    warns2 = []
+    orig_decode = wx_wxgf.decode_wxgf
+    orig_warn2 = wx_wxgf._wxgf_warn
+    try:
+        def fake_decode(_data, limit=4, **kw):
+            calls.append(limit)
+            if limit == 4:
+                return wx_wxgf.WxgfDecodeResult(
+                    frames=[blank.copy() for _ in range(4)], parse_mode="length_chain")
+            return wx_wxgf.WxgfDecodeResult(
+                frames=[], parse_mode="length_chain", timed_out=True)
+
+        wx_wxgf.decode_wxgf = fake_decode
+        wx_wxgf._wxgf_warn = lambda reason, *a, **k: warns2.append(reason) or ""
+        out = wx_wxgf.wxgf_to_image_bytes(b"x" * 64, total_timeout=-1.0)
+        assert out is None
+        assert calls == [4, 24], calls
+        assert warns2, "二轮探测超时无帧必须打 WARN"
+    finally:
+        wx_wxgf.decode_wxgf = orig_decode
+        wx_wxgf._wxgf_warn = orig_warn2
+
+
+def test_py08_filters_precede_heavy_io_and_py09_seen_key_safety():
+    import collections
+    import wx_inbound
+
+    tmp, funcs, capture, _ = t8._setup_inbound()
+    on_message = funcs["on_message"]
+    heavy = []
+    orig_expand = wx_inbound.展开B站短链
+    orig_thumb = wx_inbound.download_media_thumb
+    orig_find = wx_inbound.找引用图
+    orig_block = wx_inbound.check_block_action
+    orig_me = wx_inbound.me
+    orig_start = wx_inbound.START_TS
+    orig_older = wx_inbound.SKIP_OLDER
+    orig_only = wx_inbound.ONLY_CHATS
+    try:
+        wx_inbound.展开B站短链 = lambda text, *a, **k: (heavy.append("expand") or text)
+        wx_inbound.download_media_thumb = lambda *a, **k: (heavy.append("thumb") or "")
+        wx_inbound.找引用图 = lambda *a, **k: (heavy.append("quote") or "")
+
+        # 1) self_sent 过滤先于短链展开
+        wx_inbound.me = "wxid_self"
+        on_message({
+            "username": "wxid_other", "type": "文本", "local_id": 90001,
+            "sender_username": "wxid_self", "create_time": time.time(),
+            "content": "https://b23.tv/selfskip",
+        }, listener=None)
+        assert not heavy and not capture["payloads"]
+        wx_inbound.me = orig_me
+
+        # 2) too_old 先于耗时操作
+        wx_inbound.START_TS = time.time()
+        wx_inbound.SKIP_OLDER = 100
+        on_message({
+            "username": "wxid_other", "type": "文本", "local_id": 90002,
+            "sender_username": "wxid_member", "create_time": wx_inbound.START_TS - 500,
+            "content": "https://b23.tv/old",
+        }, listener=None)
+        assert not heavy and not capture["payloads"]
+        wx_inbound.START_TS = orig_start
+        wx_inbound.SKIP_OLDER = orig_older
+
+        # 3) ONLY_CHATS 过滤
+        wx_inbound.ONLY_CHATS = ["不存在的群"]
+        on_message({
+            "username": "wxid_other", "type": "文本", "local_id": 90003,
+            "sender_username": "wxid_member", "create_time": time.time(),
+            "content": "hi",
+        }, listener=None)
+        assert not heavy and not capture["payloads"]
+        wx_inbound.ONLY_CHATS = orig_only
+
+        # 4) blocked 先于封面下载 / 引用媒体反查 / 短链展开
+        wx_inbound.check_block_action = lambda *a, **k: "block"
+        inner = '<msg><appmsg><type>47</type><img md5="abc"/></appmsg></msg>'
+        raw = (
+            '<msg><appmsg appid="" sdkver="0"><type>51</type>'
+            '<title>带封面的视频号</title>'
+            '<finderFeed><nickname>封面作者</nickname><desc>视频描述</desc>'
+            '<mediaList><media><coverUrl>https://finder.video.qq.com/251/cover.jpg</coverUrl>'
+            '</media></mediaList></finderFeed><refermsg><type>49</type>'
+            '<svrid>9876543210</svrid><content>' + html.escape(inner, quote=True)
+            + '</content></refermsg></appmsg></msg>'
+        )
+        on_message({
+            "username": "wxid_other", "type": "文件/链接/卡片", "local_type": 49,
+            "local_id": 90004, "sender_username": "wxid_member",
+            "create_time": time.time(), "content": raw,
+        }, listener=None)
+        assert not heavy and not capture["payloads"]
+        wx_inbound.check_block_action = orig_block
+
+        # 5) PY-09：local_id 缺失时依次回退 msg_id / server_id / msg_svr_id，仍能区分不同消息。
+        wx_inbound.seen = set()
+        wx_inbound.seen_order = collections.deque(maxlen=2000)
+        capture["payloads"].clear()
+        base = {
+            "username": "wxid_seen", "type": "文本",
+            "sender_username": "wxid_member", "create_time": time.time() + 10,
+            "content": "hello",
+        }
+        for m in (
+            dict(base, msg_id="id1"),
+            dict(base, server_id="id2"),
+            dict(base, msg_svr_id="id3"),
+        ):
+            on_message(m, listener=None)
+        assert len(capture["payloads"]) == 3, len(capture["payloads"])
+
+        # 6) 重复消息（含 local_id）在耗时短链展开前就被 seen 拦住
+        wx_inbound.seen = set()
+        wx_inbound.seen_order = collections.deque(maxlen=2000)
+        capture["payloads"].clear()
+        heavy.clear()
+        dup = {
+            "username": "wxid_dup", "type": "文本", "local_id": 90010,
+            "sender_username": "wxid_member", "create_time": time.time() + 20,
+            "content": "https://b23.tv/dup",
+        }
+        on_message(dict(dup), listener=None)
+        first_heavy = len(heavy)
+        on_message(dict(dup), listener=None)
+        assert first_heavy == 1 and len(heavy) == 1
+        assert len(capture["payloads"]) == 1
+
+        # 7) 长 raw 用完整原始报文短哈希，同秒同前 60 字符但后缀不同不再碰撞。
+        wx_inbound.seen = set()
+        wx_inbound.seen_order = collections.deque(maxlen=2000)
+        capture["payloads"].clear()
+        raw_base = {
+            "username": "wxid_longraw", "type": "文本",
+            "sender_username": "wxid_member", "create_time": time.time() + 30,
+        }
+        on_message(dict(raw_base, content="x" * 70 + "1"), listener=None)
+        on_message(dict(raw_base, content="x" * 70 + "2"), listener=None)
+        assert len(capture["payloads"]) == 2, len(capture["payloads"])
+    finally:
+        wx_inbound.展开B站短链 = orig_expand
+        wx_inbound.download_media_thumb = orig_thumb
+        wx_inbound.找引用图 = orig_find
+        wx_inbound.check_block_action = orig_block
+        wx_inbound.me = orig_me
+        wx_inbound.START_TS = orig_start
+        wx_inbound.SKIP_OLDER = orig_older
+        wx_inbound.ONLY_CHATS = orig_only
+
+
+def test_py10_bg_user32_resolver_and_fake_ctypes_protection():
+    import ctypes
+    import types as _types
+    import wx_win.input_send as input_send
+
+    src = open(input_send.__file__, encoding="utf-8").read()
+    assert "def _resolve_bg_user32(" in src
+    assert 'getattr(ctypes_mod, "WinDLL", None)' in src
+    assert "_BG_USER32_PROTO_LOCK" in src and "_CLIPBOARD_PROTO_LOCK" in src
+
+    class FakeUser32:
+        def IsWindow(self, _h):
+            return 1
+
+        def PostMessageW(self, *_a):
+            return 1
+
+    fake_u32 = FakeUser32()
+    fake_ctypes = _types.SimpleNamespace(
+        windll=_types.SimpleNamespace(user32=fake_u32))
+    assert input_send._resolve_bg_user32(fake_ctypes) is fake_u32
+
+    if sys.platform == "win32":
+        real_u32 = input_send._resolve_bg_user32(ctypes)
+        assert real_u32.PostMessageW.argtypes is not None
+        assert real_u32.PostMessageW.restype is not None
+        assert real_u32.IsWindow.argtypes is not None
+        assert real_u32.IsWindow.restype is not None
+        assert real_u32.ClientToScreen.argtypes is not None
+
+
+def test_py11_py12_py13_py14_source_and_behavior_guards():
+    import subprocess
+    import types as _types
+    import wx_config
+    import wx_inbound
+    import wx_vision
+    import wechat_bridge as wb
+
+    logger_src = open(os.path.join(BRIDGE, "wx_logger.py"), encoding="utf-8").read()
+    assert "_LOCK = threading.RLock()" in logger_src
+    assert "with _LOCK:" in logger_src
+    assert "十六进制" in logger_src
+
+    cfg_src = open(os.path.join(BRIDGE, "wx_config.py"), encoding="utf-8").read()
+    assert "_SafeRotatingFileHandler" not in cfg_src
+    assert "_LOG = None" not in cfg_src
+    assert "return wx_logger.get_text_logger(fallback_path=LOG_PATH)" in cfg_src
+    assert "def make_rotating_handler" in cfg_src
+    assert 'getattr(ctx, "cfg_lock", None)' in cfg_src
+
+    # PY-12：明显未使用标准库 import 裁剪后，兼容导出与 monkeypatch 所需符号仍在。
+    for rel in ("wx_config.py", "wx_inbound.py", "wx_outbox.py", "wx_db_reader.py"):
+        s = open(os.path.join(BRIDGE, rel), encoding="utf-8").read()
+        assert "\nimport argparse\n" not in s, rel
+        assert "\nimport signal\n" not in s, rel
+        assert "RotatingFileHandler" not in s, rel
+    for name in ("CFG", "on_message", "make_rotating_handler", "_记录本机身份", "refresh_config"):
+        assert hasattr(wb, name), name
+    assert hasattr(wx_config, "urllib") and hasattr(wx_inbound, "hashlib")
+
+    # PY-13：wx_vision._ffmpeg_frames 必须带 Windows CREATE_NO_WINDOW。
+    vis_src = open(os.path.join(BRIDGE, "wx_vision.py"), encoding="utf-8").read()
+    assert 'creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)' in vis_src
+    captured = []
+    orig_exe = wx_vision._ffmpeg_exe
+    orig_run = wx_vision.subprocess.run
+    try:
+        wx_vision._ffmpeg_exe = lambda: "ffmpeg"
+
+        def fake_run(cmd, **kwargs):
+            captured.append(kwargs)
+            return _types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+
+        wx_vision.subprocess.run = fake_run
+        with tempfile.TemporaryDirectory() as td:
+            assert wx_vision._ffmpeg_frames("x", td, limit=1) == []
+        assert captured and captured[0].get("creationflags") == getattr(
+            subprocess, "CREATE_NO_WINDOW", 0)
+    finally:
+        wx_vision._ffmpeg_exe = orig_exe
+        wx_vision.subprocess.run = orig_run
+
+    # PY-14：SELF_NAMES 更新加锁且返回快照副本。
+    db_src = open(os.path.join(BRIDGE, "wx_db_reader.py"), encoding="utf-8").read()
+    assert "_自称锁 = threading.Lock()" in db_src
+    assert "with _自称锁:" in db_src
+    assert "return list(SELF_NAMES)" in db_src
+
+
 def _main():
     fails = 0
     passed = 0

@@ -2,28 +2,17 @@
 # -*- coding: utf-8 -*-
 """DSH 微信桥入站侧：图片明细 / 媒体落盘 / 批量群攒批 / on_message / 预热与乒乓统计。"""
 
-import argparse
-import base64
-from collections import deque, OrderedDict
 import contextlib
 import hashlib
 import html
-import json
-import logging
-from logging.handlers import RotatingFileHandler
 import os
 import random
 import re
-import signal
 import sys
-import tempfile
 import shutil
 import threading
 import time
 import traceback
-import unicodedata
-import urllib.error
-import urllib.request
 
 # 嵌入式 python312._pth 不会自动把脚本目录加入 sys.path，这里显式补上。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -85,6 +74,27 @@ from wx_doc import analyze_document, format_doc_summary, is_readable_doc_card
 _prepare_image_for_paste = prepare_image_for_paste
 _clipboard_text_guard = clipboard_text_guard
 _设置剪贴板文本 = set_clipboard_text
+# 重媒体（语音/视频/视频文件/文档）后台解析独立有界并发，绝不与 _http_bg_sem 共用。
+_media_bg_sem = threading.Semaphore(3)
+
+
+@contextlib.contextmanager
+def _媒体后台解析槽():
+    """只在真正解析/等待阶段占用重媒体并发槽；重投 on_message 前必须已释放。"""
+    got = _media_bg_sem.acquire(blocking=False)
+    if not got:
+        try:
+            log("媒体后台解析并发已满（上限 3），排队等待")
+        except Exception:
+            pass
+        _media_bg_sem.acquire()
+    try:
+        yield
+    finally:
+        try:
+            _media_bg_sem.release()
+        except Exception:
+            pass
 import wx_config
 from wx_config import (
     ARGS, DSH, TOKEN, ONLY_CHATS, SEND_ENABLED, SKIP_OLDER, POLL_SEC,
@@ -1103,17 +1113,18 @@ def install_inbound(ctx):
         username = msg.get("username") or ""
         文 = ""
         try:
-            path = _保存语音(msg, username)
-            if path:
-                # 语音接口留空时自动以 local 走本机离线 faster-whisper 听写；填了接口地址则走云端
-                vcfg = dict(CFG)
-                if not str(vcfg.get("语音接口") or "").strip():
-                    vcfg["语音接口"] = "local"
-                文, 原因 = transcribe_voice(path, vcfg)
-                if 文:
-                    log("语音转文字成功（%d 字，通道=%s）" % (len(文), vcfg.get("语音接口")))
-                else:
-                    log("语音转文字降级（%s）" % (原因 or "无结果"))
+            with _媒体后台解析槽():
+                path = _保存语音(msg, username)
+                if path:
+                    # 语音接口留空时自动以 local 走本机离线 faster-whisper 听写；填了接口地址则走云端
+                    vcfg = dict(CFG)
+                    if not str(vcfg.get("语音接口") or "").strip():
+                        vcfg["语音接口"] = "local"
+                    文, 原因 = transcribe_voice(path, vcfg)
+                    if 文:
+                        log("语音转文字成功（%d 字，通道=%s）" % (len(文), vcfg.get("语音接口")))
+                    else:
+                        log("语音转文字降级（%s）" % (原因 or "无结果"))
         except Exception:
             log("语音转写线程出错（降级为时长）：", traceback.format_exc(limit=2))
         try:
@@ -1197,37 +1208,38 @@ def install_inbound(ctx):
         attach_type = ""
         content = fallback
         try:
-            mp4_path, thumb_path = _保存视频(msg, username)
-            if mp4_path and os.path.isfile(mp4_path):
-                log("视频原片落盘：%s" % os.path.basename(mp4_path))
-                folder = os.path.join(INBOUND_DIR, "videos")
-                res = analyze_local_video(mp4_path, folder, enable_asr=True)
-                sheet = res.get("sheet_path") or ""
-                tr = str(res.get("transcript") or "").strip()
-                dur = int(round(float(res.get("duration_sec") or (meta or {}).get("duration_sec") or 0)))
-                head = f"[视频 {dur}秒]" if dur > 0 else fallback
-                if sheet:
-                    attach_img = sheet
-                    attach_type = "视频画面拼图"
-                    log("视频抽帧拼图成功：%s" % os.path.basename(sheet))
-                if tr:
-                    content = f"{head}（已抽取关键帧拼图）\n视频里说：{tr}" if sheet else f"{head}\n视频里说：{tr}"
-                    log("视频本机听写成功（%d 字）" % len(tr))
-                elif sheet:
-                    note = str(res.get("note") or "").strip()
-                    tail = f"，{note}" if note else ""
-                    content = f"{head}（已抽取关键帧拼图{tail}）"
-                elif thumb_path:
+            with _媒体后台解析槽():
+                mp4_path, thumb_path = _保存视频(msg, username)
+                if mp4_path and os.path.isfile(mp4_path):
+                    log("视频原片落盘：%s" % os.path.basename(mp4_path))
+                    folder = os.path.join(INBOUND_DIR, "videos")
+                    res = analyze_local_video(mp4_path, folder, enable_asr=True)
+                    sheet = res.get("sheet_path") or ""
+                    tr = str(res.get("transcript") or "").strip()
+                    dur = int(round(float(res.get("duration_sec") or (meta or {}).get("duration_sec") or 0)))
+                    head = f"[视频 {dur}秒]" if dur > 0 else fallback
+                    if sheet:
+                        attach_img = sheet
+                        attach_type = "视频画面拼图"
+                        log("视频抽帧拼图成功：%s" % os.path.basename(sheet))
+                    if tr:
+                        content = f"{head}（已抽取关键帧拼图）\n视频里说：{tr}" if sheet else f"{head}\n视频里说：{tr}"
+                        log("视频本机听写成功（%d 字）" % len(tr))
+                    elif sheet:
+                        note = str(res.get("note") or "").strip()
+                        tail = f"，{note}" if note else ""
+                        content = f"{head}（已抽取关键帧拼图{tail}）"
+                    elif thumb_path:
+                        attach_img = thumb_path
+                        attach_type = "视频封面"
+                        content = f"{head}（抽帧未成，先看了视频封面）"
+                elif thumb_path and os.path.isfile(thumb_path):
                     attach_img = thumb_path
                     attach_type = "视频封面"
-                    content = f"{head}（抽帧未成，先看了视频封面）"
-            elif thumb_path and os.path.isfile(thumb_path):
-                attach_img = thumb_path
-                attach_type = "视频封面"
-                content = f"{fallback}（微信暂未下载原片，先看了封面缩略图）"
-                log("视频原片未落地，降级使用封面缩略图：%s" % os.path.basename(thumb_path))
-            else:
-                log("视频原片与封面均未落地，降级为纯提示：%s" % fallback)
+                    content = f"{fallback}（微信暂未下载原片，先看了封面缩略图）"
+                    log("视频原片未落地，降级使用封面缩略图：%s" % os.path.basename(thumb_path))
+                else:
+                    log("视频原片与封面均未落地，降级为纯提示：%s" % fallback)
         except Exception:
             log("视频解析线程出错（降级为时长）：", traceback.format_exc(limit=2))
         try:
@@ -1329,28 +1341,29 @@ def install_inbound(ctx):
         attach_type = ""
         content = fallback
         try:
-            vpath = _保存视频文件(msg, username, fname)
-            if vpath and os.path.isfile(vpath):
-                log("视频文件落盘：%s" % os.path.basename(vpath))
-                folder = os.path.join(INBOUND_DIR, "videos")
-                res = analyze_local_video(vpath, folder, enable_asr=True)
-                sheet = res.get("sheet_path") or ""
-                tr = str(res.get("transcript") or "").strip()
-                dur = int(round(float(res.get("duration_sec") or 0)))
-                head = f"[视频文件 {fname}（{dur}秒）]" if dur > 0 else f"[视频文件 {fname}]"
-                if sheet:
-                    attach_img = sheet
-                    attach_type = "视频画面拼图"
-                    log("视频文件抽帧拼图成功：%s" % os.path.basename(sheet))
-                if tr:
-                    content = f"{head}（已抽取关键帧拼图）\n视频里说：{tr}" if sheet else f"{head}\n视频里说：{tr}"
-                    log("视频文件本机听写成功（%d 字）" % len(tr))
-                elif sheet:
-                    note = str(res.get("note") or "").strip()
-                    tail = f"，{note}" if note else ""
-                    content = f"{head}（已抽取关键帧拼图{tail}）"
-            else:
-                log("视频文件暂未落盘，降级普通文件提示：%s" % fname)
+            with _媒体后台解析槽():
+                vpath = _保存视频文件(msg, username, fname)
+                if vpath and os.path.isfile(vpath):
+                    log("视频文件落盘：%s" % os.path.basename(vpath))
+                    folder = os.path.join(INBOUND_DIR, "videos")
+                    res = analyze_local_video(vpath, folder, enable_asr=True)
+                    sheet = res.get("sheet_path") or ""
+                    tr = str(res.get("transcript") or "").strip()
+                    dur = int(round(float(res.get("duration_sec") or 0)))
+                    head = f"[视频文件 {fname}（{dur}秒）]" if dur > 0 else f"[视频文件 {fname}]"
+                    if sheet:
+                        attach_img = sheet
+                        attach_type = "视频画面拼图"
+                        log("视频文件抽帧拼图成功：%s" % os.path.basename(sheet))
+                    if tr:
+                        content = f"{head}（已抽取关键帧拼图）\n视频里说：{tr}" if sheet else f"{head}\n视频里说：{tr}"
+                        log("视频文件本机听写成功（%d 字）" % len(tr))
+                    elif sheet:
+                        note = str(res.get("note") or "").strip()
+                        tail = f"，{note}" if note else ""
+                        content = f"{head}（已抽取关键帧拼图{tail}）"
+                else:
+                    log("视频文件暂未落盘，降级普通文件提示：%s" % fname)
         except Exception:
             log("视频文件解析线程出错（降级普通文件）：", traceback.format_exc(limit=2))
         try:
@@ -1385,36 +1398,37 @@ def install_inbound(ctx):
             doc_msg = matched if matched else {"username": username, "local_id": 0}
         content = fallback
         try:
-            _wait_rounds = 8 if int(doc_msg.get("local_id") or 0) > 0 else 1
-            fpath = _保存附件文件(doc_msg, username, fname, subdir="files", max_wait_rounds=_wait_rounds)
-            if fpath and os.path.isfile(fpath):
-                log("文档附件落盘：%s" % os.path.basename(fpath))
-                docs_dir = os.path.join(INBOUND_DIR, "docs")
-                res = analyze_document(fpath, out_dir=docs_dir, filename=fname)
-                doc_text = format_doc_summary(res, fallback=fallback)
-                imgs = [p for p in (res.get("image_paths") or []) if p and os.path.isfile(p)]
-                if imgs:
-                    if CFG.get("看图", True) is not False:
-                        attach_imgs = imgs
-                        attach_type = str(res.get("image_type") or "文档扫描页")
-                        log("文档渲染页图（%d 张）：%s" % (len(imgs), ", ".join(os.path.basename(x) for x in imgs)))
+            with _媒体后台解析槽():
+                _wait_rounds = 8 if int(doc_msg.get("local_id") or 0) > 0 else 1
+                fpath = _保存附件文件(doc_msg, username, fname, subdir="files", max_wait_rounds=_wait_rounds)
+                if fpath and os.path.isfile(fpath):
+                    log("文档附件落盘：%s" % os.path.basename(fpath))
+                    docs_dir = os.path.join(INBOUND_DIR, "docs")
+                    res = analyze_document(fpath, out_dir=docs_dir, filename=fname)
+                    doc_text = format_doc_summary(res, fallback=fallback)
+                    imgs = [p for p in (res.get("image_paths") or []) if p and os.path.isfile(p)]
+                    if imgs:
+                        if CFG.get("看图", True) is not False:
+                            attach_imgs = imgs
+                            attach_type = str(res.get("image_type") or "文档扫描页")
+                            log("文档渲染页图（%d 张）：%s" % (len(imgs), ", ".join(os.path.basename(x) for x in imgs)))
+                        else:
+                            doc_text += "（看图开关未开启，暂未识别扫描页图像）"
+                    if isinstance(quote_ctx, dict):
+                        qbody = str(quote_ctx.get("body") or "").strip()
+                        content = f"（引用文档：{doc_text}）{qbody}".strip()
                     else:
-                        doc_text += "（看图开关未开启，暂未识别扫描页图像）"
-                if isinstance(quote_ctx, dict):
-                    qbody = str(quote_ctx.get("body") or "").strip()
-                    content = f"（引用文档：{doc_text}）{qbody}".strip()
+                        content = doc_text
+                    log("文档解析完成：%s（ok=%s，字数=%d，图=%d）" % (
+                        fname, bool(res.get("ok")), len(res.get("text") or ""), len(attach_imgs)))
                 else:
-                    content = doc_text
-                log("文档解析完成：%s（ok=%s，字数=%d，图=%d）" % (
-                    fname, bool(res.get("ok")), len(res.get("text") or ""), len(attach_imgs)))
-            else:
-                tip = f"{fallback}（微信暂未下载原文件到本地，可提醒发件人或自己在电脑上点开接收）"
-                if isinstance(quote_ctx, dict):
-                    qbody = str(quote_ctx.get("body") or "").strip()
-                    content = f"（引用：{tip}）{qbody}".strip()
-                else:
-                    content = tip
-                log("文档暂未落盘，降级普通文件提示：%s" % fname)
+                    tip = f"{fallback}（微信暂未下载原文件到本地，可提醒发件人或自己在电脑上点开接收）"
+                    if isinstance(quote_ctx, dict):
+                        qbody = str(quote_ctx.get("body") or "").strip()
+                        content = f"（引用：{tip}）{qbody}".strip()
+                    else:
+                        content = tip
+                    log("文档暂未落盘，降级普通文件提示：%s" % fname)
         except Exception:
             log("文档解析线程出错（降级普通文件）：", traceback.format_exc(limit=2))
             if isinstance(quote_ctx, dict):
@@ -2152,6 +2166,12 @@ def install_inbound(ctx):
             视频文件待解析 = None
             文档待解析 = None
             文档引用上下文 = None
+            # 耗时 I/O（短链展开 / 封面下载 / 引用媒体反查）延迟到纯内存过滤之后执行。
+            _需展开短链 = False
+            _待解析引用 = None
+            _待下载封面 = None
+            _引用值 = None
+            _引用指纹 = []
             if _重投:
                 _a_list = msg.get("_attach_images")
                 if isinstance(_a_list, (list, tuple)) and _a_list:
@@ -2214,47 +2234,37 @@ def install_inbound(ctx):
                 content = clean_text(raw)
                 if mtype == "文本":
                     # 用户直接发的 b23.tv 短链也先展开，模型才认得完整视频地址。
-                    content = 展开B站短链(content)
+                    _需展开短链 = True
                 if mtype == "文件/链接/卡片":
                     # AppMsg 卡片（链接/公众号/B站/视频号/小程序/聊天记录/文件）转人话；
                     # type=57（引用）仍走原来的「引用正文」分支，不在这里抢。
                     卡片 = parse_appmsg_xml(raw)
                     引用, 引用指纹 = 引用正文(raw)
+                    _引用值 = 引用
+                    _引用指纹 = list(引用指纹 or [])
                     if 卡片 and 卡片.get("kind") == "emoji":
                         content = "（发来一个表情包）"
                         图片类型 = "表情包"
                         图片待下 = "表情包"
-                        if 引用 is not None:
-                            引用图路径, 引用图类型 = _解析引用媒体(
-                                raw, username, 引用, 引用指纹, trace=trace, msg_id=_msg_id)
+                        if _引用值 is not None:
+                            _待解析引用 = (_引用值, _引用指纹)
                             引用前缀 = f"（{引用}）" if 引用 in ("引用了一张图片", "引用了一个表情包") else (f"（引用：{引用}）" if 引用 else "")
                     elif 卡片 and 卡片.get("kind") != "quote":
                         content = format_card_content(卡片)
-                        content = 展开B站短链(content)
+                        _需展开短链 = True
                         if not _重投 and is_video_file_card(卡片):
                             视频文件待解析 = 卡片
                         elif not _重投 and is_readable_doc_card(卡片):
                             文档待解析 = 卡片
                         if 卡片.get("cover_url") and 卡片.get("kind") in ("finder", "link", "miniprogram"):
-                            try:
-                                _is_finder = 卡片.get("kind") == "finder"
-                                _fdir = os.path.join(INBOUND_DIR, "finder" if _is_finder else "card_cover")
-                                _fimg = download_media_thumb(卡片.get("cover_url"), _fdir)
-                                if _fimg:
-                                    封面图路径 = _fimg
-                                    封面图类型 = "视频号封面" if _is_finder else "卡片封面"
-                                    图片类型 = 封面图类型
-                                    log("%s落盘：%s" % (封面图类型, os.path.basename(_fimg)))
-                            except Exception as _fe:
-                                log("卡片封面下载跳过：", repr(_fe))
-                        if 引用 is not None:
-                            引用图路径, 引用图类型 = _解析引用媒体(
-                                raw, username, 引用, 引用指纹, trace=trace, msg_id=_msg_id)
+                            _待下载封面 = (卡片.get("cover_url"), 卡片.get("kind"))
+                        if _引用值 is not None:
+                            _待解析引用 = (_引用值, _引用指纹)
                             引用前缀 = f"（{引用}）" if 引用 in ("引用了一张图片", "引用了一个表情包") else (f"（引用：{引用}）" if 引用 else "")
                     else:
                         mt = re.search(r"<title>(.*?)</title>", raw, re.S)
                         body = clean_text(html.unescape(mt.group(1))) if mt else ""
-                        body = 展开B站短链(body)
+                        _需展开短链 = True
                         if not _重投:
                             _ref_doc = _提取引用文档(raw)
                             if _ref_doc:
@@ -2264,9 +2274,8 @@ def install_inbound(ctx):
                                     "svrid": _ref_doc.get("svrid") or "",
                                     "quote_label": 引用 or "",
                                 }
-                        if 引用 is not None:
-                            引用图路径, 引用图类型 = _解析引用媒体(
-                                raw, username, 引用, 引用指纹, trace=trace, msg_id=_msg_id)
+                        if _引用值 is not None:
+                            _待解析引用 = (_引用值, _引用指纹)
                             content = body
                             引用前缀 = f"（{引用}）" if 引用 in ("引用了一张图片", "引用了一个表情包") else (f"（引用：{引用}）" if 引用 else "")
                         else:
@@ -2274,9 +2283,6 @@ def install_inbound(ctx):
             else:
                 _skip("unsupported_type", mtype=str(mtype))
                 return
-            if str(username).endswith("@chatroom"):
-                名片按需(username, content)
-                content = translate_at_names(content, 群名片映射(username))
             if not content or content.startswith("<"):
                 _skip("empty_content", chat=username, mtype=str(mtype))
                 return
@@ -2317,10 +2323,19 @@ def install_inbound(ctx):
             # 2026-11-29：去重键要带消息自己的 local_id —— 以前只有
             # 发送人+秒级 create_time+正文，同一秒里连发两条一样的话，第二条会被当成
             # 重复吞掉（21:16 主人连发 5 个「1」，只进来 3 条）。
-            消息id = msg.get("local_id")
-            if 消息id is None:
-                消息id = msg.get("sort_seq")
-            key = "%s|%s|%s|%s|%s" % (username, sender, create_time, 消息id, (raw or content)[:60])
+            消息id = None
+            for _id_key in ("local_id", "sort_seq", "msg_id", "server_id", "msg_svr_id"):
+                _id_val = msg.get(_id_key)
+                if _id_val is not None and str(_id_val).strip() != "":
+                    消息id = _id_val
+                    break
+            # 长 raw 用完整原始报文（短链展开前）的短哈希，避免同秒多图/XML 前缀相同碰撞。
+            _raw_for_key = str(raw or content or "")
+            if len(_raw_for_key) > 60:
+                _raw_tag = hashlib.md5(_raw_for_key.encode("utf-8", "replace")).hexdigest()[:12]
+            else:
+                _raw_tag = _raw_for_key
+            key = "%s|%s|%s|%s|%s" % (username, sender, create_time, 消息id, _raw_tag)
             if not _重投:
                 with _cache_lock:
                     if key in seen:
@@ -2354,6 +2369,38 @@ def install_inbound(ctx):
                 _skip("blocked", chat=chat, chatType="group" if is_group else "private")
                 return
 
+            # 只记不接（支持整群/全局人/指定群人）：日记照写，但不转写、不入批、不进上下文、不叫醒
+            if _block_action == "diary_only":
+                if CFG["日记"]:
+                    diary_append(chat, create_time, nickname or "某人", content)
+                log("屏蔽规则(只记不接)：%s ｜ %s ｜ %s" % (chat, nickname or sender, (content or "（图）")[:40]))
+                _skip("diary_only", chat=chat)
+                return
+
+            # 纯内存过滤全部通过后，才执行耗时 I/O：短链展开 / 封面下载 / 引用媒体 CDN+DB 反查。
+            if str(username).endswith("@chatroom"):
+                名片按需(username, content)
+                content = translate_at_names(content, 群名片映射(username))
+            if _需展开短链 and content:
+                content = 展开B站短链(content)
+            if _待下载封面 is not None:
+                try:
+                    _cover_url, _cover_kind = _待下载封面
+                    _is_finder = _cover_kind == "finder"
+                    _fdir = os.path.join(INBOUND_DIR, "finder" if _is_finder else "card_cover")
+                    _fimg = download_media_thumb(_cover_url, _fdir)
+                    if _fimg:
+                        封面图路径 = _fimg
+                        封面图类型 = "视频号封面" if _is_finder else "卡片封面"
+                        图片类型 = 封面图类型
+                        log("%s落盘：%s" % (封面图类型, os.path.basename(_fimg)))
+                except Exception as _fe:
+                    log("卡片封面下载跳过：", repr(_fe))
+            if _待解析引用 is not None:
+                引用图路径, 引用图类型 = _解析引用媒体(
+                    raw, username, _待解析引用[0], _待解析引用[1],
+                    trace=trace, msg_id=_msg_id)
+
             # 最近消息缓存：撤回事件靠它还原原话（只收纯文本，不缓存图片/卡片壳）
             if not 系统事件 and not _重投 and mtype == "文本" and content:
                 try:
@@ -2382,14 +2429,6 @@ def install_inbound(ctx):
                                                  **_缓存参数)
                 except Exception as exc:
                     log("最近消息缓存写入失败（不影响收取）：", repr(exc))
-
-            # 只记不接（支持整群/全局人/指定群人）：日记照写，但不转写、不入批、不进上下文、不叫醒
-            if _block_action == "diary_only":
-                if CFG["日记"]:
-                    diary_append(chat, create_time, nickname or "某人", content)
-                log("屏蔽规则(只记不接)：%s ｜ %s ｜ %s" % (chat, nickname or sender, (content or "（图）")[:40]))
-                _skip("diary_only", chat=chat)
-                return
 
             # 语音转写：放后台线程，失败用 [语音 X秒] 兜底；转完用 _重投 再走一遍
             # 后面的日记 / 批 / 上下文 / 入站逻辑（此时已过屏蔽、黑名单、去重）。

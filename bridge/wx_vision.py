@@ -180,7 +180,10 @@ def _ffmpeg_frames(src: str, workdir: str, limit: int = 24):
     cmd = [exe, "-y", "-v", "error", "-i", src, "-vsync", "0",
            "-frames:v", str(int(limit)), out_pat]
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=30)
+        r = subprocess.run(
+            cmd, capture_output=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     except Exception as exc:  # noqa: BLE001
         _vlog("WARN", "ffmpeg 抽帧异常", frames=0, errType=type(exc).__name__,
               err=str(exc)[:160], costMs=round((time.time() - _t0) * 1000.0, 1))

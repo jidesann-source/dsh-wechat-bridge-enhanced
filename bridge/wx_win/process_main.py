@@ -12,9 +12,7 @@ import os
 import re
 import threading
 import time
-import types
 import unicodedata
-from contextlib import nullcontext
 
 WECHAT_PROCESS_NAMES = ("weixin.exe", "wechat.exe")
 

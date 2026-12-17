@@ -126,3 +126,23 @@ Write-Host "=== 5h. Node: bridge longevity 2026-12-18 regression tests ===" -For
 if ($LASTEXITCODE -ne 0) { throw "Node bridge longevity 2026-12-18 regression tests failed" }
 
 Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green
+
+$gitDir = Join-Path $root ".git"
+if (Test-Path -LiteralPath $gitDir) {
+    $pyTestCount = @(Get-ChildItem -Path "$root\tests" -Filter "*.py" -File -ErrorAction SilentlyContinue).Count
+    $mjsTestCount = @(Get-ChildItem -Path "$root\tests" -Filter "*.mjs" -File -ErrorAction SilentlyContinue).Count
+    $testStamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $headShort = ""
+    try { $headShort = (git -C $root rev-parse --short HEAD 2>$null).Trim() } catch {}
+    $statusLine = "PASS | $testStamp | HEAD=$headShort | Python=$pyTestCount suites, Node=$mjsTestCount suites | ALL TESTS PASSED"
+    [System.IO.File]::WriteAllText((Join-Path $gitDir "last-test-status.txt"), "$statusLine`n", (New-Object System.Text.UTF8Encoding($false)))
+
+    $postTestHook = Join-Path $gitDir "hooks\post-test.ps1"
+    if (($env:WXBRIDGE_SKIP_POST_TEST -ne "1") -and (Test-Path -LiteralPath $postTestHook -PathType Leaf)) {
+        try {
+            & $postTestHook
+        } catch {
+            Write-Warning "post-test hook failed: $_"
+        }
+    }
+}

@@ -116,10 +116,11 @@ test('host.js：MCP 路由不经过管理鉴权，工具白名单 / 代理 / bat
 })
 
 test('host.js：wx_draw 带参考图接线完整（短引用表 / 基础格式校验 / 临时目录清理）', () => {
-  assert.match(host源码, /from '\.\/vision\.js'[\s\S]*准备图片|准备图片[\s\S]*from '\.\/vision\.js'/)
+  assert.match(host源码, /import \{ 准备图片 \} from '\.\.\/\.\.\/vision\.js'/)
   assert.match(host源码, /extractDrawRefHandles/)
   assert.match(host源码, /resolveAutoDrawRefHandles/)
-  assert.match(host源码, /detectDrawChibiVariant/)
+  const drawAudit源码 = readFileSync(join(根目录, 'lib', 'draw_audit.js'), 'utf8')
+  assert.match(drawAudit源码, /export function detectDrawChibiVariant/)
   assert.match(host源码, /normalizeDrawCastList/)
   assert.match(host源码, /const 客串立绘索引文件 = join\(目录, 'persona-refs', 'cast\.json'\)/)
   assert.match(host源码, /const 读客串参考图库 = /)
@@ -359,7 +360,7 @@ test('host.js：批量加图 / 存量补标 / 待审池 / 删图拉黑路由与�
     assert.ok(host源码.includes('路线(`${路由前缀}' + r + '`'), `host.js 缺少路由 ${r}`)
   }
 
-  assert.match(host源码, /import \{ 看图详情, 描述图片们, 预热图片们, 准备图片, 计算图片视觉指纹, 批量计算图片视觉指纹, flushVisionCacheSync \} from '\.\/vision\.js'/)
+  assert.match(host源码, /import \{ flushVisionCacheSync \} from '\.\/vision\.js'/)
   assert.match(host源码, /偷图需审核:\s*false/)
   assert.match(host源码, /清理失效偷图条目\(读偷图库\(\), \{ blockMissing: true \}\)/)
   assert.doesNotMatch(host源码, /目标相对路径/)
@@ -564,7 +565,8 @@ test('createAgyMcpBridge：wx_profile 标准 schema 暴露与只读 tools/call �
 })
 
 test('host.js：共享协议注入接线与 wx_draw 确定性护栏（自主画图强制 image / forceAdult 走正比）', () => {
-  assert.match(host源码, /BRIDGE_PROTOCOL_PROMPT/)
+  const protocol源码 = readFileSync(join(根目录, 'lib', 'logic', 'protocol.js'), 'utf8')
+  assert.match(protocol源码, /export const BRIDGE_PROTOCOL_PROMPT = /)
   assert.match(host源码, /DEFAULT_PERSONA_FALLBACK/)
   assert.match(host源码, /shouldInjectBridgeProtocol/)
   assert.match(host源码, /const 已注入协议会话 = new Set\(\)/)
@@ -632,16 +634,16 @@ test('协议去硬编码 / stripRepliedDirective / 单份协议 / 协议注入�
 })
 
 test('host.js：AGY MCP 空 vKey Fail-Closed 与统一外人工具闸接线完整', () => {
-  assert.match(host源码, /if \(!rt \|\| !rt\.vKey\) \{\s*return \{ content: \[\{ type: 'text', text: '当前会话上下文未就绪，拒绝工具调用' \}\], isError: true \}/)
+  assert.match(host源码, /if \(!sessionCtx \|\| !sessionCtx\.vKey\) \{\s*return \{ content: \[\{ type: 'text', text: '当前会话上下文未就绪，拒绝工具调用' \}\], isError: true \}/)
   assert.doesNotMatch(host源码, /workerKind !== 'owner' && \(!rt \|\| !rt\.vKey\)/)
   assert.match(host源码, /当前会话上下文未就绪，拒绝工具调用/)
   assert.match(host源码, /const 判外人工具拦截 = /)
   assert.match(host源码, /isAllowedForeignTool\(名, 参/)
   assert.match(host源码, /查外人媒体额度\(名\)/)
-  assert.match(host源码, /需外人工具闸 = !\(rt && rt\.isMaster === true\) && 配置\.外人只能聊天 !== false/)
+  assert.match(host源码, /需外人工具闸 = !\(sessionCtx && sessionCtx\.isMaster === true\) && 配置\.外人只能聊天 !== false/)
   const forceLine = host源码.match(/const forceOutsider = ([^\n]+)/)
   assert.ok(forceLine, '缺少 forceOutsider 真实身份判定')
-  const forceOutsiderOf = new Function('rt', `return ${forceLine[1]}`)
+  const forceOutsiderOf = new Function('sessionCtx', `return ${forceLine[1]}`)
   assert.equal(forceOutsiderOf({ isMaster: true, vKey: 'v1' }), false)
   assert.equal(forceOutsiderOf({ isMaster: false, vKey: 'v1' }), true)
   assert.equal(forceOutsiderOf(null), true)
@@ -756,11 +758,11 @@ test('批次3：出站队列跨轮询 groupId 串行锁、多段拆条独立 ID 
 test('host.js：群聊主人走 group Worker 不降级外人，owner 缺上下文严格 Fail-Closed', () => {
   const forceLine = host源码.match(/const forceOutsider = ([^\n]+)/)
   assert.ok(forceLine)
-  const forceOutsiderOf = new Function('rt', `return ${forceLine[1]}`)
+  const forceOutsiderOf = new Function('sessionCtx', `return ${forceLine[1]}`)
   const 群聊主人上下文 = { isMaster: true, vKey: 'agy:group:default:示例群', isGroup: true }
   assert.equal(forceOutsiderOf(群聊主人上下文), false)
   assert.equal(群聊主人上下文.isMaster, true)
-  assert.match(host源码, /if \(!rt \|\| !rt\.vKey\) \{\s*return \{ content: \[\{ type: 'text', text: '当前会话上下文未就绪，拒绝工具调用' \}\], isError: true \}/)
+  assert.match(host源码, /if \(!sessionCtx \|\| !sessionCtx\.vKey\) \{\s*return \{ content: \[\{ type: 'text', text: '当前会话上下文未就绪，拒绝工具调用' \}\], isError: true \}/)
   assert.doesNotMatch(host源码, /if \(workerKind !== 'owner' && \(!rt \|\| !rt\.vKey\)\)/)
 })
 
@@ -826,4 +828,89 @@ test('OPT-2-05/06/08：/state?lite=1 轻量快照、按开关隐藏 wx_draw/wx_m
   // 入站热路径先做正则快检，未命中不调用 ctx.tools.view(agent)
   assert.match(host源码, /const 需要媒体提示 = \/\^https\?:\/\/\|b23\\\.tv\|bili2233\\\.cn\|BV\[0-9A-Za-z\]\{10\}\\|\\bav\\d\{1,12\}\\b\/i\.test\(文字\)/)
   assert.match(host源码, /if \(需要媒体提示\) \{/)
+})
+
+test('P2 ND-06/07/08/09/11/12/13/14：宿主侧修复回归守卫', () => {
+  const outboxSrc = readFileSync(join(根目录, 'lib/host/outbox_queue.js'), 'utf8')
+  const httpSrc = readFileSync(join(根目录, 'lib/host/http_routes.js'), 'utf8')
+  const lifecycleSrc = readFileSync(join(根目录, 'lib/host/session_lifecycle.js'), 'utf8')
+  const runtimeSrc = readFileSync(join(根目录, 'lib/host/runtime.js'), 'utf8')
+  const agySrc = readFileSync(join(根目录, 'lib/agy_runner.js'), 'utf8')
+  const drawSrc = readFileSync(join(根目录, 'lib/host/draw_service.js'), 'utf8')
+  const remindSvcSrc = readFileSync(join(根目录, 'lib/host/reminders_service.js'), 'utf8')
+  const remindLogicSrc = readFileSync(join(根目录, 'lib/logic/remind.js'), 'utf8')
+  const agyIntSrc = readFileSync(join(根目录, 'lib/host/agy_integration.js'), 'utf8')
+
+  // ND-06：长轮询只绑定 res.close（结合 !res.writableEnded），避免 req 流读完提前作废
+  assert.doesNotMatch(outboxSrc, /res\.req\?\.once\?\.\('close'/)
+  assert.match(outboxSrc, /res\.once\?\.\('close', \(\) => \{\s*if \(!res\.writableEnded\) 作废\(\)/)
+  assert.match(outboxSrc, /const 裁剪出站队列 = \(上限 = 50\) =>/)
+  assert.doesNotMatch(outboxSrc, /环形\(outbox, 50\)/)
+  assert.doesNotMatch(httpSrc, /环形\(outbox, 50\)/)
+  assert.match(httpSrc, /const 回 = \(res, o\) => \{[\s\S]*?return !res\.destroyed[\s\S]*?return false/)
+  assert.match(outboxSrc, /写成功 = 回\(res, \{ ok: true, 条数: 给\.length, 消息: 给, 反馈 \}\) !== false/)
+  assert.match(httpSrc, /裁剪出站队列\(50\)/)
+
+  // ND-07：工具闸卸载 Map + 单根 effect，cleanupSessionRuntime 主动调用 off
+  assert.match(lifecycleSrc, /const 工具闸卸载Map = new Map\(\)/)
+  assert.match(lifecycleSrc, /工具闸卸载Map\.set\(键, off\)/)
+  assert.doesNotMatch(lifecycleSrc, /挂了工具闸\.delete\(键\)/)
+  assert.doesNotMatch(lifecycleSrc, /`wechat-bridge: 工具闸 \$\{键\}`/)
+  assert.match(runtimeSrc, /rt\.工具闸卸载Map/)
+  assert.match(runtimeSrc, /卸载工具闸/)
+
+  // ND-08：agy_runner 统一 Python 解析顺序并传 cfg.解释器；draw_service 补 venv + 单飞 + 实时读副屏常驻
+  assert.match(agySrc, /export function resolveUsagePython\(customPython = ''\)/)
+  assert.match(agySrc, /wechat-bridge-venv/)
+  assert.match(agySrc, /wechat-bridge-runtime/)
+  assert.match(agySrc, /customPython/)
+  assert.match(agySrc, /resolveUsagePython\(python\)/)
+  assert.match(agySrc, /python: \(cfg && cfg\.解释器\) \|\| ''/)
+  assert.match(drawSrc, /venvPython/)
+  assert.match(drawSrc, /单飞/)
+  assert.match(drawSrc, /读配置\(\)\.副屏常驻 !== false/)
+
+  // ND-09：桥接探活改 exitCode/signalCode；提醒 queued 状态与 ack/失败/超期/挤出联动
+  assert.match(remindSvcSrc, /Boolean\(rt\.桥进程 && rt\.桥进程\.exitCode === null && rt\.桥进程\.signalCode === null\)/)
+  assert.doesNotMatch(remindSvcSrc, /!rt\.桥进程\.killed/)
+  assert.match(remindSvcSrc, /target\.status = 'queued'/)
+  assert.match(remindSvcSrc, /reminderId: item\.id/)
+  assert.match(remindLogicSrc, /\['pending', 'queued', 'sent', 'cancelled', 'expired', 'failed'\]/)
+  assert.match(remindLogicSrc, /outboxId: String\(item\.outboxId/)
+  assert.match(httpSrc, /status: 成 \? 'sent' : 'failed'/)
+  assert.match(outboxSrc, /标记出站项提醒失败\(挤出项们, 'outbox_evict'\)/)
+  assert.match(outboxSrc, /标记出站项提醒失败\(dropped, 'outbox_expire', 现在\)/)
+
+  // ND-10 / ND-11：卸载同步 flush 用量与看图缓存
+  assert.match(runtimeSrc, /export function flushUsageSync\(\)/)
+  assert.match(runtimeSrc, /readJsonWithBackup\(用量文件\)/)
+  assert.match(runtimeSrc, /atomicWriteJsonSync\(用量文件, 用量缓存, \{ spaces: 2, backup: true \}\)/)
+  assert.match(host源码, /try \{ flushUsageSync\(\) \} catch \{\}/)
+  assert.match(host源码, /try \{ flushVisionCacheSync\(\) \} catch \{\}/)
+
+  // ND-12：工具文件与 host.js 顶部精简导入，无重复 vision.js 导入
+  assert.match(host源码, /import \{ flushVisionCacheSync \} from '\.\/vision\.js'/)
+  for (const name of readdirSync(join(根目录, 'lib/host/tools')).filter((x) => x.endsWith('.js'))) {
+    const src = readFileSync(join(根目录, 'lib/host/tools', name), 'utf8')
+    const visionImports = src.match(/from '\.\.\/\.\.\/vision\.js'/g) || []
+    assert.ok(visionImports.length <= 1, `${name} 仍重复导入 vision.js`)
+    assert.doesNotMatch(src, /from 'node:sqlite'/, `${name} 顶部仍残留未用 sqlite 导入`)
+  }
+
+  // ND-13：MCP callTool 不再遮蔽外层宿主 rt
+  assert.doesNotMatch(agyIntSrc, /let rt = agyAcpContextBySid\.get/)
+  assert.match(agyIntSrc, /let sessionCtx = agyAcpContextBySid\.get/)
+
+  // ND-14：概况() 同请求复用配置/提醒/人物卡快照，表情图库改为后台单飞缓存
+  const 概况Start = httpSrc.indexOf('const 概况 = async (options = {}) => {')
+  const 概况End = httpSrc.indexOf('// —— 桥接用 ——', 概况Start)
+  const 概况段 = httpSrc.slice(概况Start, 概况End)
+  assert.ok(概况Start > 0 && 概况End > 概况Start)
+  assert.equal((概况段.match(/读配置\(\)/g) || []).length, 1, '概况() 同一请求只应读一次配置')
+  assert.equal((概况段.match(/读提醒表\(/g) || []).length, 1, '概况() 同一请求只应读一次提醒表')
+  assert.equal((概况段.match(/读人物卡\(/g) || []).length, 1, '概况() 人物卡应按桶复用同请求快照')
+  assert.match(httpSrc, /const 取表情图库列表 = async \(\) =>/)
+  assert.match(httpSrc, /触发表情图库后台扫描/)
+  assert.doesNotMatch(httpSrc, /本地扫描全量表情图库\(\)\.packs/)
+  assert.doesNotMatch(httpSrc, /表情图库列表: rt\.已知表情图库列表\.length \?/)
 })

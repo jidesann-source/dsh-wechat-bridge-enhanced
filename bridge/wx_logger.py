@@ -47,7 +47,7 @@ LOG_BACKUP_COUNT = 3
 EVENTS_MAX_BYTES = 2 * 1024 * 1024
 EVENTS_BACKUP_COUNT = 2
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _TEXT_LOGGER = None
 _EVENT_LOGGER = None
 _CONFIGURED_LEVEL = "INFO"
@@ -188,23 +188,24 @@ def reset_loggers() -> None:
 
 def apply_log_policy(level: str | None = None, debug_until_ms: int | None = None, events_enabled: bool | None = None) -> dict:
     global _CONFIGURED_LEVEL, _DEBUG_UNTIL_MS, _EVENTS_ENABLED, _DEBUG_EXPIRE_NOTIFIED_FOR
-    if level is not None and str(level).strip():
-        _CONFIGURED_LEVEL = normalize_level(level, _CONFIGURED_LEVEL)
-    if debug_until_ms is not None:
-        try:
-            _DEBUG_UNTIL_MS = max(0, int(float(debug_until_ms)))
-        except Exception:
-            pass
-        if _DEBUG_UNTIL_MS <= 0:
-            _DEBUG_EXPIRE_NOTIFIED_FOR = 0
-    if events_enabled is not None:
-        _EVENTS_ENABLED = bool(events_enabled)
-    return {
-        "configuredLevel": _CONFIGURED_LEVEL,
-        "effectiveLevel": effective_level(),
-        "debugUntilMs": _DEBUG_UNTIL_MS,
-        "eventsEnabled": _EVENTS_ENABLED,
-    }
+    with _LOCK:
+        if level is not None and str(level).strip():
+            _CONFIGURED_LEVEL = normalize_level(level, _CONFIGURED_LEVEL)
+        if debug_until_ms is not None:
+            try:
+                _DEBUG_UNTIL_MS = max(0, int(float(debug_until_ms)))
+            except Exception:
+                pass
+            if _DEBUG_UNTIL_MS <= 0:
+                _DEBUG_EXPIRE_NOTIFIED_FOR = 0
+        if events_enabled is not None:
+            _EVENTS_ENABLED = bool(events_enabled)
+        return {
+            "configuredLevel": _CONFIGURED_LEVEL,
+            "effectiveLevel": effective_level(),
+            "debugUntilMs": _DEBUG_UNTIL_MS,
+            "eventsEnabled": _EVENTS_ENABLED,
+        }
 
 
 def effective_level(now_ms: int | None = None) -> str:
@@ -212,15 +213,16 @@ def effective_level(now_ms: int | None = None) -> str:
     cur = int(time.time() * 1000) if now_ms is None else int(now_ms)
     notify = False
     with _LOCK:
-        if _DEBUG_UNTIL_MS > cur:
+        debug_until = _DEBUG_UNTIL_MS
+        if debug_until > cur:
             return "DEBUG"
-        if _DEBUG_UNTIL_MS > 0 and _DEBUG_EXPIRE_NOTIFIED_FOR != _DEBUG_UNTIL_MS:
-            _DEBUG_EXPIRE_NOTIFIED_FOR = _DEBUG_UNTIL_MS
+        if debug_until > 0 and _DEBUG_EXPIRE_NOTIFIED_FOR != debug_until:
+            _DEBUG_EXPIRE_NOTIFIED_FOR = debug_until
             notify = True
         level = _CONFIGURED_LEVEL
     if notify:
         try:
-            emit("临时 DEBUG 已到期，自动恢复为 %s" % _CONFIGURED_LEVEL,
+            emit("临时 DEBUG 已到期，自动恢复为 %s" % level,
                  level="INFO", mod="ops", event="log.policy")
         except Exception:
             pass
@@ -228,7 +230,7 @@ def effective_level(now_ms: int | None = None) -> str:
 
 
 def new_trace_id(prefix: str = "tr_") -> str:
-    # 毫秒时间戳 base36 后 6 位 + 4 位随机 base36，与 Node 侧完全一致
+    # 毫秒时间戳 base36 后 6 位 + 4 位随机十六进制（hex，secrets.token_hex(2)）
     ms = int(time.time() * 1000)
     chars = "0123456789abcdefghijklmnopqrstuvwxyz"
     out = []

@@ -127,6 +127,7 @@ const 方法实现 = {
   }),
   写偷图库: () => {},
   更新图库表情元数据: async () => ({ ok: true }),
+  转入消息: async (来) => ({ ok: true, 收到文本: 来 && 来.text }),
 }
 
 const rt = {
@@ -550,6 +551,64 @@ test('AUD-03：无令牌时跨站读取工作台/图片一律 403；顶层本地
   } finally {
     rt.读配置 = savedRead
   }
+})
+
+test('P1 ND-02：读体按 Buffer 分片拼接，跨 TCP 分片中文/emoji 不乱码；超限 413 且 import-one 限制 16MB', async () => {
+  const handler = routes.get(`${路由前缀}/receive`)
+  assert.ok(handler)
+  const payload = { text: '中文跨分片😀测试', chat: '测试', token: 测试令牌 }
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8')
+  const chunks = []
+  for (let i = 0; i < raw.length; i += 1) chunks.push(raw.subarray(i, i + 1))
+  const res = {
+    statusCode: 200,
+    headersSent: false,
+    setHeader() {},
+    end(chunk) { this.raw = chunk; this.headersSent = true },
+  }
+  const req = {
+    url: `${路由前缀}/receive`,
+    method: 'POST',
+    headers: { host: '127.0.0.1:18080', 'content-type': 'application/json', 'x-bridge-token': 测试令牌 },
+    socket: { remoteAddress: '127.0.0.1' },
+    async *[Symbol.asyncIterator]() {
+      for (const chunk of chunks) yield chunk
+    },
+  }
+  await handler(req, res)
+  assert.equal(res.statusCode, 200)
+  const parsed = JSON.parse(String(res.raw))
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.收到文本, '中文跨分片😀测试', '跨分片 UTF-8 不得出现 U+FFFD 乱码')
+
+  // 超过默认 4MB：立即停止读取、destroy，并由路线 catch 同步 413。
+  let destroyed = false
+  const big = Buffer.alloc(4 * 1024 * 1024 + 16, 0x61)
+  const res413 = {
+    statusCode: 200,
+    headersSent: false,
+    setHeader() {},
+    end(chunk) { this.raw = chunk; this.headersSent = true },
+  }
+  const req413 = {
+    url: `${路由前缀}/receive`,
+    method: 'POST',
+    headers: { host: '127.0.0.1:18080', 'content-type': 'application/json', 'x-bridge-token': 测试令牌 },
+    socket: { remoteAddress: '127.0.0.1' },
+    destroy() { destroyed = true },
+    async *[Symbol.asyncIterator]() {
+      yield big.subarray(0, 2 * 1024 * 1024)
+      yield big.subarray(2 * 1024 * 1024)
+    },
+  }
+  await handler(req413, res413)
+  assert.equal(res413.statusCode, 413)
+  assert.equal(destroyed, true, '超限应立即停止读取并 destroy 请求')
+  assert.equal(JSON.parse(String(res413.raw)).ok, false)
+
+  const src = fs.readFileSync(new URL('../lib/host/http_routes.js', import.meta.url), 'utf8')
+  const importSec = src.slice(src.indexOf('`${路由前缀}/memes/import-one`'))
+  assert.ok(importSec.slice(0, 260).includes('读体(req, 16 * 1024 * 1024)'), '/memes/import-one 需放宽到 16MB')
 })
 
 test.after(() => {

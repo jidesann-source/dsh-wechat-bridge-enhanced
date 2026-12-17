@@ -47,9 +47,11 @@ WAIT_OBJECT_0 = 0
 INFINITE = 0xFFFFFFFF
 CREATE_NO_WINDOW = 0x08000000
 DEBUG_LOG = os.path.join(tempfile.gettempdir(), "agy-hidden.log")
+DEBUG_LOG_MAX_BYTES = 512 * 1024
 
 _STOP = threading.Event()
 _KILL_LOCK = threading.Lock()
+_DBG_LOCK = threading.Lock()
 _HOOK_CALLBACKS = []
 _STATS = {"hid": 0}
 _STATS_LOCK = threading.Lock()
@@ -72,8 +74,56 @@ if IS_WIN:
         wintypes.DWORD,
         wintypes.DWORD,
     )
+    # 64 位下 HANDLE/HWND/LPARAM 必须显式声明，默认 c_int 会截断高 32 位。
     user32.SetWinEventHook.restype = wintypes.HANDLE
+    user32.SetWinEventHook.argtypes = [
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HMODULE,
+        WinEventProc,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.GetMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+    ]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = wintypes.LPARAM
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
     kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 else:  # pragma: no cover - 仅 Windows 使用隐窗逻辑
     user32 = None
     kernel32 = None
@@ -85,8 +135,17 @@ else:  # pragma: no cover - 仅 Windows 使用隐窗逻辑
 def _dbg(msg):
     """调试信息只落临时文件，绝不污染 ACP 的 stdout / stderr。"""
     try:
-        with open(DEBUG_LOG, "a", encoding="utf-8") as f:
-            f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+        line = "%s %s\n" % (time.strftime("%H:%M:%S"), msg)
+        with _DBG_LOCK:
+            try:
+                if os.path.isfile(DEBUG_LOG) and os.path.getsize(DEBUG_LOG) >= DEBUG_LOG_MAX_BYTES:
+                    # 常驻进程日志自限大小：直接原地截断，避免改名与正在写的句柄冲突。
+                    with open(DEBUG_LOG, "w", encoding="utf-8"):
+                        pass
+            except OSError:
+                pass
+            with open(DEBUG_LOG, "a", encoding="utf-8") as f:
+                f.write(line)
     except Exception:  # noqa: BLE001
         pass
 

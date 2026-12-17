@@ -214,7 +214,7 @@ def cleanup_old_files(
 
 def cleanup_temp_files(
     temp_dir=None,
-    prefixes=("wxbridge_", "wxvision_", "dsh-vision-", "dsh-agy-vision-"),
+    prefixes=("wxbridge_", "wxvision_", "dsh-vision-", "dsh-agy-vision-", "wxgf_"),
     max_age_sec=3600.0,
     now=None,
 ):
@@ -1026,5 +1026,4 @@ def resolve_fullscreen_media_action(text_sent, has_images, is_sticker=False, fs_
         "defer_kind": "fullscreen",
         "说": "全屏应用运行中（%s），暂缓抢焦点发送" % app_label,
     }
-
 

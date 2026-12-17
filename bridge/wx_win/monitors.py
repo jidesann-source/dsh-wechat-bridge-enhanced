@@ -6,13 +6,9 @@
 
 from __future__ import annotations
 
-import os
-import re
 import threading
-import time
-import types
-import unicodedata
-from contextlib import nullcontext
+import ctypes
+import ctypes.wintypes as wt
 
 from .process_main import (
     DWMWA_CLOAKED, GCS_COMPSTR, GUI_INCOMPOSITION, IMC_GETOPENSTATUS,
@@ -37,6 +33,103 @@ from .process_main import (
     window_belongs_to_wechat,
 )
 
+
+class DISPLAY_DEVICEW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wt.DWORD),
+        ("DeviceName", ctypes.c_wchar * 32),
+        ("DeviceString", ctypes.c_wchar * 128),
+        ("StateFlags", wt.DWORD),
+        ("DeviceID", ctypes.c_wchar * 128),
+        ("DeviceKey", ctypes.c_wchar * 128),
+    ]
+
+
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+        ("szDevice", ctypes.c_wchar * 32),
+    ]
+
+
+class _MONITOR_POINT(ctypes.Structure):
+    _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
+
+
+_MONITORS_PROTO_LOCK = threading.Lock()
+_MONITORS_PROTO_STATE = {"user32": None, "callback_type": None}
+
+
+def _set_win32_proto(owner, name, argtypes=None, restype=None):
+    """单个 Win32 函数原型设置失败不影响其余函数（兼容测试替身）。"""
+    try:
+        fn = getattr(owner, name)
+    except Exception:
+        return
+    if argtypes is not None:
+        try:
+            fn.argtypes = argtypes
+        except Exception:
+            pass
+    if restype is not None:
+        try:
+            fn.restype = restype
+        except Exception:
+            pass
+
+
+def _ensure_monitor_user32_protos(user32):
+    """加锁的一次性懒初始化 monitors 用到的 user32 函数原型，返回 Enum 回调类型。"""
+    with _MONITORS_PROTO_LOCK:
+        if _MONITORS_PROTO_STATE.get("user32") is user32 \
+                and _MONITORS_PROTO_STATE.get("callback_type") is not None:
+            return _MONITORS_PROTO_STATE["callback_type"]
+        _set_win32_proto(
+            user32, "EnumDisplayDevicesW",
+            [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(DISPLAY_DEVICEW), wt.DWORD],
+            wt.BOOL,
+        )
+        _set_win32_proto(
+            user32, "GetMonitorInfoW",
+            [ctypes.c_void_p, ctypes.c_void_p],
+            wt.BOOL,
+        )
+        callback_type = ctypes.WINFUNCTYPE(
+            wt.BOOL, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.POINTER(wt.RECT), wt.LPARAM)
+        _set_win32_proto(
+            user32, "EnumDisplayMonitors",
+            [ctypes.c_void_p, ctypes.c_void_p, callback_type, wt.LPARAM],
+            wt.BOOL,
+        )
+        _set_win32_proto(user32, "GetDpiForWindow", [wt.HWND], ctypes.c_uint)
+        _set_win32_proto(
+            user32, "MonitorFromPoint",
+            [_MONITOR_POINT, wt.DWORD],
+            ctypes.c_void_p,
+        )
+        try:
+            wp_type = _placement_type()
+            _set_win32_proto(
+                user32, "GetWindowPlacement",
+                [wt.HWND, ctypes.POINTER(wp_type)],
+                wt.BOOL,
+            )
+            _set_win32_proto(
+                user32, "SetWindowPlacement",
+                [wt.HWND, ctypes.POINTER(wp_type)],
+                wt.BOOL,
+            )
+        except Exception:
+            pass
+        _MONITORS_PROTO_STATE["user32"] = user32
+        _MONITORS_PROTO_STATE["callback_type"] = callback_type
+        return callback_type
+
+
 def list_active_monitors():
     """列出所有已挂载启用、宽高有效的物理 / 虚拟显示器。
 
@@ -46,36 +139,11 @@ def list_active_monitors():
     """
     monitors = []
     try:
-        import ctypes
-        import ctypes.wintypes as wt
-
         DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x1
         MONITORINFOF_PRIMARY = 0x1
 
-        class DISPLAY_DEVICEW(ctypes.Structure):
-            _fields_ = [
-                ("cb", wt.DWORD),
-                ("DeviceName", ctypes.c_wchar * 32),
-                ("DeviceString", ctypes.c_wchar * 128),
-                ("StateFlags", wt.DWORD),
-                ("DeviceID", ctypes.c_wchar * 128),
-                ("DeviceKey", ctypes.c_wchar * 128),
-            ]
-
-        class MONITORINFOEXW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wt.DWORD),
-                ("rcMonitor", wt.RECT),
-                ("rcWork", wt.RECT),
-                ("dwFlags", wt.DWORD),
-                ("szDevice", ctypes.c_wchar * 32),
-            ]
-
         user32 = _priv_user32()
-        user32.EnumDisplayDevicesW.argtypes = [
-            wt.LPCWSTR, wt.DWORD, ctypes.POINTER(DISPLAY_DEVICEW), wt.DWORD,
-        ]
-        user32.EnumDisplayDevicesW.restype = wt.BOOL
+        callback_type = _ensure_monitor_user32_protos(user32)
 
         adapters = {}
         index = 0
@@ -140,15 +208,6 @@ def list_active_monitors():
             return True
 
         with _WIN32_ENUM_LOCK:
-            callback_type = ctypes.WINFUNCTYPE(
-                wt.BOOL, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.POINTER(wt.RECT), wt.LPARAM)
-            user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            user32.GetMonitorInfoW.restype = wt.BOOL
-            user32.EnumDisplayMonitors.argtypes = [
-                ctypes.c_void_p, ctypes.c_void_p, callback_type, wt.LPARAM,
-            ]
-            user32.EnumDisplayMonitors.restype = wt.BOOL
             user32.EnumDisplayMonitors(
                 None, None, callback_type(_enum_proc), 0)
     except Exception:
@@ -286,12 +345,8 @@ def normalize_popout_rect_for_dpi(
 def _window_dpi(hwnd):
     """读取窗口当前有效 DPI；失败回落 96。"""
     try:
-        import ctypes
-        import ctypes.wintypes as wt
-
         user32 = _priv_user32()
-        user32.GetDpiForWindow.argtypes = [wt.HWND]
-        user32.GetDpiForWindow.restype = ctypes.c_uint
+        _ensure_monitor_user32_protos(user32)
         dpi = int(user32.GetDpiForWindow(int(hwnd)) or 0)
         if dpi > 0:
             return dpi
@@ -314,26 +369,21 @@ def _monitor_dpi(monitor):
     if not mon_rect:
         return _DEFAULT_DPI
     try:
-        import ctypes
-        import ctypes.wintypes as wt
-
-        class _PT(ctypes.Structure):
-            _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
-
         cx = (mon_rect[0] + mon_rect[2]) // 2
         cy = (mon_rect[1] + mon_rect[3]) // 2
         user32 = _priv_user32()
-        user32.MonitorFromPoint.argtypes = [_PT, wt.DWORD]
-        user32.MonitorFromPoint.restype = ctypes.c_void_p
-        hmon = user32.MonitorFromPoint(_PT(cx, cy), 2)
+        _ensure_monitor_user32_protos(user32)
+        hmon = user32.MonitorFromPoint(_MONITOR_POINT(cx, cy), 2)
         if not hmon:
             return _DEFAULT_DPI
         shcore = ctypes.WinDLL("shcore")
-        shcore.GetDpiForMonitor.argtypes = [
-            ctypes.c_void_p, ctypes.c_int,
-            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
-        ]
-        shcore.GetDpiForMonitor.restype = ctypes.c_long
+        with _MONITORS_PROTO_LOCK:
+            _set_win32_proto(
+                shcore, "GetDpiForMonitor",
+                [ctypes.c_void_p, ctypes.c_int,
+                 ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)],
+                ctypes.c_long,
+            )
         dx = ctypes.c_uint(0)
         dy = ctypes.c_uint(0)
         if shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value > 0:
@@ -413,16 +463,10 @@ def _update_normal_position(hwnd, x, y, width, height, log=None):
     """更新窗口的正常位置但保留 showCmd，避免恢复时弹回旧屏。"""
     log = log or _noop
     try:
-        import ctypes
-        import ctypes.wintypes as wt
-
         placement = _placement_type()()
         placement.length = ctypes.sizeof(placement)
         user32 = _priv_user32()
-        user32.GetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(type(placement))]
-        user32.GetWindowPlacement.restype = wt.BOOL
-        user32.SetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(type(placement))]
-        user32.SetWindowPlacement.restype = wt.BOOL
+        _ensure_monitor_user32_protos(user32)
         if not user32.GetWindowPlacement(int(hwnd), ctypes.byref(placement)):
             return False
         placement.rcNormalPosition.left = int(x)
@@ -438,14 +482,10 @@ def _update_normal_position(hwnd, x, y, width, height, log=None):
 def _get_normal_position(hwnd):
     """读取窗口 GetWindowPlacement().rcNormalPosition；失败返回 None。"""
     try:
-        import ctypes
-        import ctypes.wintypes as wt
-
         placement = _placement_type()()
         placement.length = ctypes.sizeof(placement)
         user32 = _priv_user32()
-        user32.GetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(type(placement))]
-        user32.GetWindowPlacement.restype = wt.BOOL
+        _ensure_monitor_user32_protos(user32)
         if not user32.GetWindowPlacement(int(hwnd), ctypes.byref(placement)):
             return None
         r = placement.rcNormalPosition
