@@ -28,6 +28,14 @@ try:
 except Exception:  # pragma: no cover
     Image = None
 
+try:
+    from . import wx_logger
+except Exception:  # pragma: no cover - 直接脚本运行时退回顶层模块导入
+    try:
+        import wx_logger
+    except Exception:
+        wx_logger = None
+
 
 WXGF_MAGIC = b"wxgf"
 NAL_VPS = 32
@@ -38,6 +46,31 @@ WXGF_MAX_BYTES = 32 * 1024 * 1024
 WXGF_MAX_PIXELS = 4096 * 4096
 WXGF_DEFAULT_TOTAL_TIMEOUT = 15.0
 _WXGF_DEADLINE: ContextVar[float] = ContextVar("wxgf_deadline", default=0.0)
+_WXGF_PARSE_MODE: ContextVar[str] = ContextVar("wxgf_parse_mode", default="")
+
+
+def _wxgf_warn(reason, message, **fields):
+    """输出带原因与解析模式的 WXGF WARN；日志自身异常绝不影响解码主流程。"""
+    parse_mode = str(fields.pop("parseMode", "") or _WXGF_PARSE_MODE.get() or "unknown")
+    text = "%s（原因=%s，解析模式=%s）" % (message, reason, parse_mode)
+    try:
+        if wx_logger is not None:
+            return wx_logger.log_warn(
+                "wxgf", text, event="wxgf.decode",
+                reason=reason, parseMode=parse_mode, **fields,
+            )
+    except Exception:
+        pass
+    return ""
+
+
+def _wxgf_debug(message, **fields):
+    try:
+        if wx_logger is not None:
+            return wx_logger.log_debug("wxgf", message, event="wxgf.decode", **fields)
+    except Exception:
+        pass
+    return ""
 
 
 @dataclass
@@ -177,7 +210,9 @@ def parse_hevc_sps(nal_unit: bytes) -> Optional[SpsInfo]:
         pic_w = br.read_ue()
         pic_h = br.read_ue()
         return SpsInfo(chroma_format_idc=chroma_format_idc, width=pic_w, height=pic_h)
-    except Exception:
+    except Exception as exc:
+        _wxgf_debug("SPS 解析失败（忽略该流）",
+                    errType=type(exc).__name__, err=str(exc)[:160])
         return None
 
 
@@ -360,7 +395,9 @@ def _find_ffmpeg() -> Optional[str]:
         import imageio_ffmpeg  # type: ignore
 
         return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
+    except Exception as exc:
+        _wxgf_debug("ffmpeg 查找失败：imageio_ffmpeg 不可用",
+                    errType=type(exc).__name__, err=str(exc)[:160])
         return None
 
 
@@ -391,10 +428,18 @@ def _decode_single_hevc_stream(
     ffmpeg_exe: Optional[str] = None,
 ) -> List["Image.Image"]:
     """单进程独立解码一条纯净 HEVC 裸流，彻底隔离像素格式与滤镜链。"""
-    if Image is None or not hevc_bytes:
+    if Image is None:
+        _wxgf_warn("no_pillow", "WXGF 解码失败：缺少 Pillow",
+                   pixFmt=pix_fmt, limit=limit)
+        return []
+    if not hevc_bytes:
+        _wxgf_warn("empty_stream", "WXGF 解码失败：码流为空",
+                   pixFmt=pix_fmt, limit=limit)
         return []
     exe = ffmpeg_exe or _find_ffmpeg()
     if not exe:
+        _wxgf_warn("no_ffmpeg", "WXGF 解码失败：找不到 ffmpeg",
+                   pixFmt=pix_fmt, limit=limit)
         return []
 
     with tempfile.TemporaryDirectory(prefix="wxgf_") as td:
@@ -411,26 +456,61 @@ def _decode_single_hevc_stream(
             out_pat,
         ]
         left = _wxgf_time_left()
-        if left is not None and left <= 0:
-            return []
         timeout_s = 30.0 if left is None else max(0.05, min(30.0, left))
+        if left is not None and left <= 0:
+            _wxgf_warn("timeout", "WXGF 解码超时：总预算已耗尽",
+                       pixFmt=pix_fmt, limit=limit, timeoutSec=timeout_s)
+            return []
         try:
             r = subprocess.run(
                 cmd, capture_output=True, timeout=timeout_s,
                 **_subprocess_run_kwargs(),
             )
-        except Exception:
+        except subprocess.TimeoutExpired as exc:
+            _wxgf_warn("timeout", "WXGF 解码超时：ffmpeg 子进程未在预算内返回",
+                       pixFmt=pix_fmt, limit=limit, timeoutSec=timeout_s,
+                       errType=type(exc).__name__, err=str(exc)[:160])
+            return []
+        except FileNotFoundError as exc:
+            _wxgf_warn("no_ffmpeg", "WXGF 解码失败：ffmpeg 可执行文件不存在",
+                       pixFmt=pix_fmt, limit=limit, ffmpeg=exe,
+                       errType=type(exc).__name__, err=str(exc)[:160])
+            return []
+        except Exception as exc:
+            _wxgf_warn("exception", "WXGF 解码异常：ffmpeg 子进程调用失败",
+                       pixFmt=pix_fmt, limit=limit, timeoutSec=timeout_s,
+                       errType=type(exc).__name__, err=str(exc)[:160])
             return []
         if r.returncode != 0:
+            stderr_text = ""
+            try:
+                raw_err = getattr(r, "stderr", b"") or b""
+                if isinstance(raw_err, (bytes, bytearray)):
+                    stderr_text = bytes(raw_err).decode("utf-8", "replace")
+                else:
+                    stderr_text = str(raw_err)
+            except Exception:
+                stderr_text = ""
+            _wxgf_warn("nonzero_exit", "WXGF 解码失败：ffmpeg 非零退出",
+                       pixFmt=pix_fmt, limit=limit, returncode=r.returncode,
+                       err=" ".join(stderr_text.split())[-240:])
             return []
 
         frames: List["Image.Image"] = []
         for i in range(1, max(1, int(limit)) + 1):
             p = os.path.join(td, f"f_{i:03d}.png")
             if os.path.isfile(p) and os.path.getsize(p) > 0:
-                with Image.open(p) as im:
-                    im.load()
-                    frames.append(im.copy())
+                try:
+                    with Image.open(p) as im:
+                        im.load()
+                        frames.append(im.copy())
+                except Exception as exc:
+                    _wxgf_warn("frame_read_error", "WXGF 解码失败：ffmpeg 产出的帧无法读取",
+                               pixFmt=pix_fmt, limit=limit, frame=os.path.basename(p),
+                               errType=type(exc).__name__, err=str(exc)[:160])
+        if not frames:
+            _wxgf_warn("no_frames", "WXGF 解码失败：ffmpeg 未产出可用帧",
+                       pixFmt=pix_fmt, limit=limit, returncode=getattr(r, "returncode", 0))
         return frames
 
 
@@ -487,18 +567,35 @@ def _decode_wxgf_impl(
 ) -> WxgfDecodeResult:
     limit = max(1, int(limit))
     if not data or len(data) > max_bytes:
-        return WxgfDecodeResult(frames=[], parse_mode="too_large" if data and len(data) > max_bytes else "empty")
+        mode = "too_large" if data and len(data) > max_bytes else "empty"
+        _WXGF_PARSE_MODE.set(mode)
+        _wxgf_warn("too_large" if data else "empty",
+                   "WXGF 解码失败：输入体积超过上限" if data else "WXGF 解码失败：输入为空",
+                   bytes=len(data) if data else 0, maxBytes=max_bytes,
+                   parseMode=mode)
+        return WxgfDecodeResult(frames=[], parse_mode=mode)
     container = parse_wxgf(data)
+    _WXGF_PARSE_MODE.set(container.parse_mode)
     if not container.streams:
+        _wxgf_warn("no_streams", "WXGF 解码失败：未从容器解析出任何码流",
+                   streams=0)
         return WxgfDecodeResult(frames=[], parse_mode=container.parse_mode)
 
     # 像素熔断：容器头与每条流 SPS 的宽高任一超限都直接拒绝，避免畸形超大帧把 Pillow/内存打爆。
     hdr = container.header
     if hdr and hdr.width > 0 and hdr.height > 0 and hdr.width * hdr.height > max_pixels:
+        _WXGF_PARSE_MODE.set("pixel_limit")
+        _wxgf_warn("pixel_limit", "WXGF 解码失败：像素超过上限",
+                   width=hdr.width, height=hdr.height, maxPixels=max_pixels,
+                   parseMode="pixel_limit")
         return WxgfDecodeResult(frames=[], parse_mode="pixel_limit")
     for st in container.streams:
         sp = st.sps
         if sp and sp.width > 0 and sp.height > 0 and sp.width * sp.height > max_pixels:
+            _WXGF_PARSE_MODE.set("pixel_limit")
+            _wxgf_warn("pixel_limit", "WXGF 解码失败：码流像素超过上限",
+                       width=sp.width, height=sp.height, maxPixels=max_pixels,
+                       parseMode="pixel_limit")
             return WxgfDecodeResult(frames=[], parse_mode="pixel_limit")
 
     color_streams = [s for s in container.streams if s.role == "color"]
@@ -596,6 +693,10 @@ def _decode_wxgf_impl(
                 timed_out=_wxgf_expired(),
             )
 
+    if timed_out or _wxgf_expired():
+        _wxgf_warn("timeout", "WXGF 解码失败：总预算超时且无可用帧")
+    else:
+        _wxgf_warn("no_frames", "WXGF 解码失败：所有码流均未产出可用帧")
     return WxgfDecodeResult(frames=[], parse_mode=container.parse_mode, timed_out=timed_out or _wxgf_expired())
 
 
@@ -614,10 +715,12 @@ def decode_wxgf(
     """
     deadline = (time.monotonic() + float(total_timeout)) if total_timeout and float(total_timeout) > 0 else 0.0
     token = _WXGF_DEADLINE.set(deadline)
+    mode_token = _WXGF_PARSE_MODE.set("")
     try:
         return _decode_wxgf_impl(data, limit=limit, ffmpeg_exe=ffmpeg_exe, max_bytes=max_bytes, max_pixels=max_pixels)
     finally:
         _WXGF_DEADLINE.reset(token)
+        _WXGF_PARSE_MODE.reset(mode_token)
 
 
 def _frame_is_blank(fr: "Image.Image") -> bool:
@@ -661,6 +764,11 @@ def wxgf_to_image_bytes(
         total_timeout=_remaining(), max_bytes=max_bytes, max_pixels=max_pixels,
     )
     if not res.frames:
+        _wxgf_warn(
+            "timeout" if res.timed_out else "no_frames",
+            "WXGF 落盘解码失败：无可用帧",
+            parseMode=res.parse_mode, timedOut=bool(res.timed_out),
+        )
         return None
     chosen = _choose_nonblank_frame(res.frames)
     if (

@@ -101,6 +101,7 @@ from wx_db_reader import (
     图指纹, 引用键列表, _设置引用图反查器, 反查并落盘引用图,
     _加载引用图缓存, _引用图缓存路径,
     _REFER_BLOCK, _RE_REFER_CONTENT, _解引用转义,
+    _提取svrid, 查找图消息按svrid,
 )
 
 
@@ -391,7 +392,16 @@ def _挂载wxgf解码适配层(dl):
 
     def _patched_write_decrypted(data: bytes, stem: str, save_dir=None) -> str:
         if isinstance(data, (bytes, bytearray)) and data[:4] == b"wxgf":
-            decoded = wx_wxgf.wxgf_to_image_bytes(bytes(data))
+            try:
+                decoded = wx_wxgf.wxgf_to_image_bytes(bytes(data))
+            except Exception as exc:
+                decoded = None
+                try:
+                    log_warn("inbound", "wxgf 落盘解码异常，降级原始 .wxgf",
+                             event="wxgf.save", exc=exc, stem=stem,
+                             errType=type(exc).__name__, err=str(exc)[:160])
+                except Exception:
+                    pass
             if decoded is not None:
                 img_bytes, ext = decoded
                 out = dl._out(save_dir, f"{stem}.{ext}")
@@ -399,6 +409,11 @@ def _挂载wxgf解码适配层(dl):
                     f.write(img_bytes)
                 return out
             # 解码失败时直接落原始 .wxgf，避免旧逻辑产出伪纯白 .jpg
+            try:
+                log_warn("inbound", "wxgf 落盘解码硬失败，先落原始 .wxgf 等待缩略图/重解兜底",
+                         event="wxgf.save", reason="decode_failed", stem=stem)
+            except Exception:
+                pass
             out = dl._out(save_dir, f"{stem}.wxgf")
             with open(out, "wb") as f:
                 f.write(data)
@@ -430,7 +445,14 @@ def _尝试桥接重解wxgf(dl, username: str, local_id: int, save_dir: str, sha
         with open(out, "wb") as f:
             f.write(img_bytes)
         return out
-    except Exception:
+    except Exception as exc:
+        try:
+            log_warn("inbound", "桥接重解 wxgf 异常，降级缩略图/原图",
+                     event="wxgf.rescue", exc=exc,
+                     chat=username, localId=local_id,
+                     errType=type(exc).__name__, err=str(exc)[:160])
+        except Exception:
+            pass
         return None
 
 
@@ -775,8 +797,10 @@ def install_inbound(ctx):
                 # 视觉模型只能看到白图。这里发现纯白就换 _t.dat 缩略图档（通常是 JPEG）。
                 try:
                     _体检 = _图片体检(p)
-                except Exception:
+                except Exception as exc:
                     _体检 = {}
+                    log_warn("inbound", "图片体检异常，按失败走兜底", event="wxgf.fallback",
+                             exc=exc, name=os.path.basename(str(p)))
                 if _体检.get("blank"):
                     log("⚠ 图片解码后是纯白/全透明（wxgf 首帧或透明层丢失）：%s" % os.path.basename(p))
                     # 二次防线：降级缩略图之前，先用桥接侧 wx_wxgf 从本地 .dat 现场重解高清图。
@@ -786,8 +810,10 @@ def install_inbound(ctx):
                     if rescued:
                         try:
                             _抢救体检 = _图片体检(rescued)
-                        except Exception:
+                        except Exception as exc:
                             _抢救体检 = {}
+                            log_warn("inbound", "重解图体检异常", event="wxgf.fallback",
+                                     exc=exc, name=os.path.basename(str(rescued)))
                         if _抢救体检.get("ok") and not _抢救体检.get("blank"):
                             log("↳ 桥接重解 wxgf 成功（有可见内容）：%s" % os.path.basename(rescued))
                             p = rescued
@@ -798,11 +824,64 @@ def install_inbound(ctx):
                         except Exception as exc:  # noqa: BLE001
                             pt = None
                             log("缩略图档读取失败：", repr(exc))
+                            log_warn("inbound", "缩略图档读取失败", event="wxgf.fallback",
+                                     exc=exc, name=os.path.basename(str(p)))
                         if pt and os.path.isfile(pt) and os.path.getsize(pt) > 0:
                             try:
                                 _缩略体检 = _图片体检(pt)
-                            except Exception:
+                            except Exception as exc:
                                 _缩略体检 = {}
+                                log_warn("inbound", "缩略图体检异常", event="wxgf.fallback",
+                                         exc=exc, name=os.path.basename(str(pt)))
+                            if _缩略体检.get("ok") and not _缩略体检.get("blank"):
+                                log("↳ 改用缩略图档（有可见内容）：%s" % os.path.basename(pt))
+                                p = pt
+                                _体检 = _缩略体检
+                            else:
+                                log("↳ 缩略图档也不可见，保留原图交给看图（会明确标白图）")
+                        else:
+                            log("↳ 本机没有可用的缩略图档，保留原图")
+                # WXGF 硬失败（缺 ffmpeg/超时/非零退出/无帧）落下来的是原始 .wxgf，
+                # 或者其它体检 ok=False 的坏图：同样走桥接重解 → 缩略图档兜底。
+                _硬失败 = (
+                    (not _体检.get("ok"))
+                    or os.path.splitext(str(p))[1].lower() == ".wxgf"
+                )
+                if _硬失败:
+                    log_warn("inbound", "图片体检失败或 WXGF 落盘为原始 .wxgf，启动重解与缩略图兜底",
+                             event="wxgf.fallback", ok=False,
+                             name=os.path.basename(str(p)),
+                             reason="wxgf_raw" if str(p).lower().endswith(".wxgf") else "image_unreadable",
+                             err=str(_体检.get("error") or "")[:120])
+                    rescued = _尝试桥接重解wxgf(
+                        dl, username, local_id, folder, shard=msg.get("shard"),
+                    )
+                    if rescued:
+                        try:
+                            _抢救体检 = _图片体检(rescued)
+                        except Exception as exc:
+                            _抢救体检 = {}
+                            log_warn("inbound", "重解图体检异常", event="wxgf.fallback",
+                                     exc=exc, name=os.path.basename(str(rescued)))
+                        if _抢救体检.get("ok") and not _抢救体检.get("blank"):
+                            log("↳ 桥接重解 wxgf 成功（有可见内容）：%s" % os.path.basename(rescued))
+                            p = rescued
+                            _体检 = _抢救体检
+                    if (not _体检.get("ok")) and "_thumb" not in os.path.basename(str(p)):
+                        try:
+                            pt = _取一次("thumb")
+                        except Exception as exc:  # noqa: BLE001
+                            pt = None
+                            log("缩略图档读取失败：", repr(exc))
+                            log_warn("inbound", "缩略图档读取失败", event="wxgf.fallback",
+                                     exc=exc, name=os.path.basename(str(p)))
+                        if pt and os.path.isfile(pt) and os.path.getsize(pt) > 0:
+                            try:
+                                _缩略体检 = _图片体检(pt)
+                            except Exception as exc:
+                                _缩略体检 = {}
+                                log_warn("inbound", "缩略图体检异常", event="wxgf.fallback",
+                                         exc=exc, name=os.path.basename(str(pt)))
                             if _缩略体检.get("ok") and not _缩略体检.get("blank"):
                                 log("↳ 改用缩略图档（有可见内容）：%s" % os.path.basename(pt))
                                 p = pt
@@ -828,14 +907,74 @@ def install_inbound(ctx):
             return None
 
     def _反查引用图(keys, chat=""):
-        """缓存未命中时按 svrid 回查原图；只复用已就绪密钥，失败绝不抛。"""
+        """缓存未命中时按 svrid 回查原图；type=8 表情包原消息也允许反查，失败绝不抛。"""
+        p = ""
         try:
             dl = _取媒体下载器()
             with 媒体下载锁:
-                return 反查并落盘引用图(db, dl, chat, keys)
+                p = 反查并落盘引用图(db, dl, chat, keys)
+            if p:
+                return p
         except Exception as exc:  # noqa: BLE001
             log("引用图反查异常（降级纯文本）：", repr(exc))
-            return ""
+            try:
+                log_warn("inbound", "引用图反查异常（降级纯文本）", event="inbound.quote.reverse",
+                         exc=exc, chat=chat, errType=type(exc).__name__, err=str(exc)[:160])
+            except Exception:
+                pass
+        # type=8 原消息反查：svrid → 原消息行 → type=8 XML → 走统一的 _保存表情包 落盘。
+        try:
+            svrid = _提取svrid(keys)
+            if not svrid or not chat:
+                return ""
+            row = 查找图消息按svrid(db, chat, svrid)
+            if not row:
+                return ""
+            try:
+                local_type = int(row.get("local_type") or 0)
+                local_id = int(row.get("local_id") or 0)
+            except Exception:
+                return ""
+            if local_type != 49 or not local_id:
+                return ""
+            content = row.get("content") or ""
+            if not content:
+                try:
+                    full = db.get_message_row(
+                        chat, local_id, local_type=local_type, shard=row.get("shard"))
+                except Exception:
+                    full = None
+                if isinstance(full, dict):
+                    content = full.get("content") or full.get("message_content") or ""
+            if isinstance(content, (bytes, bytearray)):
+                content = bytes(content).decode("utf-8", "replace")
+            content = str(content or "")
+            if not content or not is_appmsg_type8_emoji(content):
+                return ""
+            meta = {
+                "local_id": local_id,
+                "local_type": local_type,
+                "shard": row.get("shard") or "",
+                "server_id": svrid,
+                "type": "文件/链接/卡片",
+            }
+            p = _保存表情包(content, meta, chat) or ""
+            if p:
+                try:
+                    记引用图(keys, p, svrid=svrid, local_id=local_id, chat=chat)
+                except Exception:
+                    pass
+                log("↳ type=8 原消息反查成功：%s" % os.path.basename(str(p)))
+                return p
+        except Exception as exc:  # noqa: BLE001
+            log("type=8 原消息反查异常（降级纯文本）：", repr(exc))
+            try:
+                log_warn("inbound", "type=8 原消息反查异常（降级纯文本）",
+                         event="inbound.quote.reverse", exc=exc, chat=chat,
+                         errType=type(exc).__name__, err=str(exc)[:160])
+            except Exception:
+                pass
+        return ""
 
     _设置引用图反查器(_反查引用图)
 
@@ -1913,19 +2052,65 @@ def install_inbound(ctx):
                 log_exc("inbound", "批处理出错", trace=_批trace,
                         event="inbound.error", level="ERROR")
 
-    def _解析引用媒体(raw, username, 引用, 引用指纹):
+    def _解析引用媒体(raw, username, 引用, 引用指纹, trace="", msg_id=""):
         """统一解析「引用了一张图片/一个表情包」：返回 (路径, 类型)。
 
         三个原分支（type8 表情包卡 / 普通卡 / 普通引用）共用同一实现；冷引用表情包命中
-        本地缓存时直接复用，没有缓存时从 refermsg 内层 XML 的 emojiinfo 即时补捞一次。
+        本地缓存时直接复用；没有缓存时只要 refermsg 内层 XML 带 md5 或 URL 就尝试
+        _保存表情包 补捞；彻底未命中时落带 trace/msgId 的 WARN，便于诊断冷引用链路。
         """
         if 引用 not in ("引用了一张图片", "引用了一个表情包"):
             return "", ""
         path = 找引用图(引用指纹, chat=username) or ""
+        _内层特征 = {}
         if not path and 引用 == "引用了一个表情包":
             _ref_inner = _提取引用内层XML(raw)
-            if _ref_inner and parse_emoji_attrs(_ref_inner).get("cdnurl"):
-                path = _保存表情包(_ref_inner, None, username) or ""
+            if _ref_inner:
+                try:
+                    _attrs = parse_emoji_attrs(_ref_inner)
+                except Exception as exc:  # noqa: BLE001
+                    _attrs = {}
+                    try:
+                        log_warn("inbound", "冷引用内层表情 XML 解析失败",
+                                 trace=trace, event="inbound.quote.cold",
+                                 exc=exc, msgId=msg_id, chat=username)
+                    except Exception:
+                        pass
+                _内层特征 = {
+                    "hasMd5": bool(_attrs.get("md5")),
+                    "hasUrl": bool(_attrs.get("cdnurl") or _attrs.get("thumburl")),
+                }
+                if _内层特征["hasMd5"] or _内层特征["hasUrl"]:
+                    _svrid = _提取svrid(引用指纹)
+                    _meta = {"server_id": _svrid} if _svrid else None
+                    path = _保存表情包(_ref_inner, _meta, username) or ""
+                    if path:
+                        try:
+                            记引用图(引用指纹, path, svrid=_svrid, chat=username)
+                        except Exception as exc:  # noqa: BLE001
+                            try:
+                                log_warn("inbound", "冷引用表情包补捞后登记引用缓存失败",
+                                         trace=trace, event="inbound.quote.cold",
+                                         exc=exc, msgId=msg_id, chat=username)
+                            except Exception:
+                                pass
+                        try:
+                            log_debug("inbound", "冷引用表情包补捞成功",
+                                      trace=trace, event="inbound.quote.cold",
+                                      msgId=msg_id, chat=username,
+                                      path=os.path.basename(str(path)))
+                        except Exception:
+                            pass
+        if not path and 引用 in ("引用了一张图片", "引用了一个表情包"):
+            try:
+                log_warn("inbound", "冷引用图片/表情包未命中本地缓存与反查",
+                         trace=trace, event="inbound.quote.miss",
+                         msgId=msg_id, chat=username, quote=引用,
+                         keyCount=len(引用指纹 or []),
+                         hasMd5=bool(_内层特征.get("hasMd5")),
+                         hasUrl=bool(_内层特征.get("hasUrl")))
+            except Exception:
+                pass
         return path, ("表情包" if 引用 == "引用了一个表情包" else "图片")
 
     def on_message(msg, listener, _重投=False):
@@ -2040,7 +2225,8 @@ def install_inbound(ctx):
                         图片类型 = "表情包"
                         图片待下 = "表情包"
                         if 引用 is not None:
-                            引用图路径, 引用图类型 = _解析引用媒体(raw, username, 引用, 引用指纹)
+                            引用图路径, 引用图类型 = _解析引用媒体(
+                                raw, username, 引用, 引用指纹, trace=trace, msg_id=_msg_id)
                             引用前缀 = f"（{引用}）" if 引用 in ("引用了一张图片", "引用了一个表情包") else (f"（引用：{引用}）" if 引用 else "")
                     elif 卡片 and 卡片.get("kind") != "quote":
                         content = format_card_content(卡片)
@@ -2062,7 +2248,8 @@ def install_inbound(ctx):
                             except Exception as _fe:
                                 log("卡片封面下载跳过：", repr(_fe))
                         if 引用 is not None:
-                            引用图路径, 引用图类型 = _解析引用媒体(raw, username, 引用, 引用指纹)
+                            引用图路径, 引用图类型 = _解析引用媒体(
+                                raw, username, 引用, 引用指纹, trace=trace, msg_id=_msg_id)
                             引用前缀 = f"（{引用}）" if 引用 in ("引用了一张图片", "引用了一个表情包") else (f"（引用：{引用}）" if 引用 else "")
                     else:
                         mt = re.search(r"<title>(.*?)</title>", raw, re.S)
@@ -2078,7 +2265,8 @@ def install_inbound(ctx):
                                     "quote_label": 引用 or "",
                                 }
                         if 引用 is not None:
-                            引用图路径, 引用图类型 = _解析引用媒体(raw, username, 引用, 引用指纹)
+                            引用图路径, 引用图类型 = _解析引用媒体(
+                                raw, username, 引用, 引用指纹, trace=trace, msg_id=_msg_id)
                             content = body
                             引用前缀 = f"（{引用}）" if 引用 in ("引用了一张图片", "引用了一个表情包") else (f"（引用：{引用}）" if 引用 else "")
                         else:

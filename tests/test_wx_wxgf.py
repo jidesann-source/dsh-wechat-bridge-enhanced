@@ -650,6 +650,102 @@ def test_t12_secondary_rescue_from_dat_and_wiring_order():
     assert seg.index("_尝试桥接重解wxgf") < seg.index('_取一次("thumb")')
 
 
+def test_wxgf_hard_failures_warn_with_reason_and_parse_mode():
+    """缺 ffmpeg / 超时 / 非零退出 / 无帧 / 异常都必须打带原因+解析模式的 WARN。"""
+    data = _make_wxgf([_pad_chunk(_hevc_stream(1, 64, 48), 64)], 64, 48)
+    calls = []
+    orig_warn = wx_wxgf._wxgf_warn
+    orig_find = wx_wxgf._find_ffmpeg
+    orig_run = wx_wxgf.subprocess.run
+
+    def cap_warn(reason, message, **fields):
+        fields.setdefault("parseMode", wx_wxgf._WXGF_PARSE_MODE.get() or "unknown")
+        calls.append({"reason": reason, "message": message, **fields})
+        return ""
+
+    class _R:
+        def __init__(self, returncode, stderr=b""):
+            self.returncode = returncode
+            self.stderr = stderr
+
+    try:
+        wx_wxgf._wxgf_warn = cap_warn
+
+        # ① 找不到 ffmpeg（_find_ffmpeg 返回 None）
+        wx_wxgf._find_ffmpeg = lambda: None
+        calls.clear()
+        assert wx_wxgf.wxgf_to_image_bytes(data) is None
+        assert any(c["reason"] == "no_ffmpeg" and c.get("parseMode") == "length_chain" for c in calls), calls
+
+        # ② 传入的 ffmpeg 可执行文件不存在
+        def _missing(*_a, **_k):
+            raise FileNotFoundError("ffmpeg missing")
+
+        wx_wxgf.subprocess.run = _missing
+        calls.clear()
+        assert wx_wxgf.wxgf_to_image_bytes(data, ffmpeg_exe="missing-ffmpeg") is None
+        assert any(c["reason"] == "no_ffmpeg" and c.get("parseMode") == "length_chain" for c in calls), calls
+
+        # ③ 子进程超时
+        def _timeout(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 1))
+
+        wx_wxgf.subprocess.run = _timeout
+        calls.clear()
+        assert wx_wxgf.wxgf_to_image_bytes(data, ffmpeg_exe="ffmpeg") is None
+        assert any(c["reason"] == "timeout" and c.get("parseMode") == "length_chain" for c in calls), calls
+
+        # ④ 非零退出
+        wx_wxgf.subprocess.run = lambda cmd, **kw: _R(1, b"boom stderr")
+        calls.clear()
+        assert wx_wxgf.wxgf_to_image_bytes(data, ffmpeg_exe="ffmpeg") is None
+        nonzero = [c for c in calls if c["reason"] == "nonzero_exit"]
+        assert nonzero and nonzero[0].get("parseMode") == "length_chain", calls
+        assert nonzero[0].get("returncode") == 1
+        assert "boom" in str(nonzero[0].get("err") or "")
+
+        # ⑤ 正常退出但无帧
+        wx_wxgf.subprocess.run = lambda cmd, **kw: _R(0, b"")
+        calls.clear()
+        assert wx_wxgf.wxgf_to_image_bytes(data, ffmpeg_exe="ffmpeg") is None
+        assert any(c["reason"] == "no_frames" and c.get("parseMode") == "length_chain" for c in calls), calls
+
+        # ⑥ 子进程调用抛其它异常也不能静默吞掉
+        def _boom(*_a, **_k):
+            raise RuntimeError("spawn boom")
+
+        wx_wxgf.subprocess.run = _boom
+        calls.clear()
+        assert wx_wxgf.wxgf_to_image_bytes(data, ffmpeg_exe="ffmpeg") is None
+        exc_call = [c for c in calls if c["reason"] == "exception"]
+        assert exc_call and exc_call[0].get("parseMode") == "length_chain", calls
+        assert exc_call[0].get("errType") == "RuntimeError"
+
+        # 容器级解析模式也随 WARN 输出（garbage → empty）
+        wx_wxgf.subprocess.run = orig_run
+        calls.clear()
+        assert wx_wxgf.wxgf_to_image_bytes(b"garbage", ffmpeg_exe="ffmpeg") is None
+        assert any(c.get("parseMode") == "empty" for c in calls), calls
+    finally:
+        wx_wxgf._wxgf_warn = orig_warn
+        wx_wxgf._find_ffmpeg = orig_find
+        wx_wxgf.subprocess.run = orig_run
+
+    # WARN 日志 helper 自身调用的 wx_logger 也要真的输出级别 WARN
+    import wx_logger
+    captured = []
+    orig_log_warn = wx_logger.log_warn
+    try:
+        wx_logger.log_warn = lambda mod, msg, **kw: captured.append((mod, msg, kw)) or ""
+        wx_wxgf._wxgf_warn("no_ffmpeg", "WXGF 解码失败：找不到 ffmpeg", pixFmt="rgb24")
+    finally:
+        wx_logger.log_warn = orig_log_warn
+    assert captured
+    mod, msg, kw = captured[0]
+    assert mod == "wxgf" and kw.get("reason") == "no_ffmpeg" and kw.get("parseMode") == "unknown"
+    assert "原因=" in msg and "解析模式=" in msg
+
+
 # ---------------------------------------------------------------------------
 # 编码约束：UTF-8 无 BOM、纯 LF
 # ---------------------------------------------------------------------------

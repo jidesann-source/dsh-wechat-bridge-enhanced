@@ -121,4 +121,8 @@ Write-Host "=== 5g. Node: audit 2026-12-18 regression tests ===" -ForegroundColo
 & $node --test "$root\tests\test_audit_20261218.mjs" "$root\tests\test_audit_20261218_workbench.mjs" | Select-Object -Last 10
 if ($LASTEXITCODE -ne 0) { throw "Node audit 2026-12-18 regression tests failed" }
 
+Write-Host "=== 5h. Node: bridge longevity 2026-12-18 regression tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_bridge_longevity_20261218.mjs" | Select-Object -Last 10
+if ($LASTEXITCODE -ne 0) { throw "Node bridge longevity 2026-12-18 regression tests failed" }
+
 Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green

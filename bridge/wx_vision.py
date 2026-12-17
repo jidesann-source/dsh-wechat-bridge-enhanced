@@ -221,7 +221,8 @@ def _decode_special(src: str, fmt: str, workdir: str):
                       frames=len(out_paths), costMs=_cost)
             else:
                 _vlog("WARN", "wxgf 解码无可用帧", srcFmt=fmt, wxgf=True,
-                      frames=0, err="no_frames", costMs=_cost)
+                      frames=0, err=("timeout" if res.timed_out else "no_frames"),
+                      parseMode=res.parse_mode, costMs=_cost)
             return out_paths
         frames = _ffmpeg_frames(src, workdir)
         _vlog("DEBUG" if frames else "WARN", "特殊格式解码完成" if frames else "特殊格式解码失败",

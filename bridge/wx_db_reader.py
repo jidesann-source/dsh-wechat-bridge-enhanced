@@ -592,6 +592,7 @@ def 查找图消息按svrid(db, chat, svrid):
                     "server_id": _消息行字段(r, "server_id", sid),
                     "shard": _消息行字段(r, "shard", ""),
                     "create_time": _消息行字段(r, "create_time", 0),
+                    "content": _消息行字段(r, "content", ""),
                 }
         except Exception:
             pass
@@ -604,6 +605,7 @@ def 查找图消息按svrid(db, chat, svrid):
                     "server_id": r.get("server_id"),
                     "shard": r.get("shard", ""),
                     "create_time": r.get("create_time", 0),
+                    "content": r.get("content", ""),
                 }
     except Exception:
         pass
@@ -772,6 +774,10 @@ def 反查并落盘引用图(db, downloader, chat, keys, inbound_dir=None):
         local_type = int(row.get("local_type") or 0)
         local_id = int(row.get("local_id") or 0)
     except Exception:
+        return ""
+    if local_type == 49:
+        # AppMsg type=8 表情包原消息：这里不做图片解密，交给入站侧按 type=8 XML
+        # 走 _保存表情包（本地 md5 缓存 / cdnurl 下载），因此不当作「非图片」丢弃或告警。
         return ""
     if local_type != 3:
         log("引用图反查：svrid=%s 原消息类型=%s，非图片，降级纯文本" % (

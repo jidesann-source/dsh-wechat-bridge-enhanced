@@ -623,6 +623,236 @@ def test_inbound_cold_quote_type8_rescued_from_refermsg_emojiinfo():
     assert detail and detail[0]["wxKind"] == "sticker" and detail[0]["isQuote"] is True
 
 
+def test_inbound_cold_quote_type8_md5_only_hits_local_emoticon_cache():
+    """内层只有 md5（无 cdnurl）也要尝试 _保存表情包，从微信本地表情缓存兜底落盘。"""
+    tmp, funcs, capture, fake_db = _setup_inbound(
+        fetch_fn=lambda url, **kw: (None, "不应联网"))
+    acc = os.path.join(tmp, "account")
+    cache_file = os.path.join(
+        acc, "business", "emoticon", "Persist", SAMPLE_A_MD5[:2], SAMPLE_A_MD5)
+    os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+    with open(cache_file, "wb") as f:
+        f.write(_GIF_SMALL)
+    fake_db.account_dir = acc
+    inner = (
+        '<msg><appmsg appid="" sdkver="0"><title /><type>8</type>'
+        '<appattach><attachid>0:0:' + SAMPLE_A_MD5 + '</attachid>'
+        '<emoticonmd5>' + SAMPLE_A_MD5 + '</emoticonmd5>'
+        '</appattach></appmsg></msg>'
+    )
+    cold_quote = (
+        '<msg><appmsg appid="" sdkver="0"><title>只有 md5</title>'
+        '<type>57</type><refermsg><type>49</type><svrid>9876543211</svrid>'
+        '<content>' + html.escape(inner, quote=True) + '</content></refermsg>'
+        '</appmsg></msg>'
+    )
+    msg = {
+        "username": "wxid_test",
+        "type": "文件/链接/卡片",
+        "local_type": 49,
+        "local_id": 12701,
+        "sender_username": "wxid_test",
+        "create_time": time.time(),
+        "content": cold_quote,
+    }
+    funcs["on_message"](msg, listener=None)
+    expected_path = os.path.join(tmp, "stickers", SAMPLE_A_MD5 + ".gif")
+    assert os.path.isfile(expected_path)
+    payload = capture["payloads"][-1]["payload"]
+    assert "（引用了一个表情包）" in payload["text"]
+    assert expected_path in payload["图片"]
+    assert "[表情包#8aa85c22]" in payload["text"]
+
+
+def test_inbound_cold_quote_type8_thumburl_only_downloads():
+    """内层只有 thumburl 也要尝试 _保存表情包 下载（旧逻辑只认 cdnurl）。"""
+    tmp, funcs, capture, _ = _setup_inbound(
+        fetch_fn=lambda url, **kw: (_GIF_SMALL, ""))
+    inner = (
+        '<msg><emoji md5="" '
+        'thumburl="http://wxapp.tc.qq.com/262/20304/stodownload?x=thumb-only" /></msg>'
+    )
+    cold_quote = (
+        '<msg><appmsg appid="" sdkver="0"><title>只有 thumburl</title>'
+        '<type>57</type><refermsg><type>47</type><svrid>9876543212</svrid>'
+        '<content>' + html.escape(inner, quote=True) + '</content></refermsg>'
+        '</appmsg></msg>'
+    )
+    msg = {
+        "username": "wxid_test",
+        "type": "文件/链接/卡片",
+        "local_type": 49,
+        "local_id": 12702,
+        "sender_username": "wxid_test",
+        "create_time": time.time(),
+        "content": cold_quote,
+    }
+    funcs["on_message"](msg, listener=None)
+    payload = capture["payloads"][-1]["payload"]
+    assert "（引用了一个表情包）" in payload["text"]
+    assert payload["图片"], payload
+    assert os.path.isfile(payload["图片"][0])
+
+
+def test_inbound_cold_quote_type8_reverse_lookup_original_message():
+    """冷引用无内层 md5/URL 时，允许用 svrid 反查 type=8 原消息并补捞表情包。"""
+    svrid = "5556667778889990001"
+
+    class _ReverseDB(_FakeDB):
+        def _run_msg_query(self, _chat, builder):
+            return builder(["message_0"])
+
+        def _shard_rows(self, _tables, _where, params=()):
+            if not params or str(params[0]) != svrid:
+                return []
+            return [{
+                "local_id": 13001,
+                "local_type": 49,
+                "server_id": int(svrid),
+                "shard": "s0",
+                "sort_seq": 1,
+                "content": SAMPLE_A_XML,
+            }]
+
+    tmp, funcs, capture, _ = _setup_inbound(
+        fetch_fn=lambda url, **kw: (_GIF_SMALL, ""), db=_ReverseDB())
+    funcs["媒体"]["下载器"] = object()
+    other_md5 = "1111111111111111111111111111111a"
+    cold_quote = (
+        '<msg><appmsg appid="" sdkver="0"><title>反查原消息</title>'
+        '<type>57</type><refermsg><type>47</type>'
+        '<svrid>' + svrid + '</svrid>'
+        '<content>1700000000:0:' + other_md5 + '</content></refermsg>'
+        '</appmsg></msg>'
+    )
+    msg = {
+        "username": "wxid_test",
+        "type": "文件/链接/卡片",
+        "local_type": 49,
+        "local_id": 12703,
+        "sender_username": "wxid_test",
+        "create_time": time.time(),
+        "content": cold_quote,
+    }
+    funcs["on_message"](msg, listener=None)
+    expected_path = os.path.join(tmp, "stickers", SAMPLE_A_MD5 + ".gif")
+    assert os.path.isfile(expected_path)
+    payload = capture["payloads"][-1]["payload"]
+    assert "（引用了一个表情包）" in payload["text"]
+    assert expected_path in payload["图片"]
+    assert "[表情包#8aa85c22]" in payload["text"]
+    # 反查命中后，外层引用键（含 svrid）也登记到缓存，后续引用可直接命中。
+    assert wx_db_reader.找引用图([svrid], chat="wxid_test") == expected_path
+
+
+def test_inbound_cold_quote_type8_miss_warns_with_trace_and_msgid():
+    """冷引用彻底未命中：必须落带 trace / msgId 的 WARN，而非静默返回空图片。"""
+    tmp, funcs, capture, _ = _setup_inbound(
+        fetch_fn=lambda url, **kw: (None, "测试未启用网络"))
+    funcs["媒体"]["下载器"] = object()
+    warned = []
+    orig_warn = wx_inbound.log_warn
+
+    def _cap_warn(mod, msg, **kw):
+        warned.append((mod, msg, kw))
+        return ""
+
+    wx_inbound.log_warn = _cap_warn
+    try:
+        missing_md5 = "22222222222222222222222222222222"
+        inner = '<msg><emoji md5="' + missing_md5 + '" /></msg>'
+        cold_quote = (
+            '<msg><appmsg appid="" sdkver="0"><title>彻底冷引用</title>'
+            '<type>57</type><refermsg><type>47</type><svrid>9876543213</svrid>'
+            '<content>' + html.escape(inner, quote=True) + '</content></refermsg>'
+            '</appmsg></msg>'
+        )
+        msg = {
+            "username": "wxid_test",
+            "type": "文件/链接/卡片",
+            "local_type": 49,
+            "local_id": 12704,
+            "sender_username": "wxid_test",
+            "create_time": time.time(),
+            "content": cold_quote,
+        }
+        funcs["on_message"](msg, listener=None)
+    finally:
+        wx_inbound.log_warn = orig_warn
+    misses = [x for x in warned if x[2].get("event") == "inbound.quote.miss"]
+    assert misses, "冷引用彻底未命中应有 WARN"
+    _mod, _msg, kw = misses[-1]
+    assert kw.get("trace"), "WARN 必须带 trace"
+    assert kw.get("msgId") == "12704", "WARN 必须带 msgId"
+    assert kw.get("chat") == "wxid_test"
+    assert kw.get("quote") == "引用了一个表情包"
+    assert kw.get("hasMd5") is True
+    assert kw.get("hasUrl") is False
+
+
+def test_inbound_wxgf_hard_failure_triggers_rescue_then_thumb_fallback():
+    """WXGF 硬失败落原始 .wxgf 时：先桥接重解兜底，重解不行再换缩略图档。"""
+    import io
+    from PIL import Image, ImageDraw
+
+    buf = io.BytesIO()
+    im = Image.new("RGB", (32, 24), (240, 240, 240))
+    ImageDraw.Draw(im).rectangle((2, 2, 22, 18), fill=(20, 120, 220))
+    im.save(buf, format="JPEG", quality=90)
+    jpeg = buf.getvalue()
+    raw_wxgf = b"wxgf" + b"\x00" * 64
+
+    class _HardFailDL:
+        def __init__(self, root):
+            self.root = root
+            self.calls = []
+
+        def download_image(self, username, local_id, save_dir=None, tier="best", shard=None):
+            self.calls.append(tier)
+            if tier == "thumb":
+                p = os.path.join(save_dir, "%s_%s_thumb.jpg" % (username, local_id))
+                with open(p, "wb") as f:
+                    f.write(jpeg)
+                return p
+            p = os.path.join(save_dir, "%s_%s.wxgf" % (username, local_id))
+            with open(p, "wb") as f:
+                f.write(raw_wxgf)
+            return p
+
+    def _msg(local_id):
+        return {
+            "username": "wxid_test",
+            "sender_username": "wxid_test",
+            "local_id": local_id,
+            "shard": "",
+            "create_time": time.time(),
+            "content": "<msg/>",
+        }
+
+    # ① 重解成功：不应再取缩略图
+    tmp, funcs, capture, _ = _setup_inbound()
+    dl = _HardFailDL(tmp)
+    funcs["媒体"]["下载器"] = dl
+    rescued = os.path.join(tmp, "wxid_test_10701_rescued.jpg")
+    with open(rescued, "wb") as f:
+        f.write(jpeg)
+    with mock.patch.object(wx_inbound, "_尝试桥接重解wxgf", lambda *a, **k: rescued):
+        p = funcs["_保存图片"](_msg(10701), "wxid_test", wait_retry=False)
+    assert p == rescued
+    assert dl.calls == ["best"]
+
+    # ② 重解失败：换缩略图档
+    tmp2, funcs2, capture2, _ = _setup_inbound()
+    dl2 = _HardFailDL(tmp2)
+    funcs2["媒体"]["下载器"] = dl2
+    with mock.patch.object(wx_inbound, "_尝试桥接重解wxgf", lambda *a, **k: None):
+        p2 = funcs2["_保存图片"](_msg(10702), "wxid_test", wait_retry=False)
+    assert p2 and p2.endswith("_thumb.jpg")
+    assert os.path.isfile(p2)
+    assert dl2.calls == ["best", "thumb"]
+    assert any("缩略图档" in line for line in capture2["logs"])
+
+
 def _main():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
