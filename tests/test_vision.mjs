@@ -26,6 +26,7 @@ const {
   计算图片视觉指纹, 批量计算图片视觉指纹,
   readJpegDimensions, flushVisionCacheSync, _resetVisionCacheForTest,
 } = await import('../lib/vision.js')
+const { callHostLlmVision } = await import('../lib/host_llm.js')
 
 const 夹具 = mkdtempSync(join(tmpdir(), 'dsh-vision-fixture-'))
 const 输出 = join(夹具, 'out')
@@ -467,6 +468,317 @@ test('描述图片明细们：逐图按 wxKind 分流并剥离类别标签，旧
   assert.equal(legacyD[0].ok, true)
   assert.equal(legacyD[0].category, 'photo')
   assert.equal(legacyD[0].desc, '重新识图结果')
+})
+
+test('描述图片明细们：同批多张普通图片合并为一次宿主视觉请求，并分别写入单图 image 缓存', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p1 = join(夹具, 'a.webp')
+  const p2 = join(夹具, 'big.png')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+
+  const calls = []
+  const hostVision = async (params) => {
+    calls.push(params)
+    if (!Array.isArray(params.images) || params.images.length !== 2) {
+      throw new Error('普通图片应合并成一次两张的请求')
+    }
+    return {
+      ok: true,
+      描述: '第1张：[图类:截图] 聊天窗口里的报错提示；第2张：[图类:照片] 一张海边日落照片',
+    }
+  }
+  const cfg = { 看图: true, 反重力看图: false, 视觉走宿主账号: true }
+  const out = await 描述图片明细们([
+    { path: p1, wxKind: 'image' },
+    { path: p2, wxKind: 'image' },
+  ], cfg, () => {}, { hostVision })
+
+  assert.equal(calls.length, 1, '两张普通图只应发一次视觉请求')
+  assert.equal(calls[0].images.length, 2)
+  assert.ok(calls[0].images.every((x) => x.dataBuf && x.dataBuf.length > 0 && x.mime === 'image/jpeg'))
+  assert.match(calls[0].prompt, /第1张/)
+  assert.match(calls[0].prompt, /第2张/)
+  assert.match(calls[0].prompt, /\[图类:/)
+  assert.deepEqual(out.map((x) => x.path), [p1, p2])
+  assert.equal(out[0].ok, true)
+  assert.equal(out[0].desc, '聊天窗口里的报错提示')
+  assert.equal(out[0].category, 'screenshot')
+  assert.equal(out[0].engine, 'host')
+  assert.equal(out[1].ok, true)
+  assert.equal(out[1].desc, '一张海边日落照片')
+  assert.equal(out[1].category, 'photo')
+  assert.equal(out[1].engine, 'host')
+
+  flushVisionCacheSync()
+  const disk = JSON.parse(readFileSync(cacheFile, 'utf8'))
+  const h1 = createHash('sha256').update(readFileSync(p1)).digest('hex')
+  const h2 = createHash('sha256').update(readFileSync(p2)).digest('hex')
+  assert.equal(disk[`${h1}|image`].描述, '[图类:截图] 聊天窗口里的报错提示')
+  assert.equal(disk[`${h1}|image`].图类, 'screenshot')
+  assert.equal(disk[`${h1}|image`].场景, 'image')
+  assert.equal(disk[`${h2}|image`].描述, '[图类:照片] 一张海边日落照片')
+  assert.equal(disk[`${h2}|image`].图类, 'photo')
+  assert.equal(disk[`${h2}|image`].场景, 'image')
+
+  // 缓存键语义不变：批识写入的单图缓存，随后单独看图详情可直接命中且不再请求通道
+  let againCalls = 0
+  const again = await 看图详情(p1, '图片', cfg, {
+    hostVision: async () => {
+      againCalls += 1
+      return { ok: true, 描述: '不应再调用' }
+    },
+  })
+  assert.equal(again.缓存, true)
+  assert.equal(again.描述, '[图类:截图] 聊天窗口里的报错提示')
+  assert.equal(againCalls, 0)
+  _resetVisionCacheForTest()
+})
+
+test('描述图片明细们：缓存命中与未命中混排时只批识未命中普通图且严格保序', { skip: !有Python }, async () => {
+  makeFixtures()
+  const pCached = join(夹具, 'a.webp')
+  const pNew1 = join(夹具, 'big.png')
+  const pNew2 = join(夹具, 'story.gif')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  const hCached = createHash('sha256').update(readFileSync(pCached)).digest('hex')
+  const oldTime = Date.now() - 5000
+  writeFileSync(cacheFile, JSON.stringify({
+    [`${hCached}|image`]: {
+      版本: 3, 场景: 'image', 图类: 'photo', 描述: '[图类:照片] 早先缓存好的照片',
+      时间: oldTime, 类型: '图片', 引擎: 'host',
+    },
+  }), 'utf8')
+  _resetVisionCacheForTest()
+
+  const calls = []
+  const hostVision = async (params) => {
+    calls.push(params)
+    if (!Array.isArray(params.images) || params.images.length !== 2) {
+      throw new Error('只应把两张未命中缓存普通图合并成一次请求')
+    }
+    return {
+      ok: true,
+      描述: '第1张：[图类:截图] 新看的聊天截图；第2张：[图类:插画] 新看的插画',
+    }
+  }
+  const cfg = { 看图: true, 反重力看图: false, 视觉走宿主账号: true }
+  const out = await 描述图片明细们([
+    { path: pCached, wxKind: 'image' },
+    { path: pNew1, wxKind: 'image' },
+    { path: pNew2, wxKind: 'image' },
+  ], cfg, () => {}, { hostVision })
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].images.length, 2, '已命中缓存的普通图不应再进批识请求')
+  assert.deepEqual(out.map((x) => x.path), [pCached, pNew1, pNew2])
+  assert.equal(out[0].ok, true)
+  assert.equal(out[0].desc, '早先缓存好的照片')
+  assert.equal(out[0].category, 'photo')
+  assert.equal(out[1].desc, '新看的聊天截图')
+  assert.equal(out[1].category, 'screenshot')
+  assert.equal(out[2].desc, '新看的插画')
+  assert.equal(out[2].category, 'illustration')
+
+  flushVisionCacheSync()
+  const disk = JSON.parse(readFileSync(cacheFile, 'utf8'))
+  assert.equal(disk[`${hCached}|image`].描述, '[图类:照片] 早先缓存好的照片')
+  assert.equal(disk[`${hCached}|image`].时间, oldTime, '缓存命中项不应被重写')
+  const hNew1 = createHash('sha256').update(readFileSync(pNew1)).digest('hex')
+  const hNew2 = createHash('sha256').update(readFileSync(pNew2)).digest('hex')
+  assert.equal(disk[`${hNew1}|image`].描述, '[图类:截图] 新看的聊天截图')
+  assert.equal(disk[`${hNew2}|image`].描述, '[图类:插画] 新看的插画')
+  _resetVisionCacheForTest()
+})
+
+test('描述图片明细们：普通图片批识不混入贴纸，贴纸仍走独立表情包请求与 sticker 缓存', { skip: !有Python }, async () => {
+  makeFixtures()
+  const pImg1 = join(夹具, 'a.webp')
+  const pSticker = join(夹具, 'fade.gif')
+  const pImg2 = join(夹具, 'big.png')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+
+  const calls = []
+  const hostVision = async (params) => {
+    calls.push(params)
+    if (Array.isArray(params.images) && params.images.length > 1) {
+      return { ok: true, 描述: '第1张：[图类:截图] 普通图一；第2张：[图类:插画] 普通图二' }
+    }
+    assert.match(params.prompt, /表情包/)
+    return { ok: true, 描述: '红色方块表情包' }
+  }
+  const cfg = { 看图: true, 反重力看图: false, 视觉走宿主账号: true }
+  const out = await 描述图片明细们([
+    { path: pImg1, wxKind: 'image' },
+    { path: pSticker, wxKind: 'sticker' },
+    { path: pImg2, wxKind: 'image' },
+  ], cfg, () => {}, { hostVision })
+
+  assert.equal(calls.length, 2, '两张普通图一次批识 + 贴纸一次独立请求')
+  const batchCall = calls.find((c) => Array.isArray(c.images))
+  const stickerCall = calls.find((c) => !Array.isArray(c.images))
+  assert.ok(batchCall && stickerCall)
+  assert.equal(batchCall.images.length, 2, '批识请求里只能包含两张普通图，不能混入贴纸')
+  assert.doesNotMatch(batchCall.prompt, /这是微信聊天里对方发来的表情包/)
+  assert.match(stickerCall.prompt, /这是微信聊天里对方发来的表情包/)
+  assert.deepEqual(out.map((x) => x.wxKind), ['image', 'sticker', 'image'])
+  assert.equal(out[0].desc, '普通图一')
+  assert.equal(out[0].category, 'screenshot')
+  assert.equal(out[1].desc, '红色方块表情包')
+  assert.equal(out[1].category, 'other')
+  assert.equal(out[2].desc, '普通图二')
+  assert.equal(out[2].category, 'illustration')
+
+  flushVisionCacheSync()
+  const disk = JSON.parse(readFileSync(cacheFile, 'utf8'))
+  const hImg1 = createHash('sha256').update(readFileSync(pImg1)).digest('hex')
+  const hSticker = createHash('sha256').update(readFileSync(pSticker)).digest('hex')
+  const hImg2 = createHash('sha256').update(readFileSync(pImg2)).digest('hex')
+  assert.equal(disk[`${hImg1}|image`].场景, 'image')
+  assert.equal(disk[`${hImg2}|image`].场景, 'image')
+  assert.equal(disk[`${hSticker}|sticker`].场景, 'sticker')
+  assert.equal(disk[`${hSticker}|sticker`].描述, '红色方块表情包')
+  assert.equal(disk[`${hSticker}|image`], undefined)
+  _resetVisionCacheForTest()
+})
+
+test('描述图片明细们：批识解析失败时安全回退逐图并分别写单图缓存', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p1 = join(夹具, 'a.webp')
+  const p2 = join(夹具, 'big.png')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+
+  const batchText = '[图类:截图] 这是一段没有分张编号的错误合并输出'
+  let batchCalls = 0
+  let singleCalls = 0
+  const hostVision = async (params) => {
+    if (Array.isArray(params.images)) {
+      batchCalls += 1
+      return { ok: true, 描述: batchText }
+    }
+    singleCalls += 1
+    return { ok: true, 描述: '[图类:照片] 逐图回退得到的描述' }
+  }
+  const cfg = { 看图: true, 反重力看图: false, 视觉走宿主账号: true }
+  const out = await 描述图片明细们([
+    { path: p1, wxKind: 'image' },
+    { path: p2, wxKind: 'image' },
+  ], cfg, () => {}, { hostVision })
+
+  assert.equal(batchCalls, 1)
+  assert.equal(singleCalls, 2, '批识解析失败后应逐图重看两张')
+  assert.equal(out.length, 2)
+  for (const item of out) {
+    assert.equal(item.ok, true)
+    assert.equal(item.desc, '逐图回退得到的描述')
+    assert.equal(item.category, 'photo')
+    assert.equal(item.engine, 'host')
+  }
+  flushVisionCacheSync()
+  const disk = JSON.parse(readFileSync(cacheFile, 'utf8'))
+  for (const p of [p1, p2]) {
+    const h = createHash('sha256').update(readFileSync(p)).digest('hex')
+    assert.equal(disk[`${h}|image`].描述, '[图类:照片] 逐图回退得到的描述')
+    assert.notEqual(disk[`${h}|image`].描述, batchText)
+  }
+  _resetVisionCacheForTest()
+})
+
+test('描述图片明细们：单张普通图片不触发批识，保持原有单图提示与 image 缓存语义', { skip: !有Python }, async () => {
+  makeFixtures()
+  const p = join(夹具, 'a.webp')
+  const cacheFile = join(临时家, 'wechat-vision-cache.json')
+  writeFileSync(cacheFile, '{}', 'utf8')
+  _resetVisionCacheForTest()
+
+  const calls = []
+  const hostVision = async (params) => {
+    calls.push(params)
+    return { ok: true, 描述: '[图类:截图] 单图截图描述' }
+  }
+  const cfg = { 看图: true, 反重力看图: false, 视觉走宿主账号: true }
+  const out = await 描述图片明细们([{ path: p, wxKind: 'image' }], cfg, () => {}, { hostVision })
+
+  assert.equal(calls.length, 1)
+  assert.equal(Array.isArray(calls[0].images), false)
+  assert.match(calls[0].prompt, /这是微信聊天里对方发来的图片/)
+  assert.doesNotMatch(calls[0].prompt, /第1张/)
+  assert.equal(out.length, 1)
+  assert.equal(out[0].ok, true)
+  assert.equal(out[0].desc, '单图截图描述')
+  assert.equal(out[0].category, 'screenshot')
+  flushVisionCacheSync()
+  const h = createHash('sha256').update(readFileSync(p)).digest('hex')
+  const disk = JSON.parse(readFileSync(cacheFile, 'utf8'))
+  assert.equal(disk[`${h}|image`].描述, '[图类:截图] 单图截图描述')
+  _resetVisionCacheForTest()
+})
+
+test('host_llm.js：callHostLlmVision 多图批识只发一次请求、携带全部图片附件且放宽描述截断', async () => {
+  const saved = []
+  const streams = []
+  const fakeCtx = {
+    agentDefaultModel: {
+      currentSelection: () => ({ provider: 'deepseek-account-platform', model: 'deepseek-reasoner' }),
+    },
+    get(name) {
+      if (name === 'llm') {
+        return {
+          listProviders: () => [{ id: 'deepseek-account-platform', name: 'DeepSeek 账号' }],
+          listModels: async () => [
+            { id: 'deepseek-reasoner', name: 'Reasoner', inputModalities: ['text'] },
+            { id: 'deepseek-flash', name: 'Flash', inputModalities: ['text', 'image'] },
+          ],
+          resolveModelInfo: async (_p, m) => ({
+            inputModalities: m === 'deepseek-flash' ? ['text', 'image'] : ['text'],
+          }),
+          resolveCallConfig: async (cfg) => ({ ...cfg, resolved: true }),
+          prepareCall: async (base) => ({
+            stream: async function* (params) {
+              streams.push({ base, params })
+              yield { type: 'text-delta', text: reply }
+              yield { type: 'finish', reason: { kind: 'stop' } }
+            },
+          }),
+        }
+      }
+      if (name === 'attachments') {
+        return {
+          saveImage: async (img) => {
+            saved.push(img)
+            return { attachmentId: `att-${saved.length}`, mediaType: img.mediaType }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const reply = `第1张：[图类:截图] ${'甲'.repeat(120)}；第2张：[图类:照片] ${'乙'.repeat(120)}`
+  const r = await callHostLlmVision(fakeCtx, {}, {
+    images: [
+      { dataBuf: Buffer.from([0xff, 0xd8, 0xff, 1]), mime: 'image/jpeg', fileName: 'a.jpg' },
+      { dataBuf: Buffer.from([0xff, 0xd8, 0xff, 2, 3]), mime: 'image/jpeg', fileName: 'b.jpg' },
+    ],
+    prompt: '按第N张逐张描述',
+  })
+  assert.equal(r.ok, true, JSON.stringify(r))
+  assert.equal(saved.length, 2)
+  assert.equal(saved[0].name, 'a.jpg')
+  assert.equal(saved[1].name, 'b.jpg')
+  assert.equal(saved[0].mediaType, 'image/jpeg')
+  assert.equal(streams.length, 1, '多图应只发一次模型请求')
+  const content = streams[0].params.messages[0].content
+  assert.equal(content[0].type, 'text')
+  assert.equal(content[0].text, '按第N张逐张描述')
+  assert.equal(content.filter((x) => x.type === 'image').length, 2)
+  assert.ok(streams[0].base.maxTokens >= 1200)
+  assert.equal(r.描述, reply)
+  assert.ok(r.描述.length > 180, '多图批识结果不应被单图 180 字截断')
 })
 
 test('看图详情：同 SHA256 先 sticker 后 image 不跨场景污染，image 独立持久化图类', { skip: !有Python }, async () => {
