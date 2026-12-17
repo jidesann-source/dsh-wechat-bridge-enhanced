@@ -372,19 +372,30 @@ def emit(
     return line
 
 
+def _drop_reserved_fields(fields: dict, *reserved: str) -> dict:
+    """去掉与 emit 具名参数冲突的 field，避免 **fields 造成重复关键字 TypeError。"""
+    for key in reserved:
+        fields.pop(key, None)
+    return fields
+
+
 def log_debug(mod: str, msg: str, *, trace: str = "", event: str = "", **fields) -> str:
+    fields = _drop_reserved_fields(fields, "level", "mod", "trace", "event")
     return emit(msg, level="DEBUG", mod=mod, trace=trace, event=event, **fields)
 
 
 def log_info(mod: str, msg: str, *, trace: str = "", event: str = "", **fields) -> str:
+    fields = _drop_reserved_fields(fields, "level", "mod", "trace", "event")
     return emit(msg, level="INFO", mod=mod, trace=trace, event=event, **fields)
 
 
 def log_warn(mod: str, msg: str, *, trace: str = "", event: str = "", exc: BaseException | bool = False, **fields) -> str:
+    fields = _drop_reserved_fields(fields, "level", "mod", "trace", "event", "exc")
     return emit(msg, level="WARN", mod=mod, trace=trace, event=event, exc=exc, **fields)
 
 
 def log_error(mod: str, msg: str, *, trace: str = "", event: str = "", exc: BaseException | bool = True, **fields) -> str:
+    fields = _drop_reserved_fields(fields, "level", "mod", "trace", "event", "exc")
     return emit(msg, level="ERROR", mod=mod, trace=trace, event=event, exc=exc, **fields)
 
 

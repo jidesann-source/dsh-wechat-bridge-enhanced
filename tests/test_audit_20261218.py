@@ -382,6 +382,63 @@ def test_aud10_python_logger_paths_dynamic_and_debug_expire_notice_once():
         wx_logger.apply_log_policy(level="INFO", debug_until_ms=0, events_enabled=False)
 
 
+def test_log_level_policy_command_uses_configured_level():
+    import wx_db_reader
+
+    seen = []
+
+    def fake_apply(level=None, debug_until_ms=None, events_enabled=None):
+        seen.append((level, debug_until_ms, events_enabled))
+        return {
+            "configuredLevel": "INFO",
+            "effectiveLevel": "INFO",
+            "debugUntilMs": 0,
+            "eventsEnabled": False,
+        }
+
+    out = io.StringIO()
+    with _Patched(wx_db_reader.wx_config, "apply_log_policy", fake_apply):
+        with contextlib.redirect_stdout(out):
+            pol = wx_db_reader._执行宿主日志策略指令({
+                "level": "INFO",
+                "debugUntilMs": 0,
+                "eventsEnabled": False,
+            })
+    text = out.getvalue()
+    assert seen == [("INFO", 0, False)], seen
+    assert pol["configuredLevel"] == "INFO"
+    assert "[INFO] [cfg]" in text
+    assert "configuredLevel=INFO" in text
+    assert "level=INFO |" not in text, "日志字段不应再以 level= 冲突，而是 configuredLevel="
+
+
+def test_log_wrappers_tolerate_level_field_conflict():
+    import wx_logger
+
+    wx_logger.reset_loggers()
+    wx_logger.apply_log_policy(level="DEBUG", debug_until_ms=0, events_enabled=False)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            wx_logger.log_debug("cfg", "m-debug", level="ERROR", configuredLevel="DEBUG", keepMe="ok")
+            wx_logger.log_info("cfg", "m-info", level="ERROR", configuredLevel="INFO", keepMe="ok")
+            wx_logger.log_warn("cfg", "m-warn", level="ERROR", configuredLevel="WARN", exc=False, keepMe="ok")
+            wx_logger.log_error("cfg", "m-error", level="INFO", configuredLevel="ERROR", exc=False, keepMe="ok")
+        text = out.getvalue()
+        assert "[DEBUG] [cfg] m-debug" in text
+        assert "[INFO] [cfg] m-info" in text
+        assert "[WARN] [cfg] m-warn" in text
+        assert "[ERROR] [cfg] m-error" in text
+        assert "configuredLevel=DEBUG" in text
+        assert "configuredLevel=INFO" in text
+        assert "configuredLevel=WARN" in text
+        assert "configuredLevel=ERROR" in text
+        assert "keepMe=ok" in text
+        assert "| level=" not in text
+    finally:
+        wx_logger.apply_log_policy(level="INFO", debug_until_ms=0, events_enabled=False)
+
+
 def _main():
     fails = 0
     passed = 0

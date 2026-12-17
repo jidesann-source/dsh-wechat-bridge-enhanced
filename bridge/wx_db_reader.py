@@ -1022,6 +1022,23 @@ def _提取引用文档(raw):
     return {"card": ref_card, "svrid": svrid}
 
 
+def _执行宿主日志策略指令(payload):
+    """执行宿主心跳下发的 set_log_level 指令并记录生效策略。"""
+    _cmd_payload = payload if isinstance(payload, dict) else {}
+    _pol = wx_config.apply_log_policy(
+        level=_cmd_payload.get("level"),
+        debug_until_ms=_cmd_payload.get("debugUntilMs",
+                                       _cmd_payload.get("debug_until_ms")),
+        events_enabled=_cmd_payload.get("eventsEnabled",
+                                        _cmd_payload.get("events_enabled")),
+    )
+    log_info("cfg", "已执行宿主指令：更新日志级别策略", event="log.policy",
+             configuredLevel=_pol.get("configuredLevel"),
+             effectiveLevel=_pol.get("effectiveLevel"),
+             debugUntilMs=_pol.get("debugUntilMs"))
+    return _pol
+
+
 def install_db_reader(ctx):
     _cache_lock = threading.RLock()
     name_cache = {}
@@ -1954,17 +1971,7 @@ def install_db_reader(ctx):
                     _cmd_payload = _cmd.get("payload") if isinstance(_cmd.get("payload"), dict) else {}
                     if _act == "set_log_level":
                         try:
-                            _pol = wx_config.apply_log_policy(
-                                level=_cmd_payload.get("level"),
-                                debug_until_ms=_cmd_payload.get("debugUntilMs",
-                                                               _cmd_payload.get("debug_until_ms")),
-                                events_enabled=_cmd_payload.get("eventsEnabled",
-                                                                _cmd_payload.get("events_enabled")),
-                            )
-                            log_info("cfg", "已执行宿主指令：更新日志级别策略", event="log.policy",
-                                     level=_pol.get("configuredLevel"),
-                                     effectiveLevel=_pol.get("effectiveLevel"),
-                                     debugUntilMs=_pol.get("debugUntilMs"))
+                            _执行宿主日志策略指令(_cmd_payload)
                         except Exception as _le:
                             log_warn("cfg", "执行 set_log_level 指令失败", event="log.policy",
                                      errType=type(_le).__name__, err=str(_le)[:160])

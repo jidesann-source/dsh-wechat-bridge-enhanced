@@ -47,6 +47,10 @@ const { 路由前缀, 默认配置 } = await import('../lib/host/constants.js')
 const { normalizeConfig } = await import('../lib/logic/config.js')
 const { SAFE_CONFIG_KEYS, appendRotatingLog } = await import('../lib/host_ops.js')
 const { createHostLogger, createDiagnosticRedactor, buildDiagnosticBundle } = await import('../lib/host_logger.js')
+const { createHostRuntime } = await import('../lib/host/runtime.js')
+const { createOutboxQueue } = await import('../lib/host/outbox_queue.js')
+const { registerWxSay } = await import('../lib/host/tools/wx_say.js')
+const { registerWxMemeSticker } = await import('../lib/host/tools/wx_meme_sticker.js')
 
 const 全部上下文 = []
 after(() => {
@@ -414,4 +418,241 @@ test('AUD-10b：appendRotatingLog 连续写入仍按 2 秒 statAt 校准，目�
   } finally {
     fs.rmSync(healParent, { recursive: true, force: true })
   }
+})
+
+test('LOG-DEBUG-0：runtimeOverride 未设置时沿用磁盘值，显式 debugMinutes:0 覆盖并持久化写 0', async () => {
+  const dir = fs.mkdtempSync(path.join(临时家, 'logger-zero-'))
+  const cfg = { 日志级别: 'WARN', 调试模式截止: Date.now() + 60_000, 日志结构化事件: false }
+  const logger = createHostLogger({
+    logDir: dir,
+    hostLogFile: path.join(dir, 'host.log'),
+    bridgeLogFile: path.join(dir, 'bridge.log'),
+    hostEventsFile: '',
+    bridgeEventsFile: '',
+    getConfig: () => cfg,
+  })
+  try {
+    assert.equal(logger.getSummary().effectiveLevel, 'DEBUG', '未设置运行期覆盖时应沿用磁盘旧调试截止')
+    const s0 = logger.setLevelPolicy({ debugMinutes: 0 })
+    assert.equal(s0.debugUntilMs, 0)
+    assert.equal(s0.effectiveLevel, 'WARN', '显式 0 必须压过磁盘里仍为未来的旧值')
+    assert.equal(logger.getSummary().effectiveLevel, 'WARN')
+    assert.equal(logger.debug('host', '关闭后应被挡'), null)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+
+  const c = makeCtx('http://127.0.0.1:18080')
+  全部上下文.push(c)
+  const cfgPath = path.join(临时家, 'wechat-bridge-config.json')
+  const 原配置文本 = fs.readFileSync(cfgPath, 'utf8')
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      总开关: false,
+      令牌: 测试令牌,
+      主人: ['wxid_owner_audit'],
+      日志级别: 'INFO',
+      调试模式截止: Date.now() + 600_000,
+      日志结构化事件: false,
+    }, null, 2), 'utf8')
+    apply(c.ctx)
+    const res = await 调(c, '/logs/level', { method: 'POST', headers: 授权头, body: { debugMinutes: 0 } })
+    assert.equal(res.statusCode, 200, JSON.stringify(res.json))
+    assert.equal(res.json.ok, true)
+    assert.equal(res.json.saved, true)
+    assert.equal(Number(res.json.日志摘要.debugUntilMs), 0)
+    assert.notEqual(res.json.日志摘要.effectiveLevel, 'DEBUG')
+    const saved = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+    assert.equal(Number(saved.调试模式截止), 0, '/logs/level 关闭调试时必须直接把持久化截止写成 0')
+  } finally {
+    fs.writeFileSync(cfgPath, 原配置文本, 'utf8')
+    c.dispose()
+  }
+})
+
+test('DIAG-REDACT：@chatroom 后接下划线等文件名后缀时也必须脱敏群号', () => {
+  const redact = createDiagnosticRedactor({}, { maskChatText: false })
+  const filename = redact('C:\\tmp\\43019262253@chatroom_13324.jpg')
+  assert.equal(filename.includes('43019262253@chatroom'), false, filename)
+  assert.match(filename, /room_\*\*\*[0-9a-f]{4}_13324\.jpg/)
+
+  const plain = redact('群 43019262253@chatroom 消息')
+  assert.equal(plain.includes('43019262253@chatroom'), false, plain)
+  assert.match(plain, /room_\*\*\*[0-9a-f]{4}/)
+
+  // 负前瞻仍要求 @chatroom 后不是字母数字（_ 允许，字母数字仍是别的标识，不误伤）。
+  assert.equal(redact('43019262253@chatroomabc'), '43019262253@chatroomabc')
+})
+
+function 建工具环境() {
+  const specs = new Map()
+  const 压入 = []
+  const rt = {
+    活跃Trace表: new Map(),
+    轮来源: new Map(),
+    回给表: new Map(),
+    回批表: new Map(),
+    外人轮: new Set(),
+    本轮出站组: new Map(),
+    本轮只图: new Set(),
+    本轮已发图: new Set(),
+    本轮续聊: new Set(),
+    工具已发: new Set(),
+    测试轮: new Set(),
+    当前说话人: new Map(),
+    聊天码: new Map(),
+    读配置: () => ({
+      试运行: false,
+      单轮最多发条数: 0,
+      屏蔽规则: [],
+      屏蔽系统号: false,
+      静态梗图可偷: true,
+      主人: [],
+      主人显示名: '',
+      绑定: [],
+      默认会话: '',
+    }),
+    解析当前或唯一绑定聊: () => '测试私聊',
+    剥离并消费出站暗记: (text) => ({
+      text: String(text == null ? '' : text),
+      hasDirectives: false,
+      repliedOnly: false,
+      nicknameDirectives: [],
+      nicknameResults: [],
+    }),
+    摘沉默: (text) => ({ silent: false, text: String(text == null ? '' : text) }),
+    取会话表情表: () => [],
+    取最近表情避重: () => [],
+    取聊天记忆桶: () => '',
+    摘表情标记: (text) => ({
+      文本: String(text == null ? '' : text),
+      图: [],
+      命中: [],
+      命中路径: [],
+      丢弃: [],
+    }),
+    摘贴纸引用: (text) => {
+      const raw = String(text == null ? '' : text)
+      const has = /\[表情包#[0-9a-fA-F]{8}\]/.test(raw)
+      return {
+        文本: has ? raw.replace(/\[表情包#[0-9a-fA-F]{8}\]/g, '') : raw,
+        图: has ? ['/tmp/fake-sticker.gif'] : [],
+      }
+    },
+    取贴纸引用: () => ({
+      path: '/tmp/fake-sticker.gif',
+      md5: '0123456789abcdef0123456789abcdef',
+      caption: '',
+      sender: '',
+    }),
+    安全贴纸路径: (p) => p,
+    新id: (() => { let n = 0; return () => `audit_tool_${++n}` })(),
+    拆出站段: (text) => [String(text == null ? '' : text)],
+    猜群聊: () => false,
+    压队列: (item) => { 压入.push(item); return [item] },
+    记录反杀命中: () => {},
+    记最近已发表情: () => {},
+    记表情回复结果: () => {},
+    记账: () => {},
+    取会话人设信息: () => ({ persona: null }),
+    应用AI外号暗记: () => [],
+    格式化外号执行注: () => '',
+    执行偷表情: async () => ({ ok: false, 说: 'mock' }),
+    聊天到会话: () => '',
+    推反馈: () => {},
+    是主人: () => true,
+  }
+  const env = {
+    rt,
+    参数表: (o) => o,
+    输出: {},
+    注册托管工具: (spec) => { specs.set(spec.name, spec); return () => {} },
+    解析聊天外号: (_cfg, chat) => ({ ok: true, chat }),
+  }
+  registerWxSay(env)
+  registerWxMemeSticker(env)
+  return { rt, specs, 压入 }
+}
+
+test('TOOL-TRACE：wx_say / wx_meme / wx_sticker 入队从活跃Trace表按会话键继承 trace 三件套', async () => {
+  const { rt, specs, 压入 } = 建工具环境()
+  for (const name of ['wx_say', 'wx_meme', 'wx_sticker']) {
+    assert.ok(specs.get(name), `工具未注册: ${name}`)
+  }
+  const 键 = 'audit-trace-session'
+  const 活跃 = {
+    traceId: 'tr_tool_audit0001',
+    msgId: 'msg_tool_audit1',
+    receivedAtMs: 1700000000123,
+    chat: '测试私聊',
+    chatId: '12345@chatroom',
+    startedAtMs: Date.now(),
+  }
+  rt.活跃Trace表.set(键, 活跃)
+  rt.轮来源.set(键, 'wechat')
+  rt.回给表.set(键, '测试私聊')
+  const 执行 = { agent: { session: { id: `session-${键}` } } }
+  const cases = [
+    ['wx_say', { text: '工具 trace 测试' }],
+    ['wx_meme', { meme: '[表情包#abcdef12]' }],
+    ['wx_sticker', { action: 'send', handle: 'abcdef12' }],
+  ]
+  for (const [name, args] of cases) {
+    压入.length = 0
+    const result = await specs.get(name).execute(args, 执行)
+    assert.equal(result && result.ok, true, `${name}: ${JSON.stringify(result)}`)
+    assert.equal(压入.length, 1, `${name} 应压入 1 条`)
+    assert.equal(压入[0].traceId, 活跃.traceId, `${name} traceId`)
+    assert.equal(压入[0].msgId, 活跃.msgId, `${name} msgId`)
+    assert.equal(压入[0].receivedAtMs, 活跃.receivedAtMs, `${name} receivedAtMs`)
+  }
+})
+
+test('OUTBOX-TRACE：压队列未显式带 trace 时从活跃Trace表兜底并按会话键/聊天匹配', () => {
+  const rt = createHostRuntime({ logger: { info() {}, warn() {}, error() {} } })
+  const file = path.join(临时家, 'audit-outbox-trace-fallback.json')
+  fs.writeFileSync(file, JSON.stringify({ 消息: [] }), 'utf8')
+  rt.outbox.length = 0
+  rt.出站队列文件 = file
+  rt.读人物卡 = () => null
+  rt.取聊天记忆桶 = () => ''
+  createOutboxQueue(rt)
+  rt.宿主日志条.length = 0
+  rt.最近错误.length = 0
+
+  const receivedAtMs = 1700000000999
+  rt.活跃Trace表.set('sess-fallback', {
+    traceId: 'tr_outbox_fallback01',
+    msgId: 'msg_outbox_fb1',
+    receivedAtMs,
+    chat: '测试兜底聊',
+    chatId: '12345678@chatroom',
+    startedAtMs: Date.now(),
+  })
+
+  const byChat = rt.压队列({ text: '兜底按聊天', chat: '测试兜底聊', isGroup: false })
+  assert.equal(byChat.length, 1)
+  assert.equal(byChat[0].traceId, 'tr_outbox_fallback01')
+  assert.equal(byChat[0].msgId, 'msg_outbox_fb1')
+  assert.equal(byChat[0].receivedAtMs, receivedAtMs)
+
+  const byKey = rt.压队列({ text: '兜底按键', chat: '另一个聊', isGroup: false, 会话键: 'sess-fallback' })
+  assert.equal(byKey.length, 1)
+  assert.equal(byKey[0].traceId, 'tr_outbox_fallback01')
+  assert.equal(byKey[0].msgId, 'msg_outbox_fb1')
+  assert.equal(byKey[0].receivedAtMs, receivedAtMs)
+
+  const explicit = rt.压队列({
+    text: '显式优先',
+    chat: '测试兜底聊',
+    isGroup: false,
+    traceId: 'tr_explicit123',
+    msgId: 'msg_explicit',
+    receivedAtMs: 1700000000111,
+  })
+  assert.equal(explicit[0].traceId, 'tr_explicit123')
+  assert.equal(explicit[0].msgId, 'msg_explicit')
+  assert.equal(explicit[0].receivedAtMs, 1700000000111)
+
+  assert.ok(rt.宿主日志条.some((x) => x.event === 'outbox.enq' && x.traceId === 'tr_outbox_fallback01'))
 })
