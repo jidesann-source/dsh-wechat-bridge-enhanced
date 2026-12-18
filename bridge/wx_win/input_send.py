@@ -1572,19 +1572,19 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     finally:
                         _record_self_window(_t0_set, time.monotonic())
                     sleep(0.12)
-                # 注意：绝不在 post_enter_fn 回车前把焦点硬拽走；若微信刚才把
-                # 子窗拉到了前台，提前拽走焦点会导致随后的 PostMessageW(VK_RETURN)
-                # 被 Qt 当成换行符 '\n' 而不触发发送。统一在回车后立即归还焦点。
-                value = read_control_value(edit)
-                if value is None:
-                    # 读不到回读不等于没写进去。已过 IME/idle 门禁且不阻塞，
-                    # 按「已写入」尝试后台回车；仍以查库结果为准。
-                    unreadable_written = True
-                    _written["seg"] = seg
-                    log("ℹ 独立子窗读不到回读值，按已写入尝试后台回车（不因此 defer）")
-                elif _norm(value) == _norm(seg):
-                    value_ok = True
-                    _written["seg"] = seg
+                    # 注意：绝不在 post_enter_fn 回车前把焦点硬拽走；若微信刚才把
+                    # 子窗拉到了前台，提前拽走焦点会导致随后的 PostMessageW(VK_RETURN)
+                    # 被 Qt 当成换行符 '\n' 而不触发发送。统一在回车后立即归还焦点。
+                    value = read_control_value(edit)
+                    if value is None:
+                        # 读不到回读不等于没写进去。已过 IME/idle 门禁且不阻塞，
+                        # 按「已写入」尝试后台回车；仍以查库结果为准。
+                        unreadable_written = True
+                        _written["seg"] = seg
+                        log("ℹ 独立子窗读不到回读值，按已写入尝试后台回车（不因此 defer）")
+                    elif _norm(value) == _norm(seg):
+                        value_ok = True
+                        _written["seg"] = seg
             except Exception as exc:
                 log("独立子窗 ValuePattern 不可用（转粘贴）：%r" % (exc,))
             if value_ok or unreadable_written:

@@ -905,6 +905,37 @@ def test_20261219_text_then_image_self_window_prevents_typing_misjudge():
     assert not res.get("defer")
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-19：终审 4429f20 回归 — ValuePattern 为 None 时不得盲发后台回车
+# ---------------------------------------------------------------------------
+
+def test_20261219_value_pattern_none_does_not_trigger_post_enter():
+    """GetValuePattern() 为 None 且 read_control_value() 读不到时，
+    不得误置 unreadable_written 后触发 post_enter_fn 盲发回车。"""
+
+    class _NoValuePatternEdit(FakeEdit):
+        def GetValuePattern(self):
+            return None
+
+    posted = []
+
+    def _post_enter(hwnd, _edit):
+        posted.append(hwnd)
+        return False
+
+    with mock.patch.object(input_send, "read_control_value", lambda _edit: None):
+        res, edit, _logs, _u32 = _run_send(
+            text="不应盲发回车",
+            edit=_NoValuePatternEdit(),
+            post_enter_fn=_post_enter,
+        )
+    assert posted == []
+    assert edit.pattern.set_values == []
+    assert edit.keys == []
+    assert res.get("ok") is False
+    assert res.get("文字已发") == 0
+
+
 def _main():
     tests = [
         (name, fn) for name, fn in sorted(globals().items())
