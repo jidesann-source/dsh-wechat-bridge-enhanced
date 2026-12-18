@@ -471,3 +471,22 @@ test('④ 冗余清理与功能完整守卫：无旧冗余文案、工作台待�
     assert.ok(pagesSrc.includes(key), `控制台 pages/*.js 缺少关键配置键/文案: ${key}`)
   }
 })
+
+test('⑤ store.js 日志轮询与过滤状态回归：startLogPolling / setLogFilter / stopLogPolling 正常读写 ref', async () => {
+  const consoleStore = await import('../lib/assets/console/store.js')
+  try {
+    assert.doesNotThrow(() => {
+      consoleStore.startLogPolling()
+      consoleStore.stopLogPolling()
+      consoleStore.setLogFilter({ q: 'bridge', mod: 'wx' })
+      consoleStore.setLogFilter({ scope: 'file' })
+      consoleStore.startLogPolling()
+      consoleStore.stopLogPolling()
+    })
+    assert.equal(consoleStore.getState().logFilter.q, 'bridge')
+    assert.equal(consoleStore.getState().logFilter.mod, 'wx')
+    assert.equal(consoleStore.getState().logFilter.scope, 'file')
+  } finally {
+    consoleStore.dispose()
+  }
+})
