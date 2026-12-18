@@ -22,6 +22,7 @@ const {
   createDiagnosticRedactor,
   buildDiagnosticBundle,
   formatLocalTimestampMs,
+  inferLegacyLevel,
 } = await import('../lib/host_logger.js')
 const { createHostRuntime } = await import('../lib/host/runtime.js')
 const { createPythonBridgeProc, createLineBuffer } = await import('../lib/host/python_bridge_proc.js')
@@ -109,6 +110,24 @@ test('rt.记账 向后兼容、自动级别推断与旧宿主日志迁移提示'
   assert.ok(entries.some((x) => x.event === 'log.migrate' && x.msg.includes('收敛至 logs/')))
   assert.ok(rt.日志.every((line) => UNIFIED_LOG_RE.test(line)))
   fs.rmSync(oldFile, { force: true })
+})
+
+test('inferLegacyLevel：计数已清零不误标 ERROR，真崩溃仍为 ERROR', () => {
+  assert.equal(inferLegacyLevel('桥接稳定运行 60 秒，自启退避计数已清零'), 'INFO')
+  assert.equal(inferLegacyLevel('桥接稳定运行 60 秒，自启崩溃计数已清零'), 'INFO')
+  assert.equal(inferLegacyLevel('桥接进程崩溃退出'), 'ERROR')
+  const rt = createHostRuntime({
+    logger: { info() {}, warn() {}, error() {} },
+  })
+  rt.记账('桥接稳定运行 60 秒，自启崩溃计数已清零')
+  assert.equal(
+    rt.宿主日志条.find((x) => x.msg.includes('自启崩溃计数已清零')).level,
+    'INFO',
+  )
+  assert.equal(
+    rt.最近错误.some((x) => x.msg.includes('自启崩溃计数已清零')),
+    false,
+  )
 })
 
 test('限时 DEBUG 生效与到期自动回落 INFO', () => {

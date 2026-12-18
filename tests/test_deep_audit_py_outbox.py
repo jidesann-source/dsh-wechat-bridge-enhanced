@@ -434,6 +434,182 @@ def test_dp08_kick_enter_none_and_keyboard_localize_guards():
     assert "25 * 1024 * 1024" in src
 
 
+def test_meme_outbox_localize_managed_roots_and_reject_dsh_root():
+    funcs = _funcs()
+    with tempfile.TemporaryDirectory(prefix="wx-outbox-whitelist-") as dsh_home:
+        roots = {
+            "WECHAT_MEMES_DIR": os.path.join(dsh_home, "wechat-memes"),
+            "OUTBOUND_DIR": os.path.join(dsh_home, "wechat-outbound"),
+            "MEME_PACKS_DIR": os.path.join(dsh_home, "meme-packs"),
+        }
+        files = {
+            "WECHAT_MEMES_DIR": os.path.join(
+                roots["WECHAT_MEMES_DIR"], "pack-x", "memes", "shy", "a.gif"),
+            "OUTBOUND_DIR": os.path.join(
+                roots["OUTBOUND_DIR"], "draw", "b.png"),
+            "MEME_PACKS_DIR": os.path.join(
+                roots["MEME_PACKS_DIR"], "p1", "c.png"),
+        }
+        for p in files.values():
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(b"x")
+        blocked = os.path.join(dsh_home, "wechat-bridge-config.json")
+        with open(blocked, "w", encoding="utf-8") as f:
+            f.write("{}")
+        disabled = {
+            name: os.path.join(dsh_home, "_disabled_" + name.lower())
+            for name in roots
+        }
+        not_temp = os.path.join(dsh_home, "_not_os_temp")
+        with mock.patch.object(
+                wx_outbox, "INBOUND_DIR",
+                os.path.join(dsh_home, "wechat-inbound")), \
+                mock.patch.object(
+                    wx_outbox, "WX_TMP_DIR",
+                    os.path.join(dsh_home, "wx-tmp")), \
+                mock.patch.object(
+                    wx_outbox.tempfile, "gettempdir", lambda: not_temp):
+            for name in roots:
+                patched = {
+                    key: (roots[key] if key == name else disabled[key])
+                    for key in roots
+                }
+                with mock.patch.multiple(wx_outbox, **patched):
+                    assert funcs["_localize_image"](files[name]) == files[name], name
+                    assert funcs["_localize_image"](blocked) is None, name
+
+
+def test_image_unavailable_popout_does_not_fallback_to_main_window():
+    funcs = _funcs()
+    body = funcs["_send_one_body"]
+    main_calls = []
+    popout_calls = []
+
+    def _sentinel(name, value):
+        def _fn(*_a, **_k):
+            main_calls.append(name)
+            return value
+        return _fn
+
+    for name, value in (
+        ("_前台窗口", 0),
+        ("_发送遥测", 0),
+        ("_固定窗口", None),
+        ("_快照窗口", {}),
+        ("_守护最小化", None),
+        ("_ensure_wechat_ready", True),
+        ("get_gui", None),
+        ("_取引擎", None),
+        ("_取消置顶", None),
+        ("_还原窗口", None),
+        ("_清空gui缓存", None),
+    ):
+        _set_cell(body, name, _sentinel(name, value))
+
+    def _fake_popout(win_info, text, images, chat, chat_id, **kwargs):
+        popout_calls.append((win_info, text, list(images), chat, chat_id))
+        return {"ok": False, "说": "图片全部不可用", "图已发": 0}
+
+    _set_cell(body, "_枚举微信独立子窗", lambda: [{"hwnd": 7001}])
+    _set_cell(body, "_last_image_ts", lambda *_a, **_k: 0.0)
+    _set_cell(body, "_独立子窗发送", _fake_popout)
+
+    cfg = {
+        "优先独立子窗": True,
+        "用户活跃避让": True,
+        "全屏护航": True,
+        "表情包转GIF发送": True,
+        "表情包GIF双帧兼容": True,
+    }
+    with mock.patch.object(wx_outbox, "CFG", cfg), \
+            mock.patch.object(
+                wx_outbox, "match_popout_window",
+                lambda *_a, **_k: ({"hwnd": 7001}, "测试独立子窗")), \
+            mock.patch.object(
+                wx_outbox, "_会话别名", lambda _chat: [], create=True), \
+            mock.patch.object(
+                wx_outbox, "_会话存在", lambda _chat: True, create=True):
+        res = body({
+            "chat": "测试群", "chatId": "123@chatroom",
+            "text": "", "images": ["C:/wxbridge-test/a.png"],
+            "asSticker": True, "urgent": True,
+        })
+    assert res == {
+        "ok": False, "sendMode": "popout_fg", "说": "图片全部不可用",
+    }, res
+    assert len(popout_calls) == 1, popout_calls
+    assert popout_calls[0][1] == ""
+    assert main_calls == [], main_calls
+
+
+def test_image_unavailable_after_popout_text_sent_skips_main_window():
+    funcs = _funcs()
+    body = funcs["_send_one_body"]
+    main_calls = []
+    popout_calls = []
+
+    def _sentinel(name, value):
+        def _fn(*_a, **_k):
+            main_calls.append(name)
+            return value
+        return _fn
+
+    for name, value in (
+        ("_前台窗口", 0),
+        ("_发送遥测", 0),
+        ("_固定窗口", None),
+        ("_快照窗口", {}),
+        ("_守护最小化", None),
+        ("_ensure_wechat_ready", True),
+        ("get_gui", None),
+        ("_取引擎", None),
+        ("_取消置顶", None),
+        ("_还原窗口", None),
+        ("_清空gui缓存", None),
+    ):
+        _set_cell(body, name, _sentinel(name, value))
+
+    def _fake_popout(win_info, text, images, chat, chat_id, **kwargs):
+        popout_calls.append((win_info, text, list(images), chat, chat_id))
+        return {"ok": False, "说": "图片全部不可用", "图已发": 0}
+
+    _set_cell(body, "_枚举微信独立子窗", lambda: [{"hwnd": 7002}])
+    _set_cell(body, "_last_image_ts", lambda *_a, **_k: 0.0)
+    _set_cell(body, "_独立子窗发送", _fake_popout)
+    _set_cell(body, "拆条", lambda _text: ["已经发出的文字"])
+    _set_cell(body, "_already_sent", lambda *_a, **_k: True)
+    _set_cell(body, "_段已发过", lambda *_a, **_k: True)
+
+    cfg = {
+        "优先独立子窗": True,
+        "用户活跃避让": True,
+        "全屏护航": True,
+        "表情包转GIF发送": True,
+        "表情包GIF双帧兼容": True,
+    }
+    with mock.patch.object(wx_outbox, "CFG", cfg), \
+            mock.patch.object(
+                wx_outbox, "match_popout_window",
+                lambda *_a, **_k: ({"hwnd": 7002}, "测试独立子窗")), \
+            mock.patch.object(
+                wx_outbox, "_会话别名", lambda _chat: [], create=True), \
+            mock.patch.object(
+                wx_outbox, "_会话存在", lambda _chat: True, create=True):
+        res = body({
+            "chat": "测试群", "chatId": "123@chatroom",
+            "text": "已经发出的文字", "images": ["C:/wxbridge-test/a.png"],
+            "urgent": True,
+        })
+    assert res == {
+        "ok": False, "sendMode": "popout_fg",
+        "说": "图片全部不可用", "text_sent": True,
+    }, res
+    assert len(popout_calls) == 1, popout_calls
+    assert popout_calls[0][1] == "已经发出的文字"
+    assert main_calls == [], main_calls
+
+
 def test_dp13_at_popup_wechat_only_and_utf16_units():
     fake_gui = types.SimpleNamespace(
         IsWindowVisible=lambda _h: True,

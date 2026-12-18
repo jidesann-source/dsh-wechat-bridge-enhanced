@@ -1064,6 +1064,120 @@ def test_dp15_catchup_paginates_caps_and_keeps_half_open_interval():
             assert len(pending) <= 15
 
 
+def test_dp15_catchup_stops_when_page_crosses_gap_start():
+    with tempfile.TemporaryDirectory() as td:
+        start_ts = time.time()
+        skip_older = 15.0
+        gap_end = start_ts - skip_older
+        gap_start = start_ts - 1800.0
+        rows = []
+        for i in range(298):
+            rows.append({
+                "create_time": gap_start - 5000.0 + i * 10.0,
+                "type": "文本", "sender_username": "wxid_member",
+                "content": "窗口外-%d" % i,
+            })
+        for i in range(2):
+            rows.append({
+                "create_time": gap_start + 10.0 + i * 10.0,
+                "type": "文本", "sender_username": "wxid_member",
+                "content": "窗口内-%d" % i,
+            })
+        assert len(rows) == 300
+        assert len([r for r in rows if gap_start <= r["create_time"] < gap_end]) == 2
+
+        class _DB(_DBBase):
+            def __init__(self):
+                super().__init__()
+                self.offsets = []
+
+            def get_messages(self, username, limit=20, offset=0):
+                self.offsets.append((limit, offset))
+                desc = sorted(rows, key=lambda r: float(r["create_time"]), reverse=True)
+                return desc[offset:offset + limit]
+
+        fake_db = _DB()
+        logs = []
+        warns = []
+        with _db_reader_env(fake_db, td) as (funcs, cfg):
+            cfg["日记"] = False
+            old_log = wx_db_reader.log
+            old_log_warn = wx_db_reader.log_warn
+            wx_db_reader.log = lambda *a, **k: logs.append(" ".join(str(x) for x in a))
+            wx_db_reader.log_warn = lambda *a, **k: warns.append((a, k))
+            try:
+                funcs["_cursor"]["chats"] = {
+                    "123@chatroom": {"chat": "测试群", "last_ts": gap_start - 1.0},
+                }
+                funcs["_cursor"]["global_last_ts"] = gap_start - 1.0
+                funcs["_pending_gap_context"].clear()
+                _set_cell(funcs["catchup_on_startup"], "START_TS", start_ts)
+                wx_db_reader.SKIP_OLDER = skip_older
+                funcs["catchup_on_startup"]()
+            finally:
+                wx_db_reader.log = old_log
+                wx_db_reader.log_warn = old_log_warn
+            assert fake_db.offsets == [(30, 0)], fake_db.offsets
+            assert not any("停机补拉命中单会话总上限" in ln for ln in logs), logs
+            assert warns == [], warns
+            pending = funcs["_pending_gap_context"].get("123@chatroom") or []
+            assert len(pending) == 2, pending
+
+
+def test_dp15_catchup_still_caps_when_all_rows_are_in_gap():
+    with tempfile.TemporaryDirectory() as td:
+        start_ts = time.time()
+        skip_older = 15.0
+        gap_end = start_ts - skip_older
+        gap_start = start_ts - 1800.0
+        rows = []
+        for i in range(250):
+            rows.append({
+                "create_time": gap_start + 1.0 + i * 5.0,
+                "type": "文本", "sender_username": "wxid_member",
+                "content": "窗口内-%d" % i,
+            })
+        assert all(gap_start <= r["create_time"] < gap_end for r in rows)
+
+        class _DB(_DBBase):
+            def __init__(self):
+                super().__init__()
+                self.offsets = []
+
+            def get_messages(self, username, limit=20, offset=0):
+                self.offsets.append((limit, offset))
+                desc = sorted(rows, key=lambda r: float(r["create_time"]), reverse=True)
+                return desc[offset:offset + limit]
+
+        fake_db = _DB()
+        logs = []
+        warns = []
+        with _db_reader_env(fake_db, td) as (funcs, cfg):
+            cfg["日记"] = False
+            old_log = wx_db_reader.log
+            old_log_warn = wx_db_reader.log_warn
+            wx_db_reader.log = lambda *a, **k: logs.append(" ".join(str(x) for x in a))
+            wx_db_reader.log_warn = lambda *a, **k: warns.append((a, k))
+            try:
+                funcs["_cursor"]["chats"] = {
+                    "123@chatroom": {"chat": "测试群", "last_ts": gap_start - 1.0},
+                }
+                funcs["_cursor"]["global_last_ts"] = gap_start - 1.0
+                funcs["_pending_gap_context"].clear()
+                _set_cell(funcs["catchup_on_startup"], "START_TS", start_ts)
+                wx_db_reader.SKIP_OLDER = skip_older
+                funcs["catchup_on_startup"]()
+            finally:
+                wx_db_reader.log = old_log
+                wx_db_reader.log_warn = old_log_warn
+            offsets = [o for (_, o) in fake_db.offsets]
+            assert offsets == [0, 30, 60, 90, 120, 150, 180], offsets
+            assert any("停机补拉命中单会话总上限" in ln for ln in logs), logs
+            assert warns, "命中上限时必须同时写结构化告警"
+            pending = funcs["_pending_gap_context"].get("123@chatroom") or []
+            assert len(pending) == 15, pending
+
+
 def _main():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

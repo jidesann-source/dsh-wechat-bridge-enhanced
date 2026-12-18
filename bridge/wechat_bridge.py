@@ -83,7 +83,8 @@ import wx_outbox
 from wx_config import (
     ARGS, DSH, TOKEN, ONLY_CHATS, SEND_ENABLED, SKIP_OLDER, POLL_SEC,
     ALIASES, CLI_ALIASES, DEFAULT_ALIASES, DEFAULT_批量群,
-    CFG, CFG_TS, INBOUND_DIR, WX_TMP_DIR, CURSOR_PATH, HOST_VERSION,
+    CFG, CFG_TS, INBOUND_DIR, OUTBOUND_DIR, WECHAT_MEMES_DIR, MEME_PACKS_DIR,
+    WX_TMP_DIR, CURSOR_PATH, HOST_VERSION,
     make_rotating_handler, _get_logger, _parse_version_tuple, _回读同文,
     _读磁盘配置, _浮点, refresh_config, http_json, log,
     log_debug, log_info, log_warn, log_error, log_exc, log_event,

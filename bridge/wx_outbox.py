@@ -81,7 +81,8 @@ import wx_config
 from wx_config import (
     ARGS, DSH, TOKEN, ONLY_CHATS, SEND_ENABLED, SKIP_OLDER, POLL_SEC,
     ALIASES, CLI_ALIASES, DEFAULT_ALIASES, DEFAULT_批量群,
-    CFG, CFG_TS, INBOUND_DIR, WX_TMP_DIR, CURSOR_PATH, HOST_VERSION,
+    CFG, CFG_TS, INBOUND_DIR, OUTBOUND_DIR, WECHAT_MEMES_DIR, MEME_PACKS_DIR,
+    WX_TMP_DIR, CURSOR_PATH, HOST_VERSION,
     make_rotating_handler, _get_logger, _parse_version_tuple, _回读同文,
     _读磁盘配置, _浮点, refresh_config, http_json, log,
     log_debug, log_info, log_warn, log_error, log_exc, log_event,
@@ -935,10 +936,30 @@ def install_outbox(ctx):
                 if not raw_p or not os.path.isfile(raw_p):
                     return None
                 real_p = os.path.realpath(os.path.abspath(raw_p))
-                bridge_tmp = os.path.join(
-                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tmp")
+                plugin_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                bridge_tmp = os.path.join(plugin_root, "tmp")
+                dsh_root = os.path.dirname(INBOUND_DIR) if INBOUND_DIR else ""
+                plugin_parent = os.path.dirname(plugin_root)
+                host_nm = (
+                    plugin_parent
+                    if os.path.basename(plugin_parent) == "node_modules"
+                    else (os.path.join(dsh_root, "profiles", "desktop", "node_modules") if dsh_root else "")
+                )
+                legacy_meme_roots = (
+                    os.path.join(host_nm, "dsh-meme", "memes"),
+                    os.path.join(host_nm, "dsh-meme-user"),
+                ) if host_nm else ()
                 allowed_roots = []
-                for base in (INBOUND_DIR, WX_TMP_DIR, tempfile.gettempdir(), bridge_tmp):
+                for base in (
+                    INBOUND_DIR,
+                    OUTBOUND_DIR,
+                    WECHAT_MEMES_DIR,
+                    MEME_PACKS_DIR,
+                    WX_TMP_DIR,
+                    tempfile.gettempdir(),
+                    bridge_tmp,
+                    *legacy_meme_roots,
+                ):
                     if not base:
                         continue
                     try:
@@ -1832,8 +1853,12 @@ def install_outbox(ctx):
                         except Exception:
                             pass
                         return {"ok": True, "sendMode": "popout_fg"}
+                    _独立原因 = str((独立结果 or {}).get("说") or "")
+                    if _独立原因 == "图片全部不可用" and not text:
+                        log("⚠ 独立子窗图片全部不可用（纯图消息），不再回退主窗：%s" % chat)
+                        return {"ok": False, "sendMode": "popout_fg", "说": "图片全部不可用"}
                     log("⚠ 独立子窗直发失败，回退主窗：%s（%s）" % (
-                        (独立结果 or {}).get("说") or "未知原因", chat))
+                        _独立原因 or "未知原因", chat))
                     # 已确认发出去的部分不再重发：文字按库逐段核对，图按新增图数裁剪
                     try:
                         段们 = 拆条(text) if text else []
@@ -1877,6 +1902,9 @@ def install_outbox(ctx):
                         except Exception:
                             pass
                         return {"ok": True, "sendMode": "popout_fg"}
+                    if _独立原因 == "图片全部不可用" and not text:
+                        log("⚠ 独立子窗文字已发但图片全部不可用，不再回退主窗：%s" % chat)
+                        return {"ok": False, "sendMode": "popout_fg", "说": "图片全部不可用", "text_sent": True}
             _主fg前 = _前台窗口()
             if _cancelled():
                 return {"ok": False, "cancelled": True, "说": "发送超时取消"}

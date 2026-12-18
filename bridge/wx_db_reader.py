@@ -1748,6 +1748,16 @@ def install_db_reader(ctx):
                         if not page:
                             break
                         rows.extend(page)
+                        page_ts = []
+                        for _m in page:
+                            try:
+                                _ct = float(_m.get("create_time") or 0)
+                            except Exception:
+                                _ct = 0.0
+                            if _ct > 0:
+                                page_ts.append(_ct)
+                        if page_ts and min(page_ts) < gap_start:
+                            break
                         if len(rows) >= _MAX_TOTAL:
                             rows = rows[:_MAX_TOTAL]
                             hit_cap = True

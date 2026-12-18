@@ -372,6 +372,11 @@ INBOUND_DIR = os.path.join(
     os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh"),
     "wechat-inbound",
 )
+# 宿主管理的其它本地图片/媒体目录（自管表情库、画图/视频出站、旧版表情包目录），
+# 供出站发送的白名单校验使用，避免误拦合法受管资源，同时不放行整个 ~/.dsh 根目录。
+OUTBOUND_DIR = os.path.join(os.path.dirname(INBOUND_DIR), "wechat-outbound")
+WECHAT_MEMES_DIR = os.path.join(os.path.dirname(INBOUND_DIR), "wechat-memes")
+MEME_PACKS_DIR = os.path.join(os.path.dirname(INBOUND_DIR), "meme-packs")
 # 宿主把解密/密钥临时文件也放在 $DSH_HOME/wx-tmp；自动清理一并扫。
 WX_TMP_DIR = os.path.join(os.path.dirname(INBOUND_DIR), "wx-tmp")
 # 桥接持久化游标：记录每个聊天与全局最后处理到的消息时间戳，供重启补拉使用。
