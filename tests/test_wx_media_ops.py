@@ -2024,6 +2024,147 @@ def test_transcribe_voice_local_endpoint():
         assert wx_media.transcribe_local_voice(os.path.join(d, "nope.wav")) == (None, "音频文件不存在")
 
 
+def _make_fake_asr_env(d):
+    fake_py = _write(os.path.join(d, "py.exe"), b"x")
+    fake_sc = _write(os.path.join(d, "asr.py"), b"x")
+    fake_md = os.path.join(d, "model")
+    os.makedirs(fake_md, exist_ok=True)
+    return fake_py, fake_md, fake_sc
+
+
+class _VoiceFakeProc:
+    def __init__(self, rc=0, stderr=b""):
+        self.returncode = rc
+        self.stderr = stderr
+
+
+def test_transcribe_local_audio_silk_missing_pilk_never_calls_ffmpeg():
+    with tempfile.TemporaryDirectory() as d:
+        fake_py, fake_md, fake_sc = _make_fake_asr_env(d)
+        calls = []
+
+        def runner(cmd, **kw):
+            calls.append(cmd)
+            raise AssertionError("SILK 缺 pilk 时不得启动任何子进程: %r" % (cmd,))
+
+        for name in ("voice.silk", "voice_without_ext.bin"):
+            p = _write(os.path.join(d, name), b"\x02#!SILK_V3" + b"\x00" * 64)
+            with mock.patch.dict(sys.modules, {"pilk": None}):
+                text, note = wx_media.transcribe_local_video_audio(
+                    p, d, ffmpeg_bin="ffmpeg",
+                    asr_python=fake_py, asr_model=fake_md, asr_script=fake_sc,
+                    runner=runner,
+                )
+            assert text == ""
+            assert note == "SILK 未解码为 WAV（缺少 pilk 或解码失败）"
+            assert os.path.isfile(p), "SILK 原文件不得被删除"
+        assert calls == []
+
+
+def test_transcribe_local_audio_standard_wav_bypasses_ffmpeg_and_keeps_source():
+    import wave as _wave
+
+    with tempfile.TemporaryDirectory() as d:
+        fake_py, fake_md, fake_sc = _make_fake_asr_env(d)
+        wp = os.path.join(d, "voice_16k.wav")
+        with _wave.open(wp, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x01\x00" * 1600)
+        calls = []
+
+        def runner(cmd, **kw):
+            calls.append(cmd)
+            assert "--json" in cmd, "标准 16k WAV 应只调 asr.py，不应调 ffmpeg: %r" % (cmd,)
+            assert cmd[cmd.index("--in") + 1] == wp
+            jpath = cmd[cmd.index("--json") + 1]
+            _write(jpath, json.dumps({"lines": [{"text": "标准音频"}]}).encode("utf-8"))
+            return _VoiceFakeProc(0)
+
+        text, note = wx_media.transcribe_local_video_audio(
+            wp, d, ffmpeg_bin="ffmpeg",
+            asr_python=fake_py, asr_model=fake_md, asr_script=fake_sc,
+            runner=runner,
+        )
+        assert text == "标准音频" and note == ""
+        assert len(calls) == 1 and "--json" in calls[0]
+        assert os.path.isfile(wp), "旁路时绝不能删除外部传入的原始 WAV"
+        assert not any(n.startswith("vid_") for n in os.listdir(d)), "临时 wav/json 应清理干净"
+        assert os.path.isfile(fake_py) and os.path.isfile(fake_sc)
+
+        # 非 16k 的 WAV 不得走旁路，仍应交给 ffmpeg 重采样。
+        wp24 = os.path.join(d, "voice_24k.wav")
+        with _wave.open(wp24, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x01\x00" * 2400)
+        calls24 = []
+
+        def runner24(cmd, **kw):
+            calls24.append(cmd)
+            return _VoiceFakeProc(1, b"resample-failed")
+
+        text24, note24 = wx_media.transcribe_local_video_audio(
+            wp24, d, ffmpeg_bin="ffmpeg",
+            asr_python=fake_py, asr_model=fake_md, asr_script=fake_sc,
+            runner=runner24,
+        )
+        assert text24 == "" and "无音轨或音频为空" in note24
+        assert calls24 and "-vn" in calls24[0] and "--json" not in calls24[0]
+        assert os.path.isfile(wp24)
+
+
+def test_transcribe_local_audio_exposes_truncated_stderr():
+    with tempfile.TemporaryDirectory() as d:
+        fake_py, fake_md, fake_sc = _make_fake_asr_env(d)
+        vp = _write(os.path.join(d, "v.mp4"), b"fake-mp4")
+        long_err = ("解码失败 " + "x" * 400).encode("utf-8")
+        calls = []
+
+        def runner_ffmpeg_fail(cmd, **kw):
+            calls.append(cmd)
+            assert "-vn" in cmd, "ffmpeg 失败后不应继续调用 asr.py"
+            return _VoiceFakeProc(1, long_err)
+
+        text, note = wx_media.transcribe_local_video_audio(
+            vp, d, ffmpeg_bin="ffmpeg",
+            asr_python=fake_py, asr_model=fake_md, asr_script=fake_sc,
+            runner=runner_ffmpeg_fail,
+        )
+        assert text == ""
+        assert note.startswith("无音轨或音频为空: ")
+        assert "解码失败" in note
+        assert len(note) <= len("无音轨或音频为空: ") + 160
+        assert len(calls) == 1
+        assert os.path.isfile(vp)
+
+        def runner_asr_fail(cmd, **kw):
+            if "-vn" in cmd:
+                _write(cmd[-1], b"RIFF" + b"0" * 2048)
+                return _VoiceFakeProc(0)
+            if "--json" in cmd:
+                return _VoiceFakeProc(2, ("听写脚本炸了: " + "y" * 400).encode("utf-8"))
+            return _VoiceFakeProc(1)
+
+        text2, note2 = wx_media.transcribe_local_video_audio(
+            vp, d, ffmpeg_bin="ffmpeg",
+            asr_python=fake_py, asr_model=fake_md, asr_script=fake_sc,
+            runner=runner_asr_fail,
+        )
+        assert text2 == ""
+        assert note2.startswith("本机听写未返回结果: ")
+        assert "听写脚本炸了" in note2
+        assert len(note2) <= len("本机听写未返回结果: ") + 160
+
+
+def test_transcribe_local_voice_default_timeout_60s():
+    import inspect
+
+    assert inspect.signature(wx_media.transcribe_local_voice).parameters["timeout"].default == 60.0
+
+
 def test_default_asr_paths_are_portable():
     # 发布版不能写死某台机器的用户目录
     src = Path(wx_media.__file__).read_text(encoding="utf-8")

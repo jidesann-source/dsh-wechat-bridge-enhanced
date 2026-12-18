@@ -547,6 +547,147 @@ def test_py02_media_bg_semaphore_bounds_and_reinject_released():
         wx_inbound.new_trace_id = old_new_trace
 
 
+def test_voice_save_retries_without_holding_lock_then_transcribes():
+    import threading as _threading
+    import test_emoji_appmsg_type8 as t8
+
+    tmp, funcs, capture, _ = t8._setup_inbound()
+    valid = os.path.join(tmp, "voices", "voice_ok.wav")
+    os.makedirs(os.path.dirname(valid), exist_ok=True)
+    with open(valid, "wb") as f:
+        f.write(b"RIFF" + b"\x00" * 2048)
+    attempts = []
+
+    class FakeDL:
+        def download_voice(self, username, local_id, save_dir=None, shard=None, to_wav=True):
+            attempts.append((username, local_id, to_wav))
+            return valid if len(attempts) >= 3 else None
+
+    funcs["媒体"]["下载器"] = FakeDL()
+    sleeps = []
+    lock_free_during_sleep = []
+
+    def fake_sleep(sec):
+        sleeps.append(sec)
+        ok = _threading.Event()
+
+        def probe():
+            with funcs["_媒体类型锁"]("语音"):
+                ok.set()
+
+        th = _threading.Thread(target=probe, daemon=True)
+        th.start()
+        lock_free_during_sleep.append(ok.wait(0.5))
+        th.join(0.5)
+
+    transcribed = []
+
+    def fake_transcribe(path, cfg):
+        transcribed.append((path, dict(cfg)))
+        return "转写成功", ""
+
+    old_sleep = wx_inbound.time.sleep
+    old_tr = wx_inbound.transcribe_voice
+    try:
+        wx_inbound.time.sleep = fake_sleep
+        wx_inbound.transcribe_voice = fake_transcribe
+        msg = {
+            "username": "wxid_test", "type": "语音", "local_id": 13101,
+            "sender_username": "wxid_test", "create_time": time.time(), "content": "1",
+        }
+        funcs["_语音转写线程"](msg, None, {"duration_sec": 3, "fallback_text": "[语音 3秒]"})
+    finally:
+        wx_inbound.time.sleep = old_sleep
+        wx_inbound.transcribe_voice = old_tr
+
+    assert len(attempts) == 3, attempts
+    assert sleeps == [0.4, 0.8], sleeps
+    assert lock_free_during_sleep and all(lock_free_during_sleep), (
+        "退避 sleep 必须在语音类型锁外，不能持锁空等"
+    )
+    assert len(transcribed) == 1 and transcribed[0][0] == valid
+    assert transcribed[0][1].get("语音接口") == "local"
+    assert len(capture["payloads"]) == 1, capture["logs"][-5:]
+    assert capture["payloads"][0]["payload"]["text"] == "[语音 3秒]：转写成功"
+
+
+def test_voice_missing_warns_and_degrades_to_duration():
+    import test_emoji_appmsg_type8 as t8
+
+    tmp, funcs, capture, _ = t8._setup_inbound()
+    attempts = []
+
+    class FakeDL:
+        def download_voice(self, username, local_id, save_dir=None, shard=None, to_wav=True):
+            attempts.append((username, local_id, to_wav))
+            return None
+
+    funcs["媒体"]["下载器"] = FakeDL()
+    sleeps = []
+    warns = []
+    transcribe_calls = []
+
+    old_sleep = wx_inbound.time.sleep
+    old_warn = wx_inbound.log_warn
+    old_tr = wx_inbound.transcribe_voice
+    try:
+        wx_inbound.time.sleep = lambda d: sleeps.append(d)
+        wx_inbound.log_warn = lambda mod, msg, **kw: warns.append((mod, msg, kw))
+        wx_inbound.transcribe_voice = lambda *a, **k: transcribe_calls.append((a, k)) or ("不该", "")
+        msg = {
+            "username": "wxid_test", "type": "语音", "local_id": 13102,
+            "sender_username": "wxid_test", "create_time": time.time(), "content": "1",
+        }
+        funcs["_语音转写线程"](msg, None, {"duration_sec": 4, "fallback_text": "[语音 4秒]"})
+    finally:
+        wx_inbound.time.sleep = old_sleep
+        wx_inbound.log_warn = old_warn
+        wx_inbound.transcribe_voice = old_tr
+
+    assert len(attempts) == 4, attempts
+    assert sleeps == [0.4, 0.8, 1.5], sleeps
+    assert transcribe_calls == []
+    assert len(warns) == 1, warns
+    mod, text, kw = warns[0]
+    assert mod == "inbound" and "语音落盘为空" in text
+    assert kw.get("event") == "media.voice_missing"
+    assert kw.get("chat") == "wxid_test" and kw.get("localId") == 13102
+    assert len(capture["payloads"]) == 1, capture["logs"][-5:]
+    assert capture["payloads"][0]["payload"]["text"] == "[语音 4秒]"
+
+
+def test_voice_requeue_expiry_uses_original_delay_and_caps_extreme_lag():
+    import test_emoji_appmsg_type8 as t8
+
+    tmp, funcs, capture, _ = t8._setup_inbound()
+    wx_inbound.CFG["群上下文条数"] = 0
+    now = time.time()
+
+    def voice_msg(local_id, create_time, queued_ts):
+        return {
+            "username": "123456@chatroom", "type": "文本", "local_type": 1,
+            "local_id": local_id, "sender_username": "wxid_member",
+            "create_time": create_time, "content": "[语音 12秒]：后台转写正文",
+            "_voice_queued_ts": queued_ts,
+        }
+
+    # 进入后台前只延迟 2 秒，转写+排队耗时 150 秒（<180）：按原始延迟判龄，应放行。
+    funcs["on_message"](voice_msg(13201, now - 152.0, now - 150.0), None, _重投=True)
+    assert len(capture["payloads"]) == 1, capture["logs"][-5:]
+    assert "后台转写正文" in capture["payloads"][0]["payload"]["text"]
+    assert not any("群消息过期" in x for x in capture["logs"])
+
+    # 进入后台前就已经延迟 100 秒：仍按原规则过期。
+    funcs["on_message"](voice_msg(13202, now - 120.0, now - 20.0), None, _重投=True)
+    assert len(capture["payloads"]) == 1
+    assert sum(1 for x in capture["logs"] if "群消息过期" in x) == 1
+
+    # 排队+转写极端滞后 298 秒（>180）：即便原始延迟只有 2 秒也按过期丢弃。
+    funcs["on_message"](voice_msg(13203, now - 300.0, now - 298.0), None, _重投=True)
+    assert len(capture["payloads"]) == 1
+    assert sum(1 for x in capture["logs"] if "群消息过期" in x) == 2
+
+
 def test_py03_win32_structs_top_level_and_locked_lazy_protos():
     import types as _types
     import wx_win.monitors as monitors

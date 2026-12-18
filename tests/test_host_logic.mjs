@@ -3230,6 +3230,37 @@ test('evaluateBridgeCapabilities：全部就绪时 6/6，且 missingRequired 为
   assert.match(r.items.find((x) => x.key === 'ecosystem').summary, /都就绪/)
 })
 
+test('evaluateBridgeCapabilities：语音开启但环境未就绪 → warn 并带出原因', () => {
+  const r = evaluateBridgeCapabilities({
+    hasMaster: true,
+    hasBindings: true,
+    hasHostLlm: true,
+    hasAgentsMd: true,
+    agentsMdLength: 200,
+    voiceEnabled: true,
+    voiceReady: false,
+    voiceReason: '缺少 asr.py',
+    memeCount: 12,
+    biliTool: 'bili_humanism',
+  })
+  const voice = r.items.find((x) => x.key === 'voice')
+  assert.equal(voice.status, 'warn')
+  assert.equal(voice.summary, '语音转文字已开启，但环境未就绪')
+  assert.match(voice.hint, /缺少 asr\.py/)
+  assert.equal(r.readyCount, 5)
+  assert.equal(r.missingRequired.includes('voice'), false)
+
+  // 关闭时的提示指向「视觉看图与语音听写」，不再引用不存在的「说话与表情」设置卡
+  const offVoice = evaluateBridgeCapabilities({ voiceEnabled: false }).items.find((x) => x.key === 'voice')
+  assert.equal(offVoice.status, 'warn')
+  assert.match(offVoice.hint, /视觉看图与语音听写/)
+  assert.doesNotMatch(offVoice.hint, /说话与表情/)
+
+  // 未传 voiceReady 时必须保持旧行为（默认 true），老调用方仍是 ok
+  const legacy = evaluateBridgeCapabilities({ voiceEnabled: true })
+  assert.equal(legacy.items.find((x) => x.key === 'voice').status, 'ok')
+})
+
 test('evaluateBridgeCapabilities：agents 四种分支（完整 / 短 / 无 + 基座 / 无且关基座）', () => {
   const 完整 = evaluateBridgeCapabilities({ hasAgentsMd: true, agentsMdLength: 120 })
   assert.equal(完整.items.find((x) => x.key === 'agents').status, 'ok')

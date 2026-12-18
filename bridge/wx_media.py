@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import uuid
+import wave
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2411,7 +2412,7 @@ def transcribe_local_voice(
     asr_model=None,
     asr_script=None,
     max_seconds=120,
-    timeout=45.0,
+    timeout=60.0,
     runner=None,
 ):
     """使用本机离线 faster-whisper 听写微信语音条，返回 ``(text, "ok")`` 或 ``(None, reason)``。"""
@@ -3876,6 +3877,64 @@ def clean_asr_hallucination(text):
     return cleaned
 
 
+def _silk_to_wav_16k(silk_path, wav_path):
+    """用可选依赖 pilk 把 SILK 解成 16kHz 单声道 16-bit WAV；缺依赖或失败返回 False。"""
+    try:
+        import pilk
+    except Exception:
+        return False
+    try:
+        if callable(getattr(pilk, "silk_to_wav", None)):
+            pilk.silk_to_wav(silk_path, wav_path, 16000)
+        elif callable(getattr(pilk, "decode", None)):
+            pcm_path = wav_path + ".pcm"
+            try:
+                pilk.decode(silk_path, pcm_path, 16000)
+                with open(pcm_path, "rb") as fh:
+                    pcm = fh.read()
+                if not pcm:
+                    return False
+                with wave.open(wav_path, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(pcm)
+            finally:
+                try:
+                    if os.path.isfile(pcm_path):
+                        os.remove(pcm_path)
+                except OSError:
+                    pass
+        else:
+            return False
+    except Exception:
+        return False
+    try:
+        with wave.open(wav_path, "rb") as wf:
+            return (wf.getnchannels() == 1 and wf.getframerate() == 16000
+                    and wf.getsampwidth() == 2 and wf.getnframes() > 0)
+    except Exception:
+        return False
+
+
+def _proc_stderr_brief(proc, limit=160):
+    """提取子进程 stderr，经 _decode_payload 清洗后截断到前 ``limit`` 字符。"""
+    try:
+        raw = getattr(proc, "stderr", b"") or b""
+    except Exception:
+        return ""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = _decode_payload(bytes(raw))
+        except Exception:
+            text = ""
+    else:
+        text = str(raw)
+    if not isinstance(text, str):
+        return ""
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
 def transcribe_local_video_audio(
     video_path,
     work_dir,
@@ -3912,27 +3971,58 @@ def transcribe_local_video_audio(
         return t
 
     try:
-        # 1. 提取 16kHz 单声道 WAV（无音轨的视频这里会非 0 或空文件）
-        t1 = _eff_timeout(20.0)
-        if t1 <= 0:
-            return "", "视频分析超时"
-        p1 = run_fn(
-            [
-                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-nostdin", "-protocol_whitelist", "file",
-                "-i", os.path.abspath(str(video_path)),
-                "-vn", "-t", str(int(max_seconds or 180)),
-                "-ac", "1", "-ar", "16000", "-f", "wav",
-                wav_path,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=t1,
-            **_hidden_subprocess_kwargs(),
-        )
-        if getattr(p1, "returncode", 1) != 0 or not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 1024:
-            return "", "无音轨或音频为空"
+        asr_in_path = ""
+        # 0. SILK 早识别：pilk 缺失/解码失败时直接返回明确原因，绝不把 .silk 喂给必败的 ffmpeg。
+        try:
+            with open(video_path, "rb") as _fh:
+                _head = _fh.read(16)
+        except OSError:
+            _head = b""
+        if os.path.splitext(str(video_path))[1].lower() == ".silk" or b"#!SILK_V3" in _head:
+            if not _silk_to_wav_16k(str(video_path), wav_path):
+                return "", "SILK 未解码为 WAV（缺少 pilk 或解码失败）"
+            asr_in_path = wav_path
+
+        # 1. 提取 16kHz 单声道 WAV；输入本身已是标准 WAV 时直接旁路 ffmpeg（绝不删除原文件）。
+        if (not asr_in_path
+                and os.path.splitext(str(video_path))[1].lower() == ".wav"):
+            try:
+                with wave.open(str(video_path), "rb") as _wf:
+                    _wav_ok = (
+                        _wf.getnchannels() == 1
+                        and _wf.getframerate() == 16000
+                        and _wf.getsampwidth() == 2
+                        and _wf.getnframes() > 0
+                        and (_wf.getnframes() / 16000.0) <= float(max_seconds or 180)
+                    )
+            except Exception:
+                _wav_ok = False
+            if _wav_ok:
+                asr_in_path = str(video_path)
+
+        if not asr_in_path:
+            t1 = _eff_timeout(20.0)
+            if t1 <= 0:
+                return "", "视频分析超时"
+            p1 = run_fn(
+                [
+                    ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                    "-nostdin", "-protocol_whitelist", "file",
+                    "-i", os.path.abspath(str(video_path)),
+                    "-vn", "-t", str(int(max_seconds or 180)),
+                    "-ac", "1", "-ar", "16000", "-f", "wav",
+                    wav_path,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=t1,
+                **_hidden_subprocess_kwargs(),
+            )
+            if getattr(p1, "returncode", 1) != 0 or not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 1024:
+                _err = _proc_stderr_brief(p1)
+                return "", ("无音轨或音频为空: " + _err) if _err else "无音轨或音频为空"
+            asr_in_path = wav_path
 
         # 2. 调用本机 faster-whisper 听写脚本（CPU int8，不抢显存）
         t2 = _eff_timeout(timeout)
@@ -3942,7 +4032,7 @@ def transcribe_local_video_audio(
             [
                 str(asr_python),
                 str(asr_script),
-                "--in", wav_path,
+                "--in", asr_in_path,
                 "--model", str(asr_model),
                 "--json", json_path,
                 "--lang", "zh",
@@ -3955,7 +4045,8 @@ def transcribe_local_video_audio(
             **_hidden_subprocess_kwargs(),
         )
         if getattr(p2, "returncode", 1) != 0 or not os.path.isfile(json_path):
-            return "", "本机听写未返回结果"
+            _err = _proc_stderr_brief(p2)
+            return "", ("本机听写未返回结果: " + _err) if _err else "本机听写未返回结果"
         with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f) or {}
         lines = data.get("lines") or []

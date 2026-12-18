@@ -1187,11 +1187,23 @@ def install_inbound(ctx):
             local_id = int(msg.get("local_id") or 0)
             if not local_id:
                 return None
-            with _媒体类型锁("语音"):
-                return dl.download_voice(
-                    username, local_id, save_dir=folder,
-                    shard=msg.get("shard"), to_wav=True,
-                )
+
+            def _取一次():
+                with _媒体类型锁("语音"):
+                    return dl.download_voice(
+                        username, local_id, save_dir=folder,
+                        shard=msg.get("shard"), to_wav=True,
+                    )
+
+            # 微信 4.x 先写 message_*.db，media_*.db 的 VoiceInfo 常晚几百毫秒到几秒才可查。
+            # 退避重试最多共 4 次（累计等待 2.7 秒）；sleep 必须在锁外，绝不持锁空等。
+            path = _取一次()
+            for 间隔 in (0.4, 0.8, 1.5):
+                if path:
+                    break
+                time.sleep(间隔)
+                path = _取一次()
+            return path
         except Exception as e:
             log("语音落盘失败（降级为时长）：", repr(e))
             return None
@@ -1199,6 +1211,11 @@ def install_inbound(ctx):
     def _语音转写线程(msg, listener, meta):
         """后台下载 + 转写语音；失败用 [语音 X秒] 优雅降级，绝不阻塞监听。"""
         username = msg.get("username") or ""
+        _voice_queued_ts = time.time()
+        try:
+            _voice_queued_ts = float(msg.get("_voice_queued_ts") or _voice_queued_ts)
+        except (TypeError, ValueError, AttributeError):
+            pass
         文 = ""
         try:
             with _媒体后台解析槽():
@@ -1213,10 +1230,19 @@ def install_inbound(ctx):
                         log("语音转文字成功（%d 字，通道=%s）" % (len(文), vcfg.get("语音接口")))
                     else:
                         log("语音转文字降级（%s）" % (原因 or "无结果"))
+                else:
+                    log_warn(
+                        "inbound",
+                        "语音落盘为空（降级为时长）",
+                        event="media.voice_missing",
+                        chat=username,
+                        localId=msg.get("local_id"),
+                    )
         except Exception:
             log("语音转写线程出错（降级为时长）：", traceback.format_exc(limit=2))
         try:
             m2 = dict(msg)
+            m2["_voice_queued_ts"] = _voice_queued_ts
             m2["type"] = "文本"
             if 文:
                 m2["content"] = "[语音 %d秒]：%s" % (
@@ -2940,6 +2966,17 @@ def install_inbound(ctx):
                 # 这种宁可沉默，也别把一分钟前的话再发一遍。
                 if create_time:
                     龄 = time.time() - create_time
+                    if _重投 and msg.get("_voice_queued_ts"):
+                        try:
+                            _voice_queued_ts = float(msg.get("_voice_queued_ts") or 0)
+                        except (TypeError, ValueError):
+                            _voice_queued_ts = 0.0
+                        if _voice_queued_ts > 0:
+                            # 重投语音按「进入后台转写前的原始延迟」判龄，正常的排队+听写
+                            # 耗时不再把消息误判成过期；但极端滞后（>180 秒）仍按过期丢弃。
+                            龄 = max(0.0, _voice_queued_ts - create_time)
+                            if time.time() - _voice_queued_ts > 180:
+                                龄 = time.time() - create_time
                     if 龄 > CFG.get("群过期秒", 90):
                         _上报群友样本(chat, username, [{"sid": sender, "谁": nickname or "", "文": content}])
                         log("群消息过期（%.0f 秒前的），不回：%s" % (龄, chat))
