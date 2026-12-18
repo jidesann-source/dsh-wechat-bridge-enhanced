@@ -177,6 +177,11 @@
     background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
     border-radius: 10px; padding: 10px 16px; font-size: 13px; max-width: 420px;
   }
+
+  /* 嵌入模式（Web 控制台 iframe）与待审池 */
+  body.embedded .topbar .brand { display: none; }
+  body.embedded .topbar { padding: 8px 14px; }
+  .pending-stats { font-size: 12px; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -190,8 +195,10 @@
     <button class="tab active" data-tab="library">图库与 AI 重标</button>
     <button class="tab" data-tab="history">历史画图收图</button>
     <button class="tab" data-tab="batch">人设批量造表情</button>
+    <button class="tab" data-tab="pending">偷图待审池 <span class="badge hidden" id="pendingTabBadge">0</span></button>
   </nav>
   <div class="top-right">
+    <button class="sm hidden" id="openNewTabBtn" title="在新标签页全屏打开工作台">↗ 新标签打开</button>
     <span class="pill" id="drawStatusPill"><span class="dot" id="drawDot"></span><span id="drawStatusText">画图队列检测中…</span></span>
     <button class="sm" id="uploadTriggerBtn">＋ 上传表情</button>
     <input type="file" id="uploadInput" accept=".jpg,.jpeg,.png,.gif,.webp" multiple class="hidden">
@@ -332,6 +339,19 @@
         </div>
       </div>
     </div>
+  </section>
+
+  <!-- ================= TAB 4：偷图待审池 ================= -->
+  <section id="tab-pending" class="hidden">
+    <div class="toolbar">
+      <strong id="pendingStatsText" class="pending-stats">待审 0 张 · 已收藏总数 0 · 今日 +0 · 已拉黑 0 张</strong>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-left:auto;">
+        <button class="sm" id="refreshPendingBtn">刷新待审</button>
+        <button class="primary sm" id="approveAllPendingBtn">✓ 全部收入</button>
+        <button class="danger sm" id="rejectAllPendingBtn">✗ 全部清空并拉黑</button>
+      </div>
+    </div>
+    <div class="grid" id="pendingGrid"></div>
   </section>
 </main>
 
@@ -605,8 +625,18 @@ function toast(msg, kind) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 3600)
 }
 
+const WORKBENCH_URL_PARAMS = (() => {
+  try { return new URLSearchParams(location.search) } catch { return new URLSearchParams() }
+})()
+const WORKBENCH_TABS = ['library', 'history', 'batch', 'pending']
+const INITIAL_TAB = (() => {
+  const t = String(WORKBENCH_URL_PARAMS.get('tab') || '').trim()
+  return WORKBENCH_TABS.includes(t) ? t : 'library'
+})()
+const EMBED_MODE = WORKBENCH_URL_PARAMS.get('embed') === '1'
+
 const state = {
-  tab: 'library',
+  tab: INITIAL_TAB,
   packs: [],
   activePackId: 'dsh-meme-user',
   q: '',
@@ -629,6 +659,8 @@ const state = {
   lastBatchGridFingerprint: '',
   personasData: null,
   selectedEmotions: new Set(['happy','angry','sad','shy','speechless','surprised','confused','like']),
+  pendingItems: [],
+  pendingStats: null,
 }
 
 // ---------- 初始化与轮询 ----------
@@ -676,9 +708,30 @@ function handleVisibilityChange() {
   void pollBackground()
 }
 
+function applyTab(tab) {
+  const next = WORKBENCH_TABS.includes(tab) ? tab : 'library'
+  state.tab = next
+  document.querySelectorAll('.tab').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === next)
+  })
+  for (const id of WORKBENCH_TABS) {
+    const sec = $('tab-' + id)
+    if (sec) sec.classList.toggle('hidden', next !== id)
+  }
+  if (next === 'history') loadHistoryDraws()
+  if (next === 'batch' && !state.personasData) loadPersonasForBatch()
+  if (next === 'pending') loadPendingStickers({ render: true })
+}
+
 async function boot() {
   bindEvents()
   try {
+    if (EMBED_MODE) {
+      document.body.classList.add('embedded')
+      const newTabBtn = $('openNewTabBtn')
+      if (newTabBtn) newTabBtn.classList.remove('hidden')
+    }
+    if (INITIAL_TAB !== 'library') applyTab(INITIAL_TAB)
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', handleVisibilityChange)
     }
@@ -693,6 +746,7 @@ async function boot() {
     isolate(loadPacks),
     isolate(loadLibrary),
     isolate(loadPersonasForBatch),
+    isolate(loadPendingStickers),
   ])
 }
 
@@ -900,6 +954,109 @@ function updateBatchSelectBar() {
   const n = state.selected.size
   $('selectedCount').textContent = n
   $('selectBatchBar').classList.toggle('hidden', n === 0)
+}
+
+// ---------- Tab 4 偷图待审池 ----------
+let pendingSeq = 0
+
+function updatePendingBadge(count) {
+  const badge = $('pendingTabBadge')
+  if (!badge) return
+  const n = Math.max(0, Number(count) || 0)
+  badge.textContent = String(n)
+  badge.classList.toggle('hidden', n <= 0)
+  badge.classList.toggle('warn', n > 0)
+}
+
+function renderPendingGrid() {
+  const grid = $('pendingGrid')
+  if (!grid) return
+  const list = Array.isArray(state.pendingItems) ? state.pendingItems : []
+  if (!list.length) {
+    grid.innerHTML = '<div class="empty" style="grid-column:1/-1;">当前待审池为空。当开启“偷图先入待审池”后，自动或主动偷到的表情包会先进入这里等你审核。</div>'
+    return
+  }
+  grid.innerHTML = ''
+  for (const item of list) {
+    const card = document.createElement('div')
+    card.className = 'card'
+    card.innerHTML = `
+      <div class="thumb-wrap"><img src="${esc(withToken(item.url))}" alt="${esc(item.caption || '')}" loading="lazy"></div>
+      <div class="card-body">
+        <div class="card-head">
+          <span class="tag-pill">${esc(item.tag || 'wechat')}</span>
+          <span class="badge">${esc(item.source || '待审')}</span>
+        </div>
+        <div class="card-cap">[${esc(item.tag || 'wechat')}] ${esc(item.caption || '（无标题）')}</div>
+        <div class="card-kw" title="${esc(item.fromChat || '')}">来源：${esc(item.fromChat || '未知')}${item.personaName ? ' · 人设：' + esc(item.personaName) : ''}</div>
+        <div class="card-acts">
+          <button class="primary sm approve-btn">✓ 收入</button>
+          <button class="sm danger reject-btn">✗ 拒绝并拉黑</button>
+        </div>
+      </div>`
+    card.querySelector('.approve-btn').onclick = async (e) => {
+      const btn = e.currentTarget
+      if (btn.disabled) return
+      btn.disabled = true
+      try {
+        const r = await apiPost('/stolen-stickers/pending/approve', { md5: item.md5 })
+        if (r && r.ok) {
+          toast(r.说 || '已收入图库', 'ok')
+          await Promise.all([loadPacks(), loadLibrary(), loadPendingStickers({ render: true })])
+        } else {
+          toast('收入失败：' + pickErr(r, '未知错误'), 'err')
+        }
+      } catch (err) {
+        toast('收入失败：' + pickErr(err, '网络异常'), 'err')
+      } finally {
+        btn.disabled = false
+      }
+    }
+    card.querySelector('.reject-btn').onclick = async (e) => {
+      const btn = e.currentTarget
+      if (btn.disabled) return
+      btn.disabled = true
+      try {
+        const r = await apiPost('/stolen-stickers/pending/reject', { md5: item.md5, block: true })
+        if (r && r.ok) {
+          toast(r.说 || '已拒绝并拉黑', 'ok')
+          await loadPendingStickers({ render: true })
+        } else {
+          toast('拒绝失败：' + pickErr(r, '未知错误'), 'err')
+        }
+      } catch (err) {
+        toast('拒绝失败：' + pickErr(err, '网络异常'), 'err')
+      } finally {
+        btn.disabled = false
+      }
+    }
+    grid.appendChild(card)
+  }
+}
+
+async function loadPendingStickers(options = {}) {
+  const seq = ++pendingSeq
+  try {
+    const r = await apiGet('/stolen-stickers')
+    if (seq !== pendingSeq) return
+    if (!r || !r.ok) return
+    const list = Array.isArray(r.pending) ? r.pending : []
+    state.pendingItems = list
+    state.pendingStats = r.stats || {}
+    const count = Number(r.pendingCount != null ? r.pendingCount : list.length) || 0
+    updatePendingBadge(count)
+    const stats = state.pendingStats || {}
+    const statsText = $('pendingStatsText')
+    if (statsText) {
+      const totalN = Number(stats.total) || 0
+      const todayN = Number(stats.todayCount) || 0
+      const blockedN = Number(r.blockedCount != null ? r.blockedCount : stats.blockedCount) || 0
+      statsText.textContent = `待审 ${count} 张 · 已收藏总数 ${totalN} · 今日 +${todayN} · 已拉黑 ${blockedN} 张`
+    }
+    if (options.render || state.tab === 'pending') renderPendingGrid()
+  } catch (e) {
+    console.warn('[workbench] loadPendingStickers failed', e)
+  }
 }
 
 // ---------- 右侧编辑器抽屉 ----------
@@ -1210,7 +1367,7 @@ async function pollBackground() {
   }
   bgPollInFlight = true
   try {
-    await Promise.allSettled([pollDrawStatus(), pollRetagStatus()])
+    await Promise.allSettled([pollDrawStatus(), pollRetagStatus(), loadPendingStickers()])
   } finally {
     bgPollInFlight = false
     if (bgPollImmediate) {
@@ -1225,21 +1382,65 @@ async function pollBackground() {
 // ---------- 事件绑定 ----------
 function bindEvents() {
   document.querySelectorAll('.tab').forEach((btn) => {
-    btn.onclick = () => {
-      state.tab = btn.dataset.tab
-      document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn))
-      $('tab-library').classList.toggle('hidden', state.tab !== 'library')
-      $('tab-history').classList.toggle('hidden', state.tab !== 'history')
-      $('tab-batch').classList.toggle('hidden', state.tab !== 'batch')
-      if (state.tab === 'history') loadHistoryDraws()
-      if (state.tab === 'batch' && !state.personasData) loadPersonasForBatch()
-    }
+    btn.onclick = () => applyTab(btn.dataset.tab)
   })
+
+  const openNewTabBtn = $('openNewTabBtn')
+  if (openNewTabBtn) openNewTabBtn.onclick = () => {
+    try {
+      const target = new URL(location.href)
+      target.searchParams.delete('embed')
+      target.searchParams.set('tab', state.tab || 'library')
+      window.open(target.toString(), '_blank', 'noopener')
+    } catch {}
+  }
+
+  const refreshPendingBtn = $('refreshPendingBtn')
+  if (refreshPendingBtn) refreshPendingBtn.onclick = () => loadPendingStickers({ render: true })
+  const approveAllPendingBtn = $('approveAllPendingBtn')
+  if (approveAllPendingBtn) approveAllPendingBtn.onclick = async () => {
+    if (approveAllPendingBtn.disabled) return
+    if (!confirm('确定把待审池中的所有图片全部收入图库吗？')) return
+    approveAllPendingBtn.disabled = true
+    try {
+      const r = await apiPost('/stolen-stickers/pending/approve', { all: true })
+      if (r && r.ok) {
+        toast(r.说 || '已全部收入图库', 'ok')
+        await Promise.all([loadPacks(), loadLibrary(), loadPendingStickers({ render: true })])
+      } else {
+        toast('全部收入失败：' + pickErr(r, '未知错误'), 'err')
+      }
+    } catch (e) {
+      toast('全部收入失败：' + pickErr(e, '网络异常'), 'err')
+    } finally {
+      approveAllPendingBtn.disabled = false
+    }
+  }
+  const rejectAllPendingBtn = $('rejectAllPendingBtn')
+  if (rejectAllPendingBtn) rejectAllPendingBtn.onclick = async () => {
+    if (rejectAllPendingBtn.disabled) return
+    if (!confirm('确定清空待审池并拉黑全部指纹吗？')) return
+    rejectAllPendingBtn.disabled = true
+    try {
+      const r = await apiPost('/stolen-stickers/pending/reject', { all: true, block: true })
+      if (r && r.ok) {
+        toast(r.说 || '已清空待审池并拉黑', 'ok')
+        await loadPendingStickers({ render: true })
+      } else {
+        toast('清空失败：' + pickErr(r, '未知错误'), 'err')
+      }
+    } catch (e) {
+      toast('清空失败：' + pickErr(e, '网络异常'), 'err')
+    } finally {
+      rejectAllPendingBtn.disabled = false
+    }
+  }
 
   $('refreshBtn').onclick = () => {
     checkMigration()
     loadPacks()
     loadLibrary()
+    loadPendingStickers()
     if (state.tab === 'history') loadHistoryDraws()
     if (state.tab === 'batch') loadPersonasForBatch()
   }
