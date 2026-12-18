@@ -139,6 +139,10 @@ Write-Host "=== 5i. Node: deep audit regression tests ===" -ForegroundColor Cyan
 & $node --test "$root\tests\test_deep_audit_w1a.mjs" "$root\tests\test_deep_audit_w2a.mjs" "$root\tests\test_deep_audit_w2b.mjs" "$root\tests\test_deep_audit_w3a.mjs" "$root\tests\test_deep_audit_w3b.mjs" "$root\tests\test_deep_audit_r45_node_core.mjs" "$root\tests\test_deep_audit_r45_fe_state.mjs" "$root\tests\test_deep_audit_r45_fe_wb.mjs" | Select-Object -Last 10
 if ($LASTEXITCODE -ne 0) { throw "Node deep audit regression tests failed" }
 
+Write-Host "=== 5j. Node: meme dedup hardening tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_meme_dedup_hardening.mjs" | Select-Object -Last 10
+if ($LASTEXITCODE -ne 0) { throw "test_meme_dedup_hardening.mjs failed" }
+
 Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green
 
 $gitDir = Join-Path $root ".git"
