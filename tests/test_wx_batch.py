@@ -1653,26 +1653,80 @@ def test_ai_pingpong_wrapup_and_strict_human_at_release():
     assert blk_at is False and reason_at == "human_release"
 
 
-def test_ai_pingpong_keep_alive_no_cap():
-    """模型附带 keep_alive=True 时不设上限且不熄火；不附时才进入停火冷却。"""
+def test_ai_pingpong_opt01_keep_alive_limit_and_non_at_human_reset():
+    """OPT-01：连续 [继续聊] 最多 1 次，第 2 次硬拦截停火；无 @我 路人插话不清零 ai_streak。"""
     ai_set = frozenset({"wxid_ai1"})
     is_master = lambda sid, name: sid == "wxid_master"
     r_ai = {"t": 1000.0, "谁": "丢了只猫", "文": "再来", "at": False, "sid": "wxid_ai1"}
 
-    st = None
-    for i in range(6):
-        blk, _, _, st, tag = check_pingpong_gate(st, [r_ai], 1000.0 + i * 10, ai_set, is_master, ai_limit=2, cool_sec=300)
-        assert blk is False
-        assert tag["wrapup"] is (i >= 1)
-        st = record_pingpong_reply(st, tag, 1002.0 + i * 10, ai_limit=2, cool_sec=300, keep_alive=True)
-        assert st["muted_until"] == 0.0
-        assert st["ai_streak"] == i + 1
+    # 第 1 轮：AI 回一句附 [继续聊]，第一次续聊成功并计数 1
+    blk, _, _, st, tag = check_pingpong_gate(None, [r_ai], 1000.0, ai_set, is_master, ai_limit=2, cool_sec=300)
+    assert blk is False
+    st = record_pingpong_reply(st, tag, 1002.0, ai_limit=2, cool_sec=300, keep_alive=True)
+    assert st["ai_streak"] == 1
+    assert st["keep_alive_used"] == 1
+    assert st["keep_alive"] is True
+    assert st["muted_until"] == 0.0
 
-    # 下一轮模型决定收尾（keep_alive=False）：正常挂停火
-    blk, _, _, st, tag = check_pingpong_gate(st, [r_ai], 1060.0, ai_set, is_master, ai_limit=2, cool_sec=300)
-    assert blk is False and tag["wrapup"] is True
-    st = record_pingpong_reply(st, tag, 1062.0, ai_limit=2, cool_sec=300, keep_alive=False)
-    assert st["muted_until"] > 1062.0 and st["mute_kind"] == "ai_list"
+    # 第 2 轮：续聊放行一轮；再附 [继续聊] 时已达上限（1），忽略并挂停火冷却
+    blk, _, _, st, tag = check_pingpong_gate(st, [r_ai], 1010.0, ai_set, is_master, ai_limit=2, cool_sec=300)
+    assert blk is False and tag["only_ai"] is True
+    st = record_pingpong_reply(st, tag, 1012.0, ai_limit=2, cool_sec=300, keep_alive=True)
+    assert st["ai_streak"] == 2
+    assert st["keep_alive_used"] == 1
+    assert st["keep_alive"] is False
+    assert st["muted_until"] == 1012.0 + 300
+    assert st["mute_kind"] == "ai_list"
+    # 冷却期内 AI 再发话被硬拦截
+    blk, reason, _, _, _ = check_pingpong_gate(st, [r_ai], 1015.0, ai_set, is_master, ai_limit=2, cool_sec=300)
+    assert blk is True and reason == "ai_list"
+
+
+def test_ai_pingpong_opt01_casual_human_does_not_reset_or_block_stop():
+    """OPT-01：非停火期 ai_streak==1 时，路人无 @我 的消息/表情包不重置；随后 AI 再发仍触发停火。"""
+    ai_set = frozenset({"wxid_ai1"})
+    is_master = lambda sid, name: sid == "wxid_master"
+    r_ai = {"t": 1100.0, "谁": "丢了只猫", "文": "还敢接", "at": False, "sid": "wxid_ai1"}
+    st = {"ai_streak": 1, "last_reply_at": 1000.0, "muted_until": 0.0, "mute_kind": "", "keep_alive_used": 1}
+
+    # 路人随手发普通消息 / 表情包（无 @我）→ 闸门放行，但 ai_streak / keep_alive_used 都不清零
+    for r_casual in (
+        {"t": 1010.0, "谁": "路人甲", "文": "路过", "at": False, "sid": "wxid_casual"},
+        {"t": 1010.0, "谁": "路人乙", "文": "（图）", "at": False, "sid": "wxid_casual2", "图": ["x.png"]},
+    ):
+        blk, _, _, st_next, tag = check_pingpong_gate(
+            st, [r_casual], 1015.0, ai_set, is_master, ai_limit=2, cool_sec=300)
+        assert blk is False and tag["only_ai"] is False
+        assert st_next["ai_streak"] == 1
+        assert st_next["keep_alive_used"] == 1
+        assert st_next["muted_until"] == 0.0
+
+    # 随后标记 AI 再发：达阈值前提示收尾，不发 [继续聊] 则落停火
+    blk, _, _, st2, tag2 = check_pingpong_gate(st, [r_ai], 1020.0, ai_set, is_master, ai_limit=2, cool_sec=300)
+    assert blk is False and tag2["only_ai"] is True and tag2["wrapup"] is True
+    st3 = record_pingpong_reply(st2, tag2, 1022.0, ai_limit=2, cool_sec=300, keep_alive=False)
+    assert st3["ai_streak"] == 2
+    assert st3["muted_until"] == 1022.0 + 300
+    # 即使再附 [继续聊] 也已被停火拦下
+    blk, reason, _, _, _ = check_pingpong_gate(st3, [r_ai], 1030.0, ai_set, is_master, ai_limit=2, cool_sec=300)
+    assert blk is True and reason == "ai_list"
+
+
+def test_ai_pingpong_opt01_master_or_human_at_resets_streak_and_keep_alive():
+    """OPT-01：非停火期主人发言或真人 @我，立即清零 ai_streak 与 keep_alive_used。"""
+    ai_set = frozenset({"wxid_ai1"})
+    is_master = lambda sid, name: sid == "wxid_master"
+    base = {"ai_streak": 2, "last_reply_at": 1000.0, "muted_until": 0.0, "mute_kind": "",
+            "keep_alive": True, "keep_alive_used": 1}
+    r_master = {"t": 1010.0, "谁": "主人", "文": "好了别吵了", "at": False, "sid": "wxid_master"}
+    r_human_at = {"t": 1010.0, "谁": "路人", "文": "@小鲸鱼 你说呢", "at": True, "sid": "wxid_h1"}
+    for r in (r_master, r_human_at):
+        blk, _, _, st, _ = check_pingpong_gate(
+            base, [r], 1015.0, ai_set, is_master, ai_limit=2, cool_sec=300)
+        assert blk is False
+        assert st["ai_streak"] == 0
+        assert st["keep_alive_used"] == 0
+        assert st["muted_until"] == 0.0
 
 
 def test_load_save_bridge_cursor_roundtrip_and_prune():

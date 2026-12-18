@@ -339,7 +339,7 @@ test('接线校验：各出站出口传 hardAvoidKeys；手动 /send 只接通 a
 
 // ---------- 工具回执分叉：wx_meme / wx_say ----------
 
-function 造工具环境({ 摘结果, 人设表情 = [] }) {
+function 造工具环境({ 摘结果, 人设表情 = [], 摘表情标记Fn }) {
   const specs = new Map()
   const 压入 = []
   const 调用 = { 摘选项: [], 硬避重参数: [], 避重参数: [], 记最近: [], 记账: [] }
@@ -377,6 +377,7 @@ function 造工具环境({ 摘结果, 人设表情 = [] }) {
     摘贴纸引用: (text) => ({ 文本: String(text == null ? '' : text), 图: [], 丢弃: [] }),
     摘表情标记: (text, 选项) => {
       调用.摘选项.push({ text, 选项: 选项 || {} })
+      if (typeof 摘表情标记Fn === 'function') return 摘表情标记Fn(text, 选项)
       return { ...摘结果 }
     },
     记账: (m) => { 调用.记账.push(String(m)) },
@@ -468,4 +469,78 @@ test('MD-02：wx_say 纯图（无正文）硬冷却时拦截并给未冷却候�
   assert.match(r.说, /15 分钟冷却中/)
   assert.match(r.说, /可改用/)
   assert.equal(压入.length, 0, '纯图被硬冷却拦截时不得发出空文字或旧图')
+})
+
+
+test('OPT-02：wx_say 连续配图节流——同聊连发 2 张后第 3 次仅文字，第 4 次恢复；纯文字清零；wx_meme 豁免', async () => {
+  const 图 = { caption: '开心', tag: 'happy', keywords: '开心', path: 'dedup-persona-pack/memes/happy/a.png', url: 'http://x/a.png', hash: 'a'.repeat(40), dhash: DH_A, ahash: AH_A }
+  const { specs, 压入, rt } = 造工具环境({
+    人设表情: [图],
+    摘表情标记Fn: (text) => {
+      const has = /\[表情:/.test(text)
+      return has
+        ? { 文本: String(text).replace(/\[表情:[^\]]*\]/g, '').trim(), 图: [图], 命中: ['开心'], 命中路径: [图.path], 丢弃: [], 冷却拦截: [], 已替换: [] }
+        : { 文本: String(text || ''), 图: [], 命中: [], 命中路径: [], 丢弃: [], 冷却拦截: [], 已替换: [] }
+    },
+  })
+  const say = specs.get('wx_say')
+  const meme = specs.get('wx_meme')
+  const ex = { agent: { session: { id: 'opt02-sess' } } }
+
+  // 第 1、2 次：文字+图均发出，连续配图轮数 -> 2
+  for (let i = 1; i <= 2; i++) {
+    const r = await say.execute({ text: `第${i}句`, meme: '开心' }, ex)
+    assert.equal(r.ok, true, JSON.stringify(r))
+    assert.equal(压入.length, i)
+    assert.equal(压入[压入.length - 1].images.length, 1, `第 ${i} 次应附带图片`)
+    assert.equal(压入[压入.length - 1].text, `第${i}句`)
+  }
+  assert.equal(rt.连续配图轮数.get('测试私聊'), 2)
+
+  // 第 3 次：超过上限，仅发文字并跳过配图，计数归零，回执给温和提示
+  const r3 = await say.execute({ text: '第3句', meme: '开心' }, ex)
+  assert.equal(r3.ok, true, JSON.stringify(r3))
+  assert.equal(压入.length, 3)
+  assert.equal(压入[2].images.length, 0, '第 3 次应静默跳过配图')
+  assert.equal(压入[2].text, '第3句')
+  assert.match(r3.说, /已发纯文字/)
+  assert.match(r3.说, /本次只发文字/)
+
+  // 第 4 次：计数已归零，恢复允许配图
+  const r4 = await say.execute({ text: '第4句', meme: '开心' }, ex)
+  assert.equal(r4.ok, true, JSON.stringify(r4))
+  assert.equal(压入.length, 4)
+  assert.equal(压入[3].images.length, 1, '第 4 次应恢复允许配图')
+
+  // 连续再配 1 次到上限后，穿插一次纯文字 wx_say({text})：计数归零，下一次带图正常放行
+  const r5 = await say.execute({ text: '第5句', meme: '开心' }, ex)
+  assert.equal(r5.ok, true)
+  assert.equal(压入[4].images.length, 1)
+  assert.equal(rt.连续配图轮数.get('测试私聊'), 2)
+  const r6 = await say.execute({ text: '只说话' }, ex)
+  assert.equal(r6.ok, true)
+  assert.equal(压入[5].images.length, 0)
+  assert.equal(rt.连续配图轮数.get('测试私聊'), 0)
+  const r7 = await say.execute({ text: '又说一句', meme: '开心' }, ex)
+  assert.equal(r7.ok, true)
+  assert.equal(压入[6].images.length, 1, '纯文字归零后应恢复允许配图')
+
+  // 单独调用 wx_meme 不受连续配图轮数拦截（即使当前已在节流点）
+  const r8 = await say.execute({ text: '连配一', meme: '开心' }, ex)
+  assert.equal(r8.ok, true)
+  assert.equal(rt.连续配图轮数.get('测试私聊'), 2)
+  const beforeMeme = 压入.length
+  const rm = await meme.execute({ meme: '开心' }, ex)
+  assert.equal(rm.ok, true, JSON.stringify(rm))
+  assert.equal(压入.length, beforeMeme + 1)
+  assert.equal(压入[压入.length - 1].images.length, 1, 'wx_meme 纯斗图豁免不受节流拦截')
+  assert.equal(rt.连续配图轮数.get('测试私聊'), 2, 'wx_meme 不应改动 wx_say 配图计数')
+  // 紧接着 wx_say 图文同带仍在节流点：本次只发文字、计数归零，再下一次恢复配图
+  const r9 = await say.execute({ text: '连配二', meme: '开心' }, ex)
+  assert.equal(r9.ok, true)
+  assert.equal(压入[压入.length - 1].images.length, 0)
+  assert.equal(rt.连续配图轮数.get('测试私聊'), 0)
+  const r10 = await say.execute({ text: '连配三', meme: '开心' }, ex)
+  assert.equal(r10.ok, true)
+  assert.equal(压入[压入.length - 1].images.length, 1)
 })

@@ -868,3 +868,85 @@ test('DN-12：agy 失败收尾 finally 清理活跃Trace，会话态 Map/Set 具
   assert.match(inSrc, /记有界Map\(agyChatKeysByChat/)
   assert.match(inSrc, /限有界Map\(本会话画像\)/)
 })
+
+
+test('OPT-03：群聊中主人 @其他群友且未点名自己时注入旁观轻提示；点名自己或私聊不注入', async () => {
+  const 提取文本 = (env) => env.捕获.map((p) => (p && Array.isArray(p.content)
+    ? p.content.map((c) => (c && c.text) || '').join('\n')
+    : String((p && p.content) || '')))
+  const 建带捕获入站 = (选项 = {}) => {
+    const 捕获 = []
+    const env = 建入站运行时({ ...选项, followup: async (payload) => { 捕获.push(payload) } })
+    return { ...env, 捕获 }
+  }
+
+  // 1) 群聊主人 @Less、atMe=false → 注入旁观轻提示（不硬拦截，仍送进 DSH）
+  {
+    const env = 建带捕获入站()
+    const r = await env.rt.转入消息({
+      text: '@Less 你个也够', chat: '测试群', chatType: 'group',
+      sender: '主人', senderId: 'owner', atMe: false,
+      traceId: 'tr_opt03_a', msgId: 'msg_opt03_a',
+    })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    const 文本 = 提取文本(env)[0] || ''
+    assert.match(文本, /\[旁观提示：主人正在 @群友 聊天，没叫你时优先直接输出 \[不回\]，别抢话\]/)
+    assert.ok(文本.includes('@Less 你个也够'))
+  }
+
+  // 2) 群聊主人 @鱼干拌白饭 且 atMe=true → 不注入旁观提示
+  {
+    const env = 建带捕获入站()
+    const r = await env.rt.转入消息({
+      text: '@鱼干拌白饭 看看这个', chat: '测试群', chatType: 'group',
+      sender: '主人', senderId: 'owner', atMe: true,
+      traceId: 'tr_opt03_b', msgId: 'msg_opt03_b',
+    })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    const 文本 = 提取文本(env)[0] || ''
+    assert.ok(!文本.includes('旁观提示：主人正在 @群友 聊天'))
+  }
+
+  // 3) 私聊场景 → 不注入旁观提示
+  {
+    const env = 建带捕获入站()
+    const r = await env.rt.转入消息({
+      text: '@Less 你个也够', chat: '测试私聊', chatType: 'private',
+      sender: '主人', senderId: 'owner', atMe: false,
+      traceId: 'tr_opt03_c', msgId: 'msg_opt03_c',
+    })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    const 文本 = 提取文本(env)[0] || ''
+    assert.ok(!文本.includes('旁观提示：主人正在 @群友 聊天'))
+  }
+
+  // 4) 群聊主人同时 @其他群友与当前人设点名触发词（atMe=false），命中本机/人设点名时也不注入旁观提示
+  {
+    const env = 建带捕获入站({
+      配置: { 点名触发词: ['小鲸鱼'] },
+      rt: { 当前本机微信名: '本机号' },
+    })
+    const r = await env.rt.转入消息({
+      text: '@Less 你别跟小鲸鱼学', chat: '测试群', chatType: 'group',
+      sender: '主人', senderId: 'owner', atMe: false,
+      traceId: 'tr_opt03_d', msgId: 'msg_opt03_d',
+    })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    const 文本 = 提取文本(env)[0] || ''
+    assert.ok(!文本.includes('旁观提示：主人正在 @群友 聊天'), '提及当前人设点名触发词时不应误判为旁观')
+  }
+
+  // 5) 批量群文案（「群名刚才在聊：\n[时] 主人：@Less ...」）且 atMe=false 同样注入旁观提示
+  {
+    const env = 建带捕获入站()
+    const batchText = '（「测试群」刚才在聊：\n[04:18] 主人：@Less 你个也够\n）\n（没点你名：想插话就自然接话，短说或连发几句都行）'
+    const r = await env.rt.转入消息({
+      text: batchText, chat: '测试群', chatType: 'group',
+      sender: '主人', senderId: 'owner', atMe: false,
+      traceId: 'tr_opt03_e', msgId: 'msg_opt03_e',
+    })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    const 文本 = 提取文本(env)[0] || ''
+    assert.match(文本, /\[旁观提示：主人正在 @群友 聊天，没叫你时优先直接输出 \[不回\]，别抢话\]/)
+  }
+})

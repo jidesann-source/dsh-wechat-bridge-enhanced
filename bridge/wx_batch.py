@@ -855,7 +855,8 @@ COOLDOWN_FACTOR = 1.4            # 连聊降温倍率：常态基准 ×1.4（上
 COOLDOWN_RESET_SEC = 180.0       # 超过 3 分钟没开口，连聊计数自动归零
 # AI 乒乓防线：专治同群多 AI 无限互聊，同时不拉黑（真人顶号与群友聊天零影响）。
 AI_PINGPONG_LIMIT = 2            # 与标记 AI 号纯互聊（无真人/主人插话）满 2 轮即停火
-AI_PINGPONG_COOL_SEC = 300.0     # 停火默认冷却 5 分钟（主人或真人插话立即提前解冻）
+AI_PINGPONG_COOL_SEC = 300.0     # 停火默认冷却 5 分钟（主人发言或真人 @我 即解冻）
+AI_PINGPONG_MAX_KEEP_ALIVE = 1   # 连续 [继续聊] 续聊上限；超限强制停火
 MENTION_SILENCE_SEC = 5.0        # 点名：只要静默 5 秒就发
 FLOOD_WINDOW_SEC = 60.0          # 刷屏看最近 60 秒
 FLOOD_MSG_COUNT = 8              # 近 60 秒 >= 8 条 = 刷屏
@@ -1222,6 +1223,7 @@ def _empty_pingpong_state():
         "last_reply_at": 0.0,
         "muted_until": 0.0,
         "mute_kind": "",
+        "keep_alive_used": 0,
     }
 
 
@@ -1305,6 +1307,7 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
             "muted_until": max(0.0, _数(state.get("muted_until"), 0.0)),
             "mute_kind": str(state.get("mute_kind") or ""),
             "keep_alive": bool(state.get("keep_alive")),
+            "keep_alive_used": max(0, _整(state.get("keep_alive_used"), 0)),
         })
 
     # 1. 已在停火冷却期
@@ -1324,8 +1327,9 @@ def check_pingpong_gate(state, rows, now, ai_accounts=None, is_master_fn=None,
     if cur["last_reply_at"] > 0.0 and (now - cur["last_reply_at"]) >= idle_reset:
         cur = _empty_pingpong_state()
 
-    if info["has_master"] or info["has_other_human"]:
+    if info["has_master"] or info["has_human_at"]:
         cur["ai_streak"] = 0
+        cur["keep_alive_used"] = 0
 
     if info["only_ai"] and cur["ai_streak"] >= n_ai and not cur.get("keep_alive"):
         if n_cool > 0.0:
@@ -1344,7 +1348,11 @@ def record_pingpong_reply(state, batch_tag, now,
                           ai_limit=AI_PINGPONG_LIMIT,
                           cool_sec=AI_PINGPONG_COOL_SEC,
                           keep_alive=False):
-    """小鲸鱼真实发出一条群回复后，更新乒乓计数；若 keep_alive=True 则尊重模型自主续聊，不挂停火冷却。"""
+    """真实发出一条群回复后更新乒乓计数；keep_alive 受 AI_PINGPONG_MAX_KEEP_ALIVE 上限约束。
+
+    仅当 keep_alive=True 且 keep_alive_used 未达上限时才续聊并递增；超限后忽略
+    [继续聊]，按正常规则在满轮时挂 muted_until。
+    """
     now = _数(now, 0.0)
     n_ai = max(0, _整(ai_limit, 0))
     n_cool = max(0.0, _数(cool_sec, 0.0))
@@ -1359,18 +1367,23 @@ def record_pingpong_reply(state, batch_tag, now,
             "muted_until": max(0.0, _数(state.get("muted_until"), 0.0)),
             "mute_kind": str(state.get("mute_kind") or ""),
             "keep_alive": bool(state.get("keep_alive")),
+            "keep_alive_used": max(0, _整(state.get("keep_alive_used"), 0)),
         })
 
     if batch_tag.get("only_ai"):
         cur["ai_streak"] += 1
         cur["last_reply_at"] = now
-        cur["keep_alive"] = bool(keep_alive)
-        if keep_alive:
+        max_ka = max(0, _整(AI_PINGPONG_MAX_KEEP_ALIVE, 1))
+        allowed_ka = bool(keep_alive and cur["keep_alive_used"] < max_ka)
+        cur["keep_alive"] = allowed_ka
+        if allowed_ka:
+            cur["keep_alive_used"] += 1
             cur["muted_until"] = 0.0
             cur["mute_kind"] = ""
-        elif cur["ai_streak"] >= n_ai and n_cool > 0.0:
-            cur["muted_until"] = now + n_cool
-            cur["mute_kind"] = "ai_list"
+        else:
+            if cur["ai_streak"] >= n_ai and n_cool > 0.0:
+                cur["muted_until"] = now + n_cool
+                cur["mute_kind"] = "ai_list"
         return cur
 
     # 有真人或主人参与的正常回复：彻底清零

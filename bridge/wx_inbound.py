@@ -27,7 +27,7 @@ from wx_batch import (plan_packages, batch_text, hint_for, detect_account_mentio
                      backoff_active, pacing_summary, TIER_FIXED, TIER_MENTION,
                      BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC, FLOOD_WINDOW_SEC,
                      HOT_WINDOW_SEC, COOLDOWN_RESET_SEC, JITTER_MAX,
-                     AI_PINGPONG_LIMIT, AI_PINGPONG_COOL_SEC,
+                     AI_PINGPONG_LIMIT, AI_PINGPONG_COOL_SEC, AI_PINGPONG_MAX_KEEP_ALIVE,
                      normalize_ai_accounts, check_pingpong_gate, record_pingpong_reply,
                      chat_target_matches, is_placeholder_chat_title,
                      match_popout_window, resolve_mention_aliases, build_self_names,
@@ -1930,8 +1930,14 @@ def install_inbound(ctx):
                     keep_alive=bool(continue_chat))
                 批乒乓态[chat] = _pp_after
         if _pp_after and float(_pp_after.get("muted_until") or 0) > now:
-            log("AI 乒乓停火触发（%s）：已与标记 AI 号连续互聊满轮 → 进入 %.0f 秒停火冷却（真人或主人发言即解冻）" % (
-                chat, float(_pp_after["muted_until"]) - now))
+            _ka_max = max(0, int(AI_PINGPONG_MAX_KEEP_ALIVE))
+            if continue_chat and not _pp_after.get("keep_alive") and int(_pp_after.get("keep_alive_used") or 0) >= _ka_max:
+                log("AI 乒乓续聊拦截（%s）：已达续聊上限（%d/%d），强制停火 %.0f 秒" % (
+                    chat, int(_pp_after.get("keep_alive_used") or 0), _ka_max,
+                    float(_pp_after["muted_until"]) - now))
+            else:
+                log("AI 乒乓停火触发（%s）：已与标记 AI 号连续互聊满轮 → 进入 %.0f 秒停火冷却（主人发言或真人 @我 即解冻）" % (
+                    chat, float(_pp_after["muted_until"]) - now))
         elif continue_chat and _pp_after and _pp_after.get("ai_streak"):
             _cnt = int(_pp_after.get("ai_streak") or 0)
             log("AI 乒乓续聊（%s）：模型附带 [继续聊]，本轮不熄火（已连聊 %d 轮）" % (chat, _cnt))
@@ -1972,17 +1978,25 @@ def install_inbound(ctx):
             log("批反馈（%s）：连续 %d 批 [不回]（满 %d 批开始退避）" % (chat, 新, BACKOFF_STREAK))
 
     def _记续聊(chat, batchId=""):
-        """宿主末尾收尾附带 [继续聊] 时，撤销刚挂上的乒乓停火冷却。"""
+        """宿主末尾收尾附带 [继续聊] 时，撤销刚挂上的乒乓停火冷却（受 AI_PINGPONG_MAX_KEEP_ALIVE 上限约束，不在此处双计计数）。"""
         if not chat or chat not in (CFG.get("批量群") or []):
             return
         with 批锁:
             st = 批乒乓态.get(chat)
             if isinstance(st, dict):
-                st["keep_alive"] = True
-                if float(st.get("muted_until") or 0) > time.time():
-                    st["muted_until"] = 0.0
-                    st["mute_kind"] = ""
-                    log("AI 乒乓续聊（%s）：收到末尾 [继续聊]，撤销本轮停火冷却" % chat)
+                used = int(st.get("keep_alive_used") or 0)
+                max_ka = max(0, int(AI_PINGPONG_MAX_KEEP_ALIVE))
+                if used < max_ka:
+                    st["keep_alive"] = True
+                    if float(st.get("muted_until") or 0) > time.time():
+                        st["muted_until"] = 0.0
+                        st["mute_kind"] = ""
+                        log("AI 乒乓续聊（%s）：收到末尾 [继续聊]，撤销本轮停火冷却（已连续续聊 %d/%d 次）" % (chat, used + 1, max_ka))
+                else:
+                    st["keep_alive"] = False
+                    if float(st.get("muted_until") or 0) > time.time():
+                        st["mute_kind"] = st.get("mute_kind") or "ai_list"
+                    log("AI 乒乓续聊拦截（%s）：已达续聊上限（%d/%d），强制停火" % (chat, used, max_ka))
 
     def _应用桥接反馈(events):
         """消费宿主 /outbox 带回的反馈（向后兼容：老宿主没有这个字段就什么都不做）。"""
@@ -2452,7 +2466,7 @@ def install_inbound(ctx):
                                     批.pop(chat, None)
                         if send_rows:
                             _上报群友样本(chat, task.get("id") or "", send_rows)
-                        log("AI 乒乓停火（%s）：拦截与标记 AI 号的连续互聊（剩余冷却 %.0f 秒；真人/主人说话即解冻）" % (
+                        log("AI 乒乓停火（%s）：拦截与标记 AI 号的连续互聊（剩余冷却 %.0f 秒；主人发言或真人 @我 即解冻）" % (
                             chat, pp_rem))
                         continue
                     task["点名"] = any(bool(r.get("at")) for r in send_rows)
