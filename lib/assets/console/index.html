@@ -1,14 +1,110 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>微信桥 · Web 控制台</title>
+<link rel="stylesheet" href="/dsh-wechat-bridge/console/assets/console.css">
 </head>
 <body>
-<main id="app">
-  <h1>微信桥控制台</h1>
-  <p>控制台静态壳占位页（Batch 1）。</p>
-</main>
+<div id="appShell" class="app-shell">
+  <aside id="sidebar" class="sidebar" aria-label="控制台导航">
+    <div class="sidebar-brand">
+      <span class="brand-mark">微</span>
+      <div class="brand-text">
+        <strong>微信桥控制台</strong>
+        <small>Web Console</small>
+      </div>
+    </div>
+    <nav id="nav" class="nav">
+      <a class="nav-item active" href="#overview" data-tab="overview">
+        <span class="nav-icon">◎</span><span class="nav-label">总览与会话</span>
+      </a>
+      <a class="nav-item" href="#personas" data-tab="personas">
+        <span class="nav-icon">◈</span><span class="nav-label">人设与群管</span>
+      </a>
+      <a class="nav-item" href="#capabilities" data-tab="capabilities">
+        <span class="nav-icon">✦</span><span class="nav-label">能力与集成</span>
+      </a>
+      <a class="nav-item" href="#memory" data-tab="memory">
+        <span class="nav-icon">▤</span><span class="nav-label">记忆与档案</span>
+      </a>
+      <a class="nav-item" href="#workbench" data-tab="workbench">
+        <span class="nav-icon">▦</span><span class="nav-label">表情包工作台</span>
+      </a>
+      <a class="nav-item" href="#ops" data-tab="ops">
+        <span class="nav-icon">⌘</span><span class="nav-label">运维与诊断</span>
+      </a>
+    </nav>
+    <div class="sidebar-foot">
+      <span id="sidebarVersion" class="dim">微信桥</span>
+      <span id="sidebarState" class="dim">读取中…</span>
+    </div>
+  </aside>
+  <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
+
+  <div class="main-wrap">
+    <header id="topbar" class="topbar">
+      <div class="topbar-left">
+        <button id="menuBtn" class="btn icon-btn menu-btn" type="button" aria-label="展开导航">☰</button>
+        <span id="statusPill" class="status-pill">
+          <span id="statusDot" class="dot"></span>
+          <span id="statusText">读取中…</span>
+        </span>
+        <div class="quick-start-stop">
+          <button id="btnStart" class="btn sm" type="button">启动桥接</button>
+          <button id="btnStop" class="btn sm" type="button">停止桥接</button>
+        </div>
+        <span id="dirtyPill" class="dirty-pill hidden">● 有未保存改动</span>
+        <span id="busyIndicator" class="busy-indicator hidden">处理中…</span>
+      </div>
+      <div class="topbar-right">
+        <button id="btnDiscard" class="btn sm" type="button" disabled>放弃</button>
+        <button id="btnSave" class="btn primary sm" type="button" disabled>保存设置</button>
+        <button id="btnTheme" class="btn sm" type="button" title="切换亮/暗主题">🌙 主题</button>
+        <button id="btnLogout" class="btn sm" type="button" title="退出当前控制台会话">退出登录</button>
+      </div>
+    </header>
+
+    <div id="disconnectBanner" class="disconnect-banner hidden" role="alert">
+      <div class="disconnect-text">
+        <strong>与 DSH 宿主连接已断开</strong>
+        <span>如果刚重启过 DSH，本地端口可能已变化，请回到 DSH 设置页重新点击“打开微信桥控制台”。</span>
+      </div>
+      <button id="btnRetryConnection" class="btn primary sm" type="button">重试连接</button>
+    </div>
+
+    <main id="pageRoot" class="page-root" tabindex="-1"></main>
+
+    <section id="workbenchHost" class="workbench-host hidden" aria-label="表情包工作台">
+      <div class="workbench-bar">
+        <span class="workbench-title">表情包工作台</span>
+        <span id="workbenchHint" class="dim">首次打开后懒加载并保活，切页不会丢状态</span>
+        <a id="workbenchFullLink" class="btn sm" href="/dsh-wechat-bridge/memes-workbench" target="_blank" rel="noopener">在新标签全屏打开 ↗</a>
+      </div>
+      <iframe id="workbenchFrame" class="workbench-frame" title="表情包工作台" data-src="/dsh-wechat-bridge/memes-workbench?embed=1"></iframe>
+    </section>
+  </div>
+</div>
+
+<div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+<div id="loginModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+  <div class="modal-card login-card">
+    <h2 id="loginTitle" class="modal-title">登录微信桥控制台</h2>
+    <p class="dim">请输入在微信桥配置中设置的接口令牌。若未设置令牌，本机可直接登录。</p>
+    <form id="loginForm" class="login-form" autocomplete="off">
+      <label class="form-label" for="loginToken">接口令牌</label>
+      <input id="loginToken" class="input" type="password" name="token" placeholder="请输入接口令牌" autocomplete="current-password">
+      <div id="loginError" class="form-error" role="alert"></div>
+      <div class="modal-actions">
+        <button id="loginSubmit" class="btn primary" type="submit">登录</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script type="module" src="/dsh-wechat-bridge/console/assets/app.js"></script>
 </body>
 </html>
