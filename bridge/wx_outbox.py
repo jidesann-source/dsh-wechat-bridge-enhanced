@@ -1847,7 +1847,11 @@ def install_outbox(ctx):
                         return 独立结果
                     if (独立结果 or {}).get("ok"):
                         log("✅ 独立子窗已发（%s）：%s" % (chat, (text or "（图）")[:40]))
-                        _登记已发图片(chat, images, 独立前图时)
+                        # 上面已按 sent_images 登记过一次；这里只补登记尚未登记过的剩余图，
+                        # 避免同一张图打印两遍完全相同的「已发图登记引用缓存」日志。
+                        _剩余图 = [p for p in (images or []) if p not in _sent_imgs]
+                        if _剩余图:
+                            _登记已发图片(chat, _剩余图, 独立前图时)
                         try:
                             health.record_sent(chat, "popout")
                         except Exception:

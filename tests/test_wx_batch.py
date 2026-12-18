@@ -851,6 +851,22 @@ def test_pacing_backoff_on_flood():
     assert (p["min"], p["silence"], p["max"]) == (45.0, 12.0, 150.0)
 
 
+def test_pacing_backoff_grows_exponentially_and_caps():
+    # streak=2 起按 1.5 ** (streak-1) 累乘，向 min_cap=90 封顶
+    for streak, want in ((2, 45.0), (3, 67.5), (4, 90.0), (5, 90.0), (9, 90.0)):
+        p = _p(_rows(3), idle=100, streak=streak, jitter=0.0)
+        assert p["min"] == want, (streak, p["min"], want)
+    # 慢聊档 22s 也随轮数累乘后封顶
+    for streak in (2, 3, 4, 5):
+        p = _p(_rows(2), now=T0 + 7, idle=7, streak=streak, jitter=0.0)
+        want = round(min(90.0, 22.0 * (1.5 ** (streak - 1))), 1)
+        assert p["tier"] == TIER_SLOW and p["min"] == want, (streak, p["min"], want)
+    # streak 上限 999 时不得浮点溢出
+    p = _p(_rows(3), idle=100, streak=999, jitter=0.0)
+    assert p["min"] == 90.0
+    assert p["backoff"] is True and p["backoff_streak"] == 999
+
+
 def test_pacing_backoff_reset_on_mention():
     p = _p(_rows(3, at=True), idle=0, streak=5)
     assert p["backoff"] is False and p["backoff_reset"] is True

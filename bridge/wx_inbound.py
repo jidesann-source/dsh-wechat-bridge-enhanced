@@ -25,7 +25,7 @@ from wx_batch import (plan_packages, batch_text, hint_for, detect_account_mentio
                      merge_room_names, prune_room_names, name_map_from_table, at_names,
                      resolve_takeover, batch_pacing, backoff_after, backoff_label,
                      backoff_active, pacing_summary, TIER_FIXED, TIER_MENTION,
-                     BACKOFF_STREAK, BACKOFF_IDLE_RESET_SEC, FLOOD_WINDOW_SEC,
+                     BACKOFF_STREAK, BACKOFF_FACTOR, BACKOFF_IDLE_RESET_SEC, FLOOD_WINDOW_SEC,
                      HOT_WINDOW_SEC, COOLDOWN_RESET_SEC, JITTER_MAX,
                      AI_PINGPONG_LIMIT, AI_PINGPONG_COOL_SEC, AI_PINGPONG_MAX_KEEP_ALIVE,
                      normalize_ai_accounts, check_pingpong_gate, record_pingpong_reply,
@@ -1172,7 +1172,7 @@ def install_inbound(ctx):
                         local_id=m.get("local_id"), chat=username,
                     )
                     log("已发图登记引用缓存：local_id=%s｜svrid=%s" % (
-                        m.get("local_id"), svrid or "-"))
+                        m.get("local_id"), svrid or "pending"))
         except Exception as exc:  # noqa: BLE001
             log("已发图片登记引用缓存失败（不影响发送）：", repr(exc))
 
@@ -1999,7 +1999,9 @@ def install_inbound(ctx):
             批退避[chat] = backoff_after(int(批退避.get(chat) or 0), "不回")
             新 = int(批退避.get(chat) or 0)
         if backoff_active(新):
-            log("批反馈（%s）：连续 %d 批 [不回] → 最短等待 ×1.5（上限 90 秒）" % (chat, 新))
+            _steps = min(20, max(1, 新 - BACKOFF_STREAK + 1))
+            log("批反馈（%s）：连续 %d 批 [不回] → 最短等待 ×%.2f（上限 90 秒）"
+                % (chat, 新, BACKOFF_FACTOR ** _steps))
         else:
             log("批反馈（%s）：连续 %d 批 [不回]（满 %d 批开始退避）" % (chat, 新, BACKOFF_STREAK))
 

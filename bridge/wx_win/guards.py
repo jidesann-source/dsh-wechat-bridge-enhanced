@@ -486,7 +486,8 @@ def should_defer_focus_action(ime_active, idle_ms, fg_is_target,
                               typing_threshold_ms=4000,
                               since_self_send_ms=None,
                               self_send_grace_ms=2500,
-                              since_local_key_ms=None):
+                              since_local_key_ms=None,
+                              self_action_windows=None):
     """纯函数：任何会 ``SetFocus`` / ``SendKeys`` / 置前窗口的动作是否该停手。
 
     这是抢焦点前的最后一道复检，独立于“写值门禁”。规则：
@@ -503,6 +504,13 @@ def should_defer_focus_action(ime_active, idle_ms, fg_is_target,
          （差 <= 150ms，说明最后一次键鼠输入就是这次按键）且按键仍在宽限内时
          豁免；主人在按键之后又敲了键会让 idle 明显小于 since_local_key_ms，
          仍然严格延后；idle 明显大于按键时刻（说明按键没重置 idle）也不豁免。
+      5. ``self_action_windows`` 可选（默认 None，行为与旧调用完全一致），元素为
+         ``(age_start_ms, age_end_ms)``：桥自身一次会重置 idle 的操作区间
+         （t0→t1）相对当前时刻的毫秒年龄（起始更旧、数值更大）。某个窗口仍在本轮
+         宽限内，且 idle 与窗口时间基本重合
+         （``age_end - 150 <= idle <= age_start + 300``）时，说明 idle 是桥自己
+         这次操作重置的，放行；主人在桥操作之后又敲了键时，新的 idle 会小于
+         ``age_end - 150``，仍严格判定为真人打字并延后。
     """
     if ime_active:
         return True, "输入法正在组合/选词"
@@ -535,6 +543,22 @@ def should_defer_focus_action(ime_active, idle_ms, fg_is_target,
         if 0.0 <= since_key < grace_ms \
                 and (since_key - 150.0) <= idle <= (since_key + 300.0):
             in_grace = True
+    if not in_grace and self_action_windows:
+        try:
+            窗口们 = list(self_action_windows)
+        except TypeError:
+            窗口们 = []
+        for 窗口 in 窗口们:
+            try:
+                w_start = float(窗口[0])
+                w_end = float(窗口[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not (0.0 <= w_end <= w_start < grace_ms):
+                continue
+            if (w_end - 150.0) <= idle <= (w_start + 300.0):
+                in_grace = True
+                break
     if in_grace:
         return False, ""
     if fg_is_target:

@@ -334,3 +334,20 @@ test('vision：看图详情透传 traceId，记录 prepMs/inferMs/costMs，通�
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('2026-12-19：wx_draw 入队带 trace 并记已入队画图；draw_service onComplete 透传 trace 到出站；视觉默认 16s', () => {
+  const wxDrawSrc = fs.readFileSync(new URL('../lib/host/tools/wx_draw.js', import.meta.url), 'utf8')
+  const drawSvcSrc = fs.readFileSync(new URL('../lib/host/draw_service.js', import.meta.url), 'utf8')
+  assert.match(wxDrawSrc, /const 活跃Trace = 键 \? rt\.活跃Trace表\?\.get\?\.\(键\) : null/)
+  assert.match(wxDrawSrc, /traceId: \(活跃Trace && 活跃Trace\.traceId\) \|\| ''/)
+  assert.match(wxDrawSrc, /msgId: \(活跃Trace && 活跃Trace\.msgId\) \|\| ''/)
+  assert.match(wxDrawSrc, /receivedAtMs: Number\(\(活跃Trace && 活跃Trace\.receivedAtMs\) \|\| 0\) \|\| 0/)
+  assert.match(wxDrawSrc, /if \(键 && rt\.本轮已入队画图 && typeof rt\.本轮已入队画图\.add === 'function'\) rt\.本轮已入队画图\.add\(键\)/)
+  assert.match(drawSvcSrc, /traceId: \(job && job\.traceId\) \|\| ''/)
+  assert.match(drawSvcSrc, /msgId: \(job && job\.msgId\) \|\| ''/)
+  assert.match(drawSvcSrc, /receivedAtMs: Number\(\(job && job\.receivedAtMs\) \|\| 0\) \|\| 0/)
+  // 群聊实时入站宿主视觉默认超时收紧到 16 秒，显式 timeoutMs>0 的调用方仍优先
+  const profileSrc = fs.readFileSync(new URL('../lib/host/profile_memory.js', import.meta.url), 'utf8')
+  assert.match(profileSrc, /宿主看图默认超时毫秒 = 16000/)
+  assert.match(profileSrc, /Number\(params && params\.timeoutMs\) > 0/)
+})

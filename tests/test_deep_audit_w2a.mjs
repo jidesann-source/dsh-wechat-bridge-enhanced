@@ -584,6 +584,9 @@ test('DN-18：draw_service 试运行绝不扣真实视频配额；扣账使用�
     mediaType: 'video',
     quotaDateKey: '2020-01-01',
     sanitizedPrompt: '测试视频',
+    traceId: 'tr_draw_video_1',
+    msgId: 'msg_draw_video_1',
+    receivedAtMs: 1700000000456,
   }
   const res = { filePath: path.join(tmp, 'v.mp4'), mediaType: 'video', width: 720, height: 1280, bytes: 2048, method: 'video_fetch', elapsedMs: 10, durationSec: 3 }
   await deps.onComplete(job, res)
@@ -597,6 +600,11 @@ test('DN-18：draw_service 试运行绝不扣真实视频配额；扣账使用�
   const quota = JSON.parse(fs.readFileSync(constants.视频配额文件, 'utf8'))
   assert.equal(quota.date, '2020-01-01')
   assert.equal(quota.used, 1)
+  const lastOut = calls.queue[calls.queue.length - 1]
+  assert.ok(lastOut, '非试运行画图完成应压入出站队列')
+  assert.equal(lastOut.traceId, 'tr_draw_video_1')
+  assert.equal(lastOut.msgId, 'msg_draw_video_1')
+  assert.equal(lastOut.receivedAtMs, 1700000000456)
 })
 
 test('DN-18：wx_draw 校验立绘 realpath/isFile/扩展名，未通过校验前不写画图待哄表，入队前复核自主门控', async () => {
@@ -633,6 +641,9 @@ test('DN-18：wx_draw 校验立绘 realpath/isFile/扩展名，未通过校验�
   const speaker = { id: 'u1', name: '群友', text: '求求你给我画一只猫嘛', memoryBucket: '' }
   const wxRt = {
     ctx: {},
+    活跃Trace表: new Map(),
+    本轮已入队画图: new Set(),
+    工具已发: new Set(),
     读配置: () => wxConfig,
     取会话人设信息: () => ({ persona }),
     轮来源: new Map([[key, 'wechat']]),
@@ -703,4 +714,17 @@ test('DN-18：wx_draw 校验立绘 realpath/isFile/扩展名，未通过校验�
     globalThis.__w2aVision.onPrepare = null
     wxQueueLength = 0
   }
+
+  // 2026-12-19：wx_draw 入队带 trace，并记 本轮已入队画图（绝不进 工具已发）
+  wxRt.活跃Trace表.set(key, { traceId: 'tr_wxdraw_1', msgId: 'msg_wxdraw_1', receivedAtMs: 1700000000789 })
+  const enqBefore = wxQueue.length
+  const traceRes = await exec({ prompt: validPrompt })
+  assert.equal(traceRes.ok, true, JSON.stringify(traceRes))
+  assert.equal(wxQueue.length, enqBefore + 1)
+  const traceJob = wxQueue[wxQueue.length - 1]
+  assert.equal(traceJob.traceId, 'tr_wxdraw_1')
+  assert.equal(traceJob.msgId, 'msg_wxdraw_1')
+  assert.equal(traceJob.receivedAtMs, 1700000000789)
+  assert.equal(wxRt.本轮已入队画图.has(key), true)
+  assert.equal(wxRt.工具已发.has(key), false)
 })

@@ -5479,6 +5479,27 @@ test('2026-12-11：本轮已由工具发送时，收尾 [不回] 不得误记 [�
   assert.match(hostSrc, /收尾 \[已回\] 仅静默收下/)
 })
 
+test('2026-12-19：[已回] 空回必须校验实际出站 / 视觉默认 16s / 群聊未知工具进程级缓存（静态守门）', () => {
+  const hostSrc = 读宿主全部源码()
+  // 1.2 空 [已回] 必须校验实际出站；保留原日志字样与「已入队画图」保护
+  assert.match(hostSrc, /收尾 \[已回\] 仅静默收下/)
+  assert.match(hostSrc, /模型标记 \[已回\] 但本轮无实际出站，降级为 \[不回\]/)
+  assert.match(hostSrc, /本轮已入队画图/)
+  assert.match(hostSrc, /本轮画图已入队\(键\)/)
+  // 1.6 群聊实时看图默认 16 秒，显式 timeoutMs 优先
+  assert.match(hostSrc, /宿主看图默认超时毫秒 = 16000/)
+  assert.match(hostSrc, /Number\(params && params\.timeoutMs\) > 0/)
+  // 1.3 未知工具进程级缓存、新会话预过滤
+  assert.match(hostSrc, /群聊精简未知工具\.add\(名\)/)
+  assert.match(hostSrc, /群聊精简未知工具\.has\(名\)/)
+  // 1.7 draw 回发 trace 透传；wx_draw 绝不写入 工具已发
+  assert.match(hostSrc, /traceId: \(job && job\.traceId\) \|\| ''/)
+  assert.match(hostSrc, /msgId: \(job && job\.msgId\) \|\| ''/)
+  assert.match(hostSrc, /receivedAtMs: Number\(\(job && job\.receivedAtMs\) \|\| 0\) \|\| 0/)
+  const wxDrawSrc = readFileSync(fileURLToPath(new URL('../lib/host/tools/wx_draw.js', import.meta.url)), 'utf8')
+  assert.ok(!/工具已发\.add/.test(wxDrawSrc), 'wx_draw 不得写入 工具已发')
+})
+
 test('多工作区人设：ID 净化、列表归一化、悬空默认人设清理与记忆桶路径安全', () => {
   // 1) sanitizePersonaId 拦截保留字与路径穿越
   assert.equal(sanitizePersonaId(' Cat-01 '), 'cat-01')

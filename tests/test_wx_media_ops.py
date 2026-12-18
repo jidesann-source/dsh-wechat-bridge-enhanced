@@ -1826,6 +1826,8 @@ def test_wx_window_send_via_popout_valuepattern_and_hooks():
             mark_sent=lambda seg: None,
             on_text_sent=lambda seg: sent.append(seg),
             sleep=lambda _sec: None,
+            # 这些纯逻辑用例不测真实系统键鼠 idle；不注入会被主人刚敲过的键干扰成偶发 defer。
+            idle_ms_fn=lambda: 10000,
             ime_active_fn=lambda: (False, ""),
             draft_fn=lambda _e: False,
         )
@@ -3278,6 +3280,7 @@ def test_wx_window_popout_image_success_logs_basename():
             has_new_image=lambda _since: True,
             on_image_sent=lambda p: sent.append(p),
             sleep=lambda _s: None,
+            idle_ms_fn=lambda: 10000,
             log=lambda line, *a: logs.append(str(line)),
             ime_active_fn=lambda: (False, ""),
             draft_fn=lambda _e: False,
@@ -3490,6 +3493,7 @@ def test_wx_window_popout_enter_cleared_counts_as_sent_no_resend():
             sleep=lambda _s: None,
             post_enter_fn=fake_post_enter,
             ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 10000,
             foreground_fn=lambda _h: False,
             draft_fn=lambda _e: False,
             log=lambda *a: logs.append(a),
@@ -3545,6 +3549,7 @@ def test_wx_window_popout_sendkeys_cleared_stops_second_enter():
             segment_sent=lambda _seg: False,
             sleep=lambda _s: None,
             post_enter_fn=lambda _h, _e: False,   # 后台回车没吃下，走 SendKeys
+            idle_ms_fn=lambda: 10000,
             ime_active_fn=lambda: (False, ""),
             foreground_fn=lambda _h: False,
             draft_fn=lambda _e: False,
@@ -4169,6 +4174,7 @@ def test_wx_window_popout_read_none_does_not_use_empty_shortcut():
             sleep=lambda _s: None,
             post_enter_fn=fake_post_enter,
             ime_active_fn=lambda: (False, ""),
+            idle_ms_fn=lambda: 10000,
             foreground_fn=lambda _h: False,
             draft_fn=lambda _e: False,
             log=lambda *a: None,
@@ -6692,6 +6698,62 @@ def test_on_message_quote_sticker_branch_single_ref_lookup():
     assert "elif _引用是表情:" in body
     assert '_d["wxKind"] = "sticker"' in body
     assert '_d["isQuote"] = True' in body
+
+
+def test_20261219_local_voice_log_model_is_real_local_name():
+    import wx_logger
+
+    calls = []
+    old_emit = wx_logger.emit
+
+    def capture_emit(*args, **kwargs):
+        calls.append((args, kwargs))
+        return old_emit(*args, **kwargs)
+
+    with tempfile.TemporaryDirectory() as d:
+        p = _write(os.path.join(d, "v.silk"), b"abc")
+        old_resolver = wx_media._resolve_default_asr_paths
+        wx_logger.emit = capture_emit
+        try:
+            wx_media._resolve_default_asr_paths = lambda: (
+                "py", os.path.join(d, "faster-whisper-small"), "asr.py")
+            got = wx_media.transcribe_voice(
+                p, {"语音转文字": True, "语音接口": "local", "语音模型": ""},
+                local_fn=lambda _path: ("你好", "ok"))
+            ev = [kw for _a, kw in calls if kw.get("event") == "media.asr"][-1]
+            assert got == ("你好", "ok")
+            assert ev.get("engine") == "local"
+            assert ev.get("model") == "faster-whisper-small"
+            assert ev.get("model") != "whisper-1"
+
+            wx_media.transcribe_voice(
+                p, {"语音转文字": True, "语音接口": "local", "语音模型": "自定义模型"},
+                local_fn=lambda _path: ("在", "ok"))
+            ev2 = [kw for _a, kw in calls if kw.get("event") == "media.asr"][-1]
+            assert ev2.get("model") == "自定义模型"
+
+            got3 = wx_media.transcribe_voice(
+                "", {"语音转文字": True, "语音接口": "http://127.0.0.1:1/v1"})
+            ev3 = [kw for _a, kw in calls if kw.get("event") == "media.asr"][-1]
+            assert got3 == (None, "未启用或无文件")
+            assert ev3.get("engine") == "http" and ev3.get("model") == "whisper-1"
+        finally:
+            wx_media._resolve_default_asr_paths = old_resolver
+            wx_logger.emit = old_emit
+
+
+def test_20261219_clean_asr_hallucination_folds_only_short_repeat():
+    c = wx_media.clean_asr_hallucination
+    assert c("夜三夜三夜三夜三") == "夜三"
+    assert c("夜三夜三夜三。") == "夜三"
+    assert c("好的好的好的") == "好的"
+    assert c("你好你好") == "你好你好"
+    assert c("哈哈哈") == "哈哈哈"
+    assert c("啊啊啊啊") == "啊啊啊啊"
+    assert c("嘿嘿嘿") == "嘿嘿嘿"
+    assert c("666") == "666"
+    assert c("55555") == "55555"
+    assert c("正常的一句话中间夜三夜三夜三不算整句") == "正常的一句话中间夜三夜三夜三不算整句"
 
 
 if __name__ == "__main__":

@@ -1001,7 +1001,10 @@ def batch_pacing(rows, now, 批最短秒, 批静默秒, 批最长秒, recent=Non
         min_cap = max(BACKOFF_MIN_CAP_SEC, base_min)
         active = bool(apply_backoff) and not reset and streak >= BACKOFF_STREAK
         if active:
-            mn = min(min_cap, mn * BACKOFF_FACTOR)
+            # 连续 [不回] 每多一批就再乘一次 ×1.5（指数退避），到 min_cap 封顶；
+            # steps 钳到 20 防 streak=999 时 1.5**steps 溢出。
+            steps = min(20, max(1, streak - BACKOFF_STREAK + 1))
+            mn = min(min_cap, mn * (BACKOFF_FACTOR ** steps))
         if apply_jitter and jit != 0.0:
             if mn > 0.0:
                 mn = min(min_cap, max(4.0, mn * (1.0 + jit)))

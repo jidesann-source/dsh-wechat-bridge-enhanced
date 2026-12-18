@@ -810,6 +810,101 @@ def test_r5_20_watch_minimized_uses_wait_and_max_lifetime():
     assert stopped2.wait(0.5) is True
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-19：图文混发时 SetValue/还焦点等自身动作重置 idle 的窗口豁免
+# ---------------------------------------------------------------------------
+
+def test_20261219_should_defer_focus_action_self_action_windows():
+    # 默认不传 self_action_windows：旧行为完全不变
+    assert guards.should_defer_focus_action(
+        False, 1500, False, typing_threshold_ms=4000)[0] is True
+    assert guards.should_defer_focus_action(
+        False, 1500, False, typing_threshold_ms=4000,
+        since_local_key_ms=1500)[0] is False
+    # 传入覆盖 idle 重置时刻的自身操作窗口：桥自己 SetValue 造成的 idle 重置 → 放行
+    assert guards.should_defer_focus_action(
+        False, 1500, False, typing_threshold_ms=4000,
+        self_action_windows=[(1550.0, 1500.0)])[0] is False
+    # 主人在桥操作之后又敲了键：新 idle 明显小于窗口结束距今 → 必须仍延后
+    assert guards.should_defer_focus_action(
+        False, 200, False, typing_threshold_ms=4000,
+        self_action_windows=[(1550.0, 1500.0)])[0] is True
+    # 窗口已超过自身发送宽限（> 2500ms）→ 不豁免
+    assert guards.should_defer_focus_action(
+        False, 3000, False, typing_threshold_ms=4000,
+        self_action_windows=[(3100.0, 3000.0)])[0] is True
+    # idle 明显大于窗口起始距今：不是这次操作重置的 → 不豁免
+    assert guards.should_defer_focus_action(
+        False, 1500, False, typing_threshold_ms=4000,
+        self_action_windows=[(1000.0, 950.0)])[0] is True
+    # 脏窗口数据不得抛异常
+    assert guards.should_defer_focus_action(
+        False, 1500, False, typing_threshold_ms=4000,
+        self_action_windows=[None, ("bad", 1), (1,)])[0] is True
+
+
+def test_20261219_text_then_image_self_window_prevents_typing_misjudge():
+    """图文混发：文字阶段 SetValue 重置的 idle 在发图门禁时仍被自身窗口覆盖，
+    不能因为 post_enter 的打点更晚而误判成主人在打字。"""
+    clock = {"t": 1000.0}
+    reset = {"t": None}
+    sleep_log = []
+
+    def fake_monotonic():
+        return clock["t"]
+
+    def fake_sleep(sec):
+        s = float(sec)
+        # 模拟 SetValue 后 UIA 读值耗时：让 post_enter 打点与早期 SetValue 间隔超过旧规则 300ms 范围
+        if not sleep_log and abs(s - 0.12) < 1e-6:
+            s += 1.0
+        # 让发图回车前 idle 越过 4000ms 阈值，避免停在 2500~4000 的宽限边缘（真实重试也会等到这个区间外）
+        if abs(s - 0.8) < 1e-6:
+            s += 2.0
+        sleep_log.append(s)
+        clock["t"] += max(0.0, s)
+
+    def idle_fn():
+        if reset["t"] is None:
+            return 10000
+        return int(max(0.0, (clock["t"] - reset["t"]) * 1000.0))
+
+    edit = FakeEdit()
+    orig_set = edit.pattern.SetValue
+
+    def recording_set(value):
+        if reset["t"] is None:
+            reset["t"] = clock["t"]
+        orig_set(value)
+
+    edit.pattern.SetValue = recording_set
+
+    def post_enter(_h, ed):
+        # 不重置 idle：模拟 PostMessageW 回车不是真实用户输入
+        ed.pattern.Value = ""
+        return True
+
+    with mock.patch.object(input_send, "time", types.SimpleNamespace(
+            monotonic=fake_monotonic, sleep=fake_sleep)):
+        res, _edit, _logs, _u32 = _run_send(
+            text="文字先发", images=["D:/fake/pic.png"],
+            edit=edit, sleep=fake_sleep, post_enter_fn=post_enter,
+            idle_ms_fn=idle_fn,
+            localize_image=lambda p: p,
+            prepare_image=lambda p: (p, None),
+            put_image_dib_fn=lambda _p: True,
+            clipboard_guard=lambda: nullcontext(),
+            has_new_image=lambda _since: True,
+            last_image_ts=lambda: 0.0,
+            already_sent=lambda *_a, **_k: False,
+            segment_sent=lambda *_a, **_k: False,
+            wait_text_landed=lambda _seg, _t: True,
+        )
+    assert res.get("ok") is True, res
+    assert res.get("文字已发") == 1 and res.get("图已发") == 1
+    assert not res.get("defer")
+
+
 def _main():
     tests = [
         (name, fn) for name, fn in sorted(globals().items())

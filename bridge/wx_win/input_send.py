@@ -1071,8 +1071,14 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             current = _fg_now()
             # 只有当前前台仍属于微信时才用 AttachThreadInput 温和还焦点；主人已切去别的窗口绝不拽回
             if current and current != previous_foreground and window_belongs_to_wechat(current):
-                restore_foreground_safely(
-                    previous_foreground, log=log, current_hwnd=current)
+                _t0_restore = time.monotonic()
+                try:
+                    restore_foreground_safely(
+                        previous_foreground, log=log, current_hwnd=current)
+                finally:
+                    # 还焦点本身也可能重置系统 idle（微信在 SetValue/PostMessage 时抢过前台），
+                    # 记成一个自身操作窗口，供随后的写入门禁识别。
+                    _record_self_window(_t0_restore, time.monotonic())
         except Exception:
             pass
 
@@ -1110,9 +1116,33 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
     # 本次调用自己刚刚按过键/切过焦点的时刻（单调时钟）。用于第二次回车等
     # 后续动作：idle 会被自己的按键重置，不能因此误判「主人又开始打字」。
     _local_self_action = {"at": None}
+    # 本次调用内桥自身所有会重置系统 idle 的操作窗口 (t0, t1)，最多保留最近 16 条。
+    # SetValue / post_enter / 还焦点 / SetFocus 之间会互相覆盖标量时刻，只留最新
+    # 一个会漏掉较早的重置点；用窗口列表让门禁能同时识别多次自身动作。
+    _local_self_windows = []
+
+    def _record_self_window(t0, t1=None):
+        try:
+            t1 = time.monotonic() if t1 is None else float(t1)
+            _local_self_windows.append((float(t0), t1))
+            if len(_local_self_windows) > 16:
+                del _local_self_windows[:-16]
+            _local_self_action["at"] = t1
+        except Exception:
+            pass
 
     def _mark_local_action():
-        _local_self_action["at"] = time.monotonic()
+        _record_self_window(time.monotonic())
+
+    def _self_window_ages():
+        """把自身操作窗口换算成相对当前时刻的毫秒年龄 [(age_start, age_end)]。"""
+        if not _local_self_windows:
+            return None
+        now = time.monotonic()
+        return [
+            (max(0.0, (now - t0) * 1000.0), max(0.0, (now - t1) * 1000.0))
+            for (t0, t1) in _local_self_windows
+        ]
 
     def _send_keys_local(edit_ctrl, keys, wait_time=0.05):
         """桥自己敲键，并在**按键完成后**记录时刻。
@@ -1121,8 +1151,9 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         时刻是否重合」来区分「自己按键造成的 idle 重置」和「主人随后的新
         输入」，提前记录会把这段误差算成主人活动。
         """
+        _t0 = time.monotonic()
         edit_ctrl.SendKeys(keys, waitTime=wait_time)
-        _mark_local_action()
+        _record_self_window(_t0, time.monotonic())
 
     def _since_self_now():
         """外部传入的「距上次桥自发」与本次调用内自发动作取更近者（毫秒）。"""
@@ -1247,6 +1278,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             since_self_send_ms=_since_self_now(),
             self_send_grace_ms=_self_grace,
             since_local_key_ms=since_local_key,
+            self_action_windows=_self_window_ages(),
         )
         if defer:
             return True, "typing", why
@@ -1334,6 +1366,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             since_self_send_ms=_since_self_now(),
             self_send_grace_ms=_self_grace,
             since_local_key_ms=since_local_key,
+            self_action_windows=_self_window_ages(),
         )
         if defer:
             if (background and not active and not fg_is_target
@@ -1495,8 +1528,11 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 if at_ok:
                     bg_at_sent = False
                     try:
-                        if post_enter_fn(hwnd, edit):
-                            _mark_local_action()
+                        _t0_enter = time.monotonic()
+                        _enter_ok = post_enter_fn(hwnd, edit)
+                        _t1_enter = time.monotonic()
+                        if _enter_ok:
+                            _record_self_window(_t0_enter, _t1_enter)
                             sleep(0.25)
                             _restore_foreground_now()
                             if _confirm_after_enter(1.8, text_was_in_box=True):
@@ -1530,21 +1566,25 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 if pattern is not None:
                     if _cancelled():
                         return False
-                    pattern.SetValue(seg)
+                    _t0_set = time.monotonic()
+                    try:
+                        pattern.SetValue(seg)
+                    finally:
+                        _record_self_window(_t0_set, time.monotonic())
                     sleep(0.12)
-                    # 注意：绝不在 post_enter_fn 回车前把焦点硬拽走；若微信刚才把
-                    # 子窗拉到了前台，提前拽走焦点会导致随后的 PostMessageW(VK_RETURN)
-                    # 被 Qt 当成换行符 '\n' 而不触发发送。统一在回车后立即归还焦点。
-                    value = read_control_value(edit)
-                    if value is None:
-                        # 读不到回读不等于没写进去。已过 IME/idle 门禁且不阻塞，
-                        # 按「已写入」尝试后台回车；仍以查库结果为准。
-                        unreadable_written = True
-                        _written["seg"] = seg
-                        log("ℹ 独立子窗读不到回读值，按已写入尝试后台回车（不因此 defer）")
-                    elif _norm(value) == _norm(seg):
-                        value_ok = True
-                        _written["seg"] = seg
+                # 注意：绝不在 post_enter_fn 回车前把焦点硬拽走；若微信刚才把
+                # 子窗拉到了前台，提前拽走焦点会导致随后的 PostMessageW(VK_RETURN)
+                # 被 Qt 当成换行符 '\n' 而不触发发送。统一在回车后立即归还焦点。
+                value = read_control_value(edit)
+                if value is None:
+                    # 读不到回读不等于没写进去。已过 IME/idle 门禁且不阻塞，
+                    # 按「已写入」尝试后台回车；仍以查库结果为准。
+                    unreadable_written = True
+                    _written["seg"] = seg
+                    log("ℹ 独立子窗读不到回读值，按已写入尝试后台回车（不因此 defer）")
+                elif _norm(value) == _norm(seg):
+                    value_ok = True
+                    _written["seg"] = seg
             except Exception as exc:
                 log("独立子窗 ValuePattern 不可用（转粘贴）：%r" % (exc,))
             if value_ok or unreadable_written:
@@ -1555,8 +1595,11 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                 # 1a) 先试纯后台 PostMessage 回车（完全不抢焦点）：必须输入框明确清空且库里确认才算成
                 bg_sent = False
                 try:
-                    if post_enter_fn(hwnd, edit):
-                        _mark_local_action()
+                    _t0_enter = time.monotonic()
+                    _enter_ok = post_enter_fn(hwnd, edit)
+                    _t1_enter = time.monotonic()
+                    if _enter_ok:
+                        _record_self_window(_t0_enter, _t1_enter)
                         sleep(0.25)
                         # SetValue/PostMessage 可能让微信自己把子窗顶到前台：
                         # 立刻还焦点，不等查库确认（最长 1.5 秒，主人会在这段时间里被抢字）。
@@ -1774,9 +1817,12 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                     if _cancelled():
                         return _cancel_result()
                     try:
+                        _t0_focus = time.monotonic()
                         edit.SetFocus()
                     except Exception:
                         pass
+                    else:
+                        _record_self_window(_t0_focus, time.monotonic())
                     _send_keys_local(edit, "{Ctrl}v")
                     sleep(0.8)
                     _restore_foreground_now()

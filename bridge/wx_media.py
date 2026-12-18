@@ -2458,8 +2458,21 @@ def transcribe_voice(audio_path, cfg, http_post=None, local_fn=None, trace_id=""
     path = _as_text(audio_path).strip()
     endpoint = _pick_cfg(cfg, ("语音接口", "语音接口地址", "stt_url", "stt_endpoint", "api_base"))
     enabled = _cfg_truthy(cfg.get("语音转文字"))
-    model = _pick_cfg(cfg, ("语音模型", "model"), "whisper-1")
     engine = "local" if str(endpoint or "").strip().lower() in _LOCAL_VOICE_ENDPOINTS else "http"
+    model = _pick_cfg(cfg, ("语音模型", "model"), "")
+    if not model:
+        if engine == "local":
+            # 本地 faster-whisper 没显式填模型名时，日志打实际模型目录基名（如 faster-whisper-small），
+            # 探测不到再退成 "local"；绝不把本地听写伪装成云端 whisper-1。
+            try:
+                _d_md = _resolve_default_asr_paths()[1]
+                model = (os.path.basename(str(_d_md).rstrip("\\/"))
+                         if _d_md else "local")
+            except Exception:
+                model = "local"
+            model = model or "local"
+        else:
+            model = "whisper-1"
 
     def _asr_done(ok, *, text_len=0, bytes_len=0, err=""):
         _mlog("INFO" if ok else "WARN", "语音转写完成" if ok else "语音转写失败",
@@ -3874,6 +3887,14 @@ def clean_asr_hallucination(text):
     ):
         cleaned = re.sub(pat, "", cleaned).strip()
     cleaned = re.sub(r"^[，,。\.！!？\?；;：:、\s]+|[，,；;：:、\s]+$", "", cleaned).strip()
+    # 保守折叠短语音重复幻觉：整句就是同一个 1~3 字短词原样连续重复 ≥3 次
+    # （如「夜三夜三夜三夜三」）。只折叠、不整句删除；常见笑声/语气词（哈哈哈/啊啊啊/
+    # 嘿嘿嘿/嗯嗯嗯…）一律放过，避免误杀正常短语音。
+    _ASR_KEEP_REPEAT = frozenset("哈啊嘿嘻呵嗯哦噢唔哼")
+    _m = re.fullmatch(r"(.{1,3})\1{2,}", norm)
+    # 纯数字重复（666/555/111…）是常见群聊回应，绝不折叠。
+    if _m and not _m.group(1).isdigit() and not (len(_m.group(1)) == 1 and _m.group(1) in _ASR_KEEP_REPEAT):
+        return _m.group(1)
     return cleaned
 
 

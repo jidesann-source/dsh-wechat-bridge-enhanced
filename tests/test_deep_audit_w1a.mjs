@@ -950,3 +950,109 @@ test('OPT-03：群聊中主人 @其他群友且未点名自己时注入旁观轻
     assert.match(文本, /\[旁观提示：主人正在 @群友 聊天，没叫你时优先直接输出 \[不回\]，别抢话\]/)
   }
 })
+
+test('2026-12-19：[已回] 无实际出站降级 [不回] 并推反馈；工具已发/画图已入队则静默收下', () => {
+  const 键 = 会话键('sess1')
+  const 建回执环境 = () => {
+    const 反馈 = []
+    const env = 建入站运行时({
+      rt: {
+        剥离并消费出站暗记: (text) => {
+          const raw = String(text == null ? '' : text)
+          const only = raw.trim() === '[已回]'
+          return {
+            text: only ? '' : raw,
+            hasDirectives: false,
+            repliedOnly: only,
+            nicknameDirectives: [],
+            nicknameResults: [],
+          }
+        },
+        摘沉默: (text) => ({ silent: false, text: String(text == null ? '' : text) }),
+        提取正文: (msg) => String((msg && msg.text) || ''),
+        提取图: () => [],
+        摘markdown图: (t) => ({ 文本: String(t == null ? '' : t), 图: [] }),
+        含工具调用: (msg) => Boolean(msg && msg.tool),
+        推反馈: (x) => { 反馈.push(x) },
+      },
+    })
+    env.rt.回批表.set(键, { chat: '测试群', batchId: 'batch_20261219' })
+    env.反馈 = 反馈
+    return env
+  }
+  const 发已回 = (env, extra = {}) => env.rt.收到事件(
+    { id: 'sess1' },
+    { type: 'assistant/message', data: { turn: 7, message: { text: '[已回]', ...extra } } },
+  )
+
+  // 1) 空写 [已回]、本轮没有任何出站：降级 [不回]、清徒劳轮态、推反馈
+  {
+    const env = 建回执环境()
+    发已回(env)
+    assert.equal(env.反馈.length, 1)
+    assert.deepEqual(env.反馈[0], { type: '不回', chat: '测试群', batchId: 'batch_20261219' })
+    assert.ok(env.记账们.some((x) => x.includes('模型标记 [已回] 但本轮无实际出站，降级为 [不回]')))
+    assert.equal(env.rt.上一轮们.get(键).文本, '')
+    assert.ok(!env.记账们.some((x) => x.includes('本轮收尾 [已回] 仅静默收下')))
+  }
+
+  // 2) 本轮工具已发：静默收下，不计 [不回]
+  {
+    const env = 建回执环境()
+    env.rt.工具已发.add(键)
+    发已回(env)
+    assert.equal(env.反馈.length, 0)
+    assert.ok(env.记账们.some((x) => x.includes('本轮收尾 [已回] 仅静默收下')))
+  }
+
+  // 3) 本轮 wx_draw 已入队（故意不在 工具已发）：静默收下，绝不误降级
+  {
+    const env = 建回执环境()
+    env.rt.本轮已入队画图 = new Set([键])
+    assert.equal(env.rt.工具已发.has(键), false)
+    发已回(env)
+    assert.equal(env.反馈.length, 0)
+    assert.ok(env.记账们.some((x) => x.includes('本轮收尾 [已回] 仅静默收下')))
+  }
+
+  // 4) 本轮含工具调用：静默收下
+  {
+    const env = 建入站运行时({
+      rt: {
+        剥离并消费出站暗记: (text) => {
+          const raw = String(text == null ? '' : text)
+          return { text: '', hasDirectives: false, repliedOnly: raw.trim() === '[已回]', nicknameDirectives: [], nicknameResults: [] }
+        },
+        摘沉默: (text) => ({ silent: false, text: String(text == null ? '' : text) }),
+        提取正文: (msg) => String((msg && msg.text) || ''),
+        提取图: () => [],
+        摘markdown图: (t) => ({ 文本: String(t == null ? '' : t), 图: [] }),
+        含工具调用: () => true,
+        推反馈: () => { throw new Error('含工具调用时不应推 [不回] 反馈') },
+      },
+    })
+    env.rt.收到事件({ id: 'sess1' }, { type: 'assistant/message', data: { turn: 5, message: { text: '[已回]' } } })
+    assert.ok(env.记账们.some((x) => x.includes('本轮收尾 [已回] 仅静默收下')))
+  }
+
+  // 5) 同轮已攒待发正文：静默收下且绝不覆盖前文
+  {
+    const env = 建回执环境()
+    env.rt.上一轮们.set(键, { 轮号: 7, 文本: '前面已经攒的一句', 图: [], 来源: 'wechat' })
+    发已回(env)
+    assert.equal(env.反馈.length, 0)
+    assert.ok(env.记账们.some((x) => x.includes('本轮收尾 [已回] 仅静默收下')))
+    assert.equal(env.rt.上一轮们.get(键).文本, '前面已经攒的一句')
+  }
+
+  // 6) turn/end 兜底：仍保留「收尾 [已回] 仅静默收下」日志字样，同时补降级日志/反馈
+  {
+    const env = 建回执环境()
+    env.rt.上一轮们.set(键, { 轮号: 3, 文本: '[已回]', 图: [], 来源: 'wechat' })
+    env.rt.收到事件({ id: 'sess1' }, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } })
+    assert.equal(env.反馈.length, 1)
+    assert.ok(env.记账们.some((x) => x.includes('本轮收尾 [已回] 仅静默收下')))
+    assert.ok(env.记账们.some((x) => x.includes('模型标记 [已回] 但本轮无实际出站，降级为 [不回]')))
+    assert.equal(env.压入.length, 0)
+  }
+})
