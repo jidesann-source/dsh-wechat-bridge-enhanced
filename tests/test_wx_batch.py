@@ -1682,6 +1682,77 @@ def test_ai_pingpong_opt01_keep_alive_limit_and_non_at_human_reset():
     assert blk is True and reason == "ai_list"
 
 
+def test_ai_pingpong_tail_keep_alive_counts_once_and_blocks_second():
+    """末尾 _记续聊：真正撤销停火才计 1 次；下一轮再停火后，第 2 次续聊必须被拦截。"""
+    import time
+    from unittest import mock
+    import wx_inbound
+
+    chat = "回归测试群"
+    ai_set = frozenset({"wxid_ai1"})
+    r_ai = {"t": 1000.0, "谁": "丢了只猫", "文": "接龙", "at": False, "sid": "wxid_ai1"}
+    base = time.time()
+
+    old_cfg = wx_inbound.CFG
+    old_log = wx_inbound.log
+    old_max = wx_inbound.AI_PINGPONG_MAX_KEEP_ALIVE
+    logs = []
+    try:
+        wx_inbound.CFG = dict(old_cfg, 批量群=[chat], AI乒乓防线=True)
+        wx_inbound.log = lambda msg, *a, **k: logs.append(str(msg))
+        wx_inbound.AI_PINGPONG_MAX_KEEP_ALIVE = 1
+        ctx = mock.Mock()
+        ctx.adopt = lambda mapping: mapping
+        funcs = wx_inbound.install_inbound(ctx)
+        states = funcs["批乒乓态"]
+
+        # 前两轮 AI 接龙都不带续聊：第 2 轮达到上限，挂起停火冷却。
+        blk, _, _, st, tag = check_pingpong_gate(
+            None, [r_ai], base, ai_set, is_master, ai_limit=2, cool_sec=300)
+        assert blk is False
+        st = record_pingpong_reply(st, tag, base + 1, ai_limit=2, cool_sec=300, keep_alive=False)
+        blk, _, _, st, tag = check_pingpong_gate(
+            st, [r_ai], base + 2, ai_set, is_master, ai_limit=2, cool_sec=300)
+        assert blk is False and tag["wrapup"] is True
+        st = record_pingpong_reply(st, tag, base + 3, ai_limit=2, cool_sec=300, keep_alive=False)
+        assert st["muted_until"] > time.time() and st["keep_alive_used"] == 0
+
+        # 非停火态没有可撤销的停火：只置续聊标记，不虚增计数。
+        quiet = dict(st, muted_until=0.0, mute_kind="")
+        states[chat] = quiet
+        funcs["_记续聊"](chat)
+        assert quiet["keep_alive"] is True and quiet["keep_alive_used"] == 0
+
+        # 第 1 次走末尾 _记续聊：真正撤销停火，计数恰好 +1。
+        states[chat] = st
+        funcs["_记续聊"](chat)
+        assert st["keep_alive"] is True
+        assert st["keep_alive_used"] == 1
+        assert st["muted_until"] == 0.0 and st["mute_kind"] == ""
+
+        # 续聊放行的一轮回复后再次达到上限并停火；第 2 次走末尾 _记续聊必须被拦截。
+        blk, _, _, st2, tag = check_pingpong_gate(
+            st, [r_ai], base + 4, ai_set, is_master, ai_limit=2, cool_sec=300)
+        assert blk is False and tag["only_ai"] is True
+        st2 = record_pingpong_reply(st2, tag, base + 5, ai_limit=2, cool_sec=300, keep_alive=False)
+        assert st2["muted_until"] > time.time() and st2["keep_alive_used"] == 1
+        states[chat] = st2
+        logs.clear()
+        funcs["_记续聊"](chat)
+        assert st2["keep_alive"] is False
+        assert st2["keep_alive_used"] == 1
+        assert st2["muted_until"] == base + 5 + 300
+        assert st2["mute_kind"] == "ai_list"
+        assert any("AI 乒乓续聊拦截" in m for m in logs), logs
+        blk, reason, _, _, _ = check_pingpong_gate(
+            st2, [r_ai], base + 6, ai_set, is_master, ai_limit=2, cool_sec=300)
+        assert blk is True and reason == "ai_list"
+    finally:
+        wx_inbound.CFG = old_cfg
+        wx_inbound.log = old_log
+        wx_inbound.AI_PINGPONG_MAX_KEEP_ALIVE = old_max
+
+
 def test_ai_pingpong_opt01_casual_human_does_not_reset_or_block_stop():
     """OPT-01：非停火期 ai_streak==1 时，路人无 @我 的消息/表情包不重置；随后 AI 再发仍触发停火。"""
     ai_set = frozenset({"wxid_ai1"})

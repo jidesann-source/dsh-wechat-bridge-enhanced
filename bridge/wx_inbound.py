@@ -1991,6 +1991,7 @@ def install_inbound(ctx):
                     if float(st.get("muted_until") or 0) > time.time():
                         st["muted_until"] = 0.0
                         st["mute_kind"] = ""
+                        st["keep_alive_used"] = used + 1
                         log("AI 乒乓续聊（%s）：收到末尾 [继续聊]，撤销本轮停火冷却（已连续续聊 %d/%d 次）" % (chat, used + 1, max_ka))
                 else:
                     st["keep_alive"] = False
