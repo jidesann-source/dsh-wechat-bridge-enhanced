@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$Python = ""
 )
 $ErrorActionPreference = "Stop"
@@ -142,6 +142,10 @@ if ($LASTEXITCODE -ne 0) { throw "Node deep audit regression tests failed" }
 Write-Host "=== 5j. Node: meme dedup hardening tests ===" -ForegroundColor Cyan
 & $node --test "$root\tests\test_meme_dedup_hardening.mjs" | Select-Object -Last 10
 if ($LASTEXITCODE -ne 0) { throw "test_meme_dedup_hardening.mjs failed" }
+
+Write-Host "=== 5k. Node: web console & slim client tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_web_console_and_slim_client.mjs" | Select-Object -Last 10
+if ($LASTEXITCODE -ne 0) { throw "test_web_console_and_slim_client.mjs failed" }
 
 Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green
 

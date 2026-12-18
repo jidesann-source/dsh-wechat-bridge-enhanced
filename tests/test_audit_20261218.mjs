@@ -351,9 +351,9 @@ test('AUD-05：3 个弹子窗配置键进入默认配置/归一化/Safe 导出/�
   for (const k of ['最小化自动弹子窗', '托盘隐藏自动弹子窗', '隐藏主窗弹子窗空闲毫秒']) {
     assert.ok(SAFE_CONFIG_KEYS.includes(k), `SAFE_CONFIG_KEYS 缺 ${k}`)
   }
-  const client = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const opsPage = fs.readFileSync(new URL('../lib/assets/console/pages/ops.js', import.meta.url), 'utf8')
   for (const s of ['最小化自动弹子窗', '托盘隐藏自动弹子窗', '隐藏主窗弹子窗空闲毫秒', '主窗最小化时也自动弹子窗', '主窗收在托盘时也自动弹子窗']) {
-    assert.ok(client.includes(s), `lib/client.js 缺 ${s}（需运行 node scripts/build-client.mjs）`)
+    assert.ok(opsPage.includes(s), `lib/assets/console/pages/ops.js 缺 ${s}`)
   }
 })
 

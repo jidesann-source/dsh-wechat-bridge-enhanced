@@ -189,11 +189,11 @@ test('host.js：wx_draw 视频生视频 / 群友每日 5 次配额 / 状态展�
   assert.match(hostOps源码, /'群友每日视频上限'/)
   assert.match(hostOps源码, /'画图视频超时秒'/)
 
-  const client源码 = readFileSync(join(根目录, 'lib', 'client.js'), 'utf8')
-  assert.match(client源码, /群友每日视频总上限（默认 5）/)
-  assert.match(client源码, /今日群友视频配额/)
-  assert.match(client源码, /群友每日视频上限/)
-  assert.match(client源码, /画图视频超时秒/)
+  const capabilities源码 = readFileSync(join(根目录, 'lib', 'assets', 'console', 'pages', 'capabilities.js'), 'utf8')
+  assert.match(capabilities源码, /群友每日视频总上限（默认 5）/)
+  assert.match(capabilities源码, /今日群友视频配额/)
+  assert.match(capabilities源码, /群友每日视频上限/)
+  assert.match(capabilities源码, /画图视频超时秒/)
 })
 
 test('normalizeToolParametersToJsonSchema：扁平 required 提取 + 深拷贝 + 空对象', () => {
@@ -366,8 +366,8 @@ test('host.js：批量加图 / 存量补标 / 待审池 / 删图拉黑路由与�
   assert.doesNotMatch(host源码, /目标相对路径/)
   assert.match(host源码, /本地扫描全量表情图库\(\)/)
   assert.match(host源码, /解析表情本地路径\(命\.packId, 命\.path\)/)
-  const client源码 = readFileSync(join(根目录, 'lib', 'client.js'), 'utf8')
-  assert.match(client源码, /const files = Array\.from\(\(e && e\.target && e\.target\.files\) \|\| \[\]\)/)
+  const workbench源码 = readFileSync(join(根目录, 'lib', 'assets', 'meme_workbench.html'), 'utf8')
+  assert.match(workbench源码, /const files = Array\.from\(\(e && e\.target && e\.target\.files\) \|\| \[\]\)/)
   assert.match(host源码, /const 待审贴纸目录 = join\(目录, 'wechat-inbound', 'pending-stickers'\)/)
   assert.match(host源码, /const 临时导入目录 = join\(目录, 'wechat-inbound', 'tmp-import'\)/)
   assert.match(host源码, /buildStealAuditPrompt/)
@@ -386,8 +386,8 @@ test('host.js：批量加图 / 存量补标 / 待审池 / 删图拉黑路由与�
   assert.match(host源码, /resolveRotateModelCandidates\(\{[\s\S]{0,400}personaModel:\s*人设模型/)
 })
 
-test('host.js / client.js：统一去重网关接入三入口与批量导入重复展示接线完整', () => {
-  const client源码 = readFileSync(join(根目录, 'lib', 'client.js'), 'utf8')
+test('host.js / 工作台：统一去重网关接入三入口与批量导入重复提示接线完整', () => {
+  const workbench源码 = readFileSync(join(根目录, 'lib', 'assets', 'meme_workbench.html'), 'utf8')
   assert.match(host源码, /const 检查表情包重复与拉黑 = async/)
   assert.match(host源码, /const 获取文件指纹 = async/)
   assert.match(host源码, /const 补齐目录视觉指纹 = async/)
@@ -445,10 +445,10 @@ test('host.js / client.js：统一去重网关接入三入口与批量导入重�
   assert.match(deleteBlock, /dhash:/)
   assert.match(deleteBlock, /ahash:/)
 
-  assert.match(client源码, /r\.duplicate === true/)
-  assert.match(client源码, /const 重复们 = \[\]/)
-  assert.match(client源码, /导入完成：新增 \$\{成功们\.length\} 张，跳过重复 \$\{重复们\.length\} 张，失败 \$\{失败们\.length\} 张/)
-  assert.match(client源码, /↺ 跳过重复：/)
+  assert.match(importBlock, /\[图库批量导入跳过重复\]/)
+  assert.match(importBlock, /duplicate:\s*true/)
+  assert.match(workbench源码, /apiPost\('\/memes\/import-one', \{ packId: targetPack/)
+  assert.match(workbench源码, /上传完成：成功入库 \$\{okCount\}\/\$\{files\.length\} 张/)
 })
 
 test('host.js & AGENTS.md：双通道熟人画像注入、wx_profile 只读查人与 wx_say.set_nickname 接线完整', () => {

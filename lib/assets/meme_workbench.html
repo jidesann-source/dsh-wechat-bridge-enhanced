@@ -633,6 +633,7 @@ const INITIAL_TAB = (() => {
   const t = String(WORKBENCH_URL_PARAMS.get('tab') || '').trim()
   return WORKBENCH_TABS.includes(t) ? t : 'library'
 })()
+// 嵌入模式（?embed=1）：给 body 加 embedded 类，隐藏顶部品牌栏，保留子页切换与操作按钮
 const EMBED_MODE = WORKBENCH_URL_PARAMS.get('embed') === '1'
 
 const state = {

@@ -29,6 +29,21 @@ function 读宿主全部源码() {
   return 文件表.map((f) => readFileSync(f, 'utf8')).join('\n')
 }
 
+// Web 控制台源码 = lib/assets/console/**/*.js（按路径排序拼接）
+function 读控制台全部源码() {
+  const 文件表 = []
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name)
+      if (ent.isDirectory()) walk(full)
+      else if (ent.isFile() && ent.name.endsWith('.js')) 文件表.push(full)
+    }
+  }
+  walk(fileURLToPath(new URL('../lib/assets/console', import.meta.url)))
+  文件表.sort((a, b) => a.replace(/\\/g, '/').localeCompare(b.replace(/\\/g, '/')))
+  return 文件表.map((f) => readFileSync(f, 'utf8')).join('\n')
+}
+
 const 模块地址 = new URL('../lib/host_logic.js', import.meta.url).href
 const {
   normalizeConfig,
@@ -3360,9 +3375,9 @@ test('normalizeConfig：内置聊天基座非法值回退 true，未知键照旧
   }
 })
 
-// ---------- client.js 设置页精简四分页渲染回归测试 ----------
+// ---------- client.js 瘦身极简入口卡渲染回归测试 ----------
 
-test('client.js：精简四分页架构 + 右上角运维视图 + 折叠区切换渲染无异常且顶栏响应脏态', async () => {
+test('client.js：极简入口卡渲染、状态展示、快捷开关/切人设与打开控制台/工作台深链', async () => {
   const fs = await import('node:fs')
   const vm = await import('node:vm')
   const { fileURLToPath } = await import('node:url')
@@ -3374,7 +3389,6 @@ test('client.js：精简四分页架构 + 右上角运维视图 + 折叠区切�
     let refs = []
     let stateIdx = 0
     let refIdx = 0
-    let activeSetterCount = 0
     const ReactMock = {
       createElement(type, props, ...children) {
         return { type, props: props || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }
@@ -3382,11 +3396,7 @@ test('client.js：精简四分页架构 + 右上角运维视图 + 折叠区切�
       useState(init) {
         const i = stateIdx++
         if (states.length <= i) states.push(typeof init === 'function' ? init() : init)
-        const setter = (val) => {
-          activeSetterCount++
-          states[i] = typeof val === 'function' ? val(states[i]) : val
-        }
-        return [states[i], setter]
+        return [states[i], (val) => { states[i] = typeof val === 'function' ? val(states[i]) : val }]
       },
       useRef(init) {
         const i = refIdx++
@@ -3399,30 +3409,9 @@ test('client.js：精简四分页架构 + 右上角运维视图 + 折叠区切�
     const renderTree = (Comp, props = {}) => {
       stateIdx = 0
       refIdx = 0
-      const expand = (node) => {
-        if (!node || typeof node !== 'object') return node
-        if (Array.isArray(node)) return node.map(expand)
-        if (typeof node.type === 'function') {
-          // 独立子组件用独立迷你 hooks 槽展开一次即可
-          const saved = { states, refs, stateIdx, refIdx }
-          states = []
-          refs = []
-          stateIdx = 0
-          refIdx = 0
-          try {
-            return expand(node.type(node.props || {}))
-          } finally {
-            states = saved.states
-            refs = saved.refs
-            stateIdx = saved.stateIdx
-            refIdx = saved.refIdx
-          }
-        }
-        return { ...node, children: (node.children || []).map(expand) }
-      }
-      return expand(Comp(props))
+      return Comp(props)
     }
-    return { ReactMock, renderTree, getSetterCount: () => activeSetterCount }
+    return { ReactMock, renderTree }
   }
 
   const collectText = (node) => {
@@ -3431,52 +3420,90 @@ test('client.js：精简四分页架构 + 右上角运维视图 + 折叠区切�
     if (Array.isArray(node)) return node.map(collectText).join(' ')
     return (node.children || []).map(collectText).join(' ')
   }
-  const findButtons = (node, out = []) => {
+  const findNodes = (node, pred, out = []) => {
     if (!node || typeof node !== 'object') return out
     if (Array.isArray(node)) {
-      for (const c of node) findButtons(c, out)
+      for (const c of node) findNodes(c, pred, out)
       return out
     }
-    if (node.type === 'button') out.push(node)
-    for (const c of node.children || []) findButtons(c, out)
+    if (pred(node)) out.push(node)
+    for (const c of node.children || []) findNodes(c, pred, out)
     return out
   }
-  const findCheckboxes = (node, out = []) => {
-    if (!node || typeof node !== 'object') return out
-    if (Array.isArray(node)) {
-      for (const c of node) findCheckboxes(c, out)
-      return out
-    }
-    if (node.type === 'input' && node.props && node.props.type === 'checkbox') out.push(node)
-    for (const c of node.children || []) findCheckboxes(c, out)
-    return out
-  }
-  const findCardToggle = (tree, title, label = '展开') => {
-    let found = null
-    const walk = (node) => {
-      if (!node || typeof node !== 'object') return
-      if (Array.isArray(node)) {
-        for (const c of node) walk(c)
-        return
-      }
-      if (node.type === 'div' && Array.isArray(node.children) && node.children.length) {
-        const head = node.children[0]
-        if (head && collectText(head).includes(title)) {
-          const btn = findButtons(head).find((b) => collectText(b) === label)
-          if (btn) {
-            found = btn
-          }
-        }
-      }
-      for (const c of node.children || []) walk(c)
-    }
-    walk(tree)
-    return found
+  const findButtons = (tree) => findNodes(tree, (n) => n.type === 'button')
+  const findCheckboxes = (tree) => findNodes(tree, (n) => n.type === 'input' && n.props && n.props.type === 'checkbox')
+  const findButton = (tree, label) => {
+    const btn = findButtons(tree).find((b) => collectText(b).includes(label))
+    assert.ok(btn, `找不到按钮: ${label}`)
+    return btn
   }
 
-  const { ReactMock, renderTree } = createMockReact()
-  const store = new Map()
+  const mockState = {
+    ok: true,
+    版本: '1.5.0',
+    DSH地址: 'http://127.0.0.1:4196',
+    桥接: { 运行中: true, 运行秒: 42, python: 'python.exe', venv就绪: true, 依赖就绪: true },
+    健康: { 微信在线: true, UIA存活: true, 上报新鲜: true, 上报距秒: 2, 熔断秒: 0, 微信DB: true },
+    偷图概览: { pendingCount: 2 },
+    配置: {
+      总开关: true,
+      试运行: false,
+      默认人设: 'cat',
+      默认会话: 'session-111',
+      人设列表: [
+        { id: 'cat', name: '猫猫' },
+        { id: 'whale', name: '小鲸鱼' },
+      ],
+    },
+  }
+
+  const calls = []
+  let copied = ''
+  let openedUrl = ''
+  const jsonResponse = (obj) => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify(obj),
+  })
+  const mockFetch = async (url, init = {}) => {
+    const method = String(init.method || 'GET').toUpperCase()
+    const body = init.body ? JSON.parse(String(init.body)) : null
+    calls.push({ url: String(url), method, body })
+    if (url.includes('/state?lite=1&noLogs=1')) return jsonResponse(mockState)
+    if (url.includes('/save')) {
+      return jsonResponse({ ok: true, 说: '保存好了', 配置: { ...mockState.配置, ...(body || {}) } })
+    }
+    if (url.includes('/bridge/start')) return jsonResponse({ ok: true, 说: '桥接已启动' })
+    if (url.includes('/bridge/stop')) return jsonResponse({ ok: true, 说: '桥接已停止' })
+    if (url.includes('/persona/switch')) return jsonResponse({ ok: true, 说: '已切换默认会话人设' })
+    if (url.includes('/console/open')) {
+      return jsonResponse({
+        ok: true,
+        说: '已在系统浏览器打开微信桥控制台',
+        url: 'http://127.0.0.1:4196/dsh-wechat-bridge/console?ticket=abc&tab=' + String((body && body.tab) || ''),
+      })
+    }
+    if (url.includes('/memes-workbench/open')) {
+      return jsonResponse({
+        ok: true,
+        说: '已在系统浏览器打开表情包工作台',
+        url: 'http://127.0.0.1:4196/dsh-wechat-bridge/memes-workbench?ticket=wb',
+      })
+    }
+    return jsonResponse({ ok: true })
+  }
+
   let registered = null
+  const capture = createMockReact()
+  const origUseState = capture.ReactMock.useState
+  let injected = false
+  capture.ReactMock.useState = (init) => {
+    if (!injected && init === null) {
+      injected = true
+      return origUseState(mockState)
+    }
+    return origUseState(init)
+  }
   const sandbox = {
     console,
     setTimeout,
@@ -3484,16 +3511,23 @@ test('client.js：精简四分页架构 + 右上角运维视图 + 折叠区切�
     setInterval: () => 0,
     clearInterval: () => {},
     AbortController,
-    fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
-    window: {
-      localStorage: {
-        getItem: (k) => (store.has(k) ? store.get(k) : null),
-        setItem: (k, v) => store.set(k, String(v)),
+    fetch: mockFetch,
+    document: {
+      hidden: false,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    navigator: {
+      clipboard: {
+        writeText: async (text) => { copied = String(text) },
       },
+    },
+    window: {
+      open: (url) => { openedUrl = String(url); return null },
       __ModuleLoader__: {
         load({ factory }) {
           const mod = factory((name) => {
-            if (name === 'react') return ReactMock
+            if (name === 'react') return capture.ReactMock
             throw new Error('unexpected require: ' + name)
           })
           mod.apply({
@@ -3511,71 +3545,123 @@ test('client.js：精简四分页架构 + 右上角运维视图 + 折叠区切�
   }
   vm.runInNewContext(code, sandbox, { filename: 'client.js' })
   assert.ok(registered && registered.meta.id === 'wechat-bridge')
+  assert.equal(registered.meta.order, 55)
+  assert.equal(registered.meta.label(), '通到微信')
 
   const { Comp } = registered
-  // 首帧未拉到数据时应安全显示「读取中…」
-  const loadingTree = renderTree(Comp)
-  assert.match(collectText(loadingTree), /读取中/)
+  const render = () => capture.renderTree(Comp)
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
-  // 注入完整模拟态，逐个切遍 4 个一级页签、能力 3 个二级子页与右上角运维视图
-  const mockState = {
-    ok: true,
-    版本: '1.4.0',
-    DSH地址: 'http://127.0.0.1:4196',
-    桥接: { 运行中: true, 运行秒: 42, python: 'python.exe', venv就绪: true, 依赖就绪: true, 进程日志: ['bridge ok'] },
-    日志: ['host ok'],
-    活着的会话: [{ id: 'session-11112222', 标题: '默认测试会话' }],
-    最近聊天: [{ 名: '测试群', 类型: '群聊', 成员: ['张三'] }],
-    绑定情况: [{ 聊天: '测试群', 会话标题: '默认测试会话', 活着: true }],
-    健康: { 微信在线: true, UIA存活: true, 独立子窗: ['测试群'], 队列积压: 0, 看图缓存条数: 12, 人物卡数量: 1, 膨胀会话: [], 最近拦截: [], 上报新鲜: true, 上报距秒: 2 },
-    能力体检: { readyCount: 6, totalCount: 6, hasAgentsMd: false, canCreateAgents: true, wsTitle: 'wechat', wsPath: 'C:\\wechat', items: [{ key: 'agents', label: '人设', status: 'ok', summary: '已就绪' }] },
-    人物卡: {
-      wxid_demo: {
-        name: '张三',
-        nickname: '阿三',
-        count: 63,
-        tags: ['爱接梗'],
-        note: '测试印象',
-        mood: 'annoyed',
-        moodReason: '嘴欠杠我',
-        moodAt: Date.now(),
-        effectiveMood: { mood: 'annoyed', label: '闹别扭', color: '#fd7e14', reason: '嘴欠杠我' },
-      },
-    },
-    用量: { users: { wxid_demo: { name: '张三', input: 10000, output: 2000, cacheRead: 500000, turns: 5, days: { '2026-12-05': { input: 10000, output: 2000, cacheRead: 500000, turns: 5 } } } } },
-    配置: {
-      总开关: true,
-      试运行: false,
-      默认会话: 'session-11112222',
-      绑定: [{ 聊天: '测试群', 会话: 'session-11112222' }],
-      屏蔽系统号: true,
-      屏蔽规则: [{ type: 'chat', target: '文件传输助手', mode: 'block' }],
-      主人: ['wxid_owner'],
-      点名触发词: ['助手'],
-      批量群: ['测试群'],
-      看图: true,
-      语音转文字: true,
-      每日大事件总结: true,
-      聊天外号: { 冰群: '测试群' },
-    },
+  // 首帧数据展示：顶部状态行 + 主行动卡 + 快捷控制 + 健康摘要
+  let tree = render()
+  let text = collectText(tree)
+  assert.match(text, /通到微信/)
+  assert.match(text, /v1\.5\.0/)
+  assert.match(text, /DSH http:\/\/127\.0\.0\.1:4196/)
+  assert.match(text, /桥接在跑 · 42s/)
+  assert.match(text, /停止桥接/)
+  assert.match(text, /在浏览器打开微信桥控制台 ↗/)
+  assert.match(text, /复制网址/)
+  assert.match(text, /直达表情包工作台 ↗/)
+  assert.match(text, /待审池 2 张/)
+  assert.match(text, /总览/)
+  assert.match(text, /人设与群管/)
+  assert.match(text, /记忆档案/)
+  assert.match(text, /运维日志/)
+  assert.match(text, /高频快捷控制/)
+  assert.match(text, /总开关/)
+  assert.match(text, /试运行/)
+  assert.match(text, /默认人设/)
+  assert.match(text, /切换默认人设/)
+  assert.match(text, /当前：猫猫/)
+  assert.match(text, /健康摘要/)
+  assert.match(text, /桥接心跳/)
+  assert.match(text, /微信进程/)
+  assert.match(text, /微信 DB/)
+  assert.match(text, /UIA 窗口/)
+  assert.match(text, /已上报 2s 前/)
+  assert.match(text, /在线/)
+  assert.match(text, /正常/)
+  assert.match(text, /存活/)
+  assert.doesNotMatch(text, /战利品墙/)
+  assert.doesNotMatch(text, /图库批量导入与自动打标/)
+
+  // 总开关 / 试运行：切换即时 POST /save
+  const cbs = findCheckboxes(tree)
+  assert.equal(cbs.length, 2)
+  await cbs[1].props.onChange({ target: { checked: true } })
+  await flush()
+  let lastSave = calls.filter((c) => c.method === 'POST' && c.url.endsWith('/save')).pop()
+  assert.ok(lastSave && lastSave.body.试运行 === true, '试运行勾选应立即 POST /save 保存')
+  tree = render()
+  await findCheckboxes(tree)[0].props.onChange({ target: { checked: false } })
+  await flush()
+  lastSave = calls.filter((c) => c.method === 'POST' && c.url.endsWith('/save')).pop()
+  assert.ok(lastSave && lastSave.body.总开关 === false, '总开关取消应立即 POST /save 保存')
+  tree = render()
+  assert.match(collectText(tree), /已保存|已关闭总开关|保存好了/)
+
+  // 切换默认人设：选择后点击按钮 POST /persona/switch
+  const select = findNodes(tree, (n) => n.type === 'select')[0]
+  assert.ok(select, '应存在默认人设下拉框')
+  select.props.onChange({ target: { value: 'whale' } })
+  tree = render()
+  await findButton(tree, '切换默认人设').props.onClick()
+  await flush()
+  const switchCall = calls.filter((c) => c.url.includes('/persona/switch')).pop()
+  assert.ok(switchCall, '切默认人设应 POST /persona/switch')
+  assert.equal(switchCall.body.personaId, 'whale')
+  assert.equal(switchCall.body.target, 'default')
+  tree = render()
+
+  // 打开 Web 控制台 + 4 个深链
+  await findButton(tree, '在浏览器打开微信桥控制台 ↗').props.onClick()
+  await flush()
+  let openCall = calls.filter((c) => c.url.includes('/console/open')).pop()
+  assert.ok(openCall && openCall.body && openCall.body.tab === undefined, '主按钮应 POST /console/open')
+  tree = render()
+  for (const [label, tab] of [['总览', 'overview'], ['人设与群管', 'personas'], ['记忆档案', 'memory'], ['运维日志', 'ops']]) {
+    await findButton(tree, label).props.onClick()
+    await flush()
+    openCall = calls.filter((c) => c.url.includes('/console/open')).pop()
+    assert.equal(openCall.body.tab, tab, `深链按钮「${label}」应传 tab=${tab}`)
+    tree = render()
   }
 
-  // 直接通过 mock React 第 0 个 state（态）喂入模拟态
-  // 重新以带预置状态的加载方式触发，确保 hooks 顺序真实
-  const { ReactMock: React2, renderTree: render2 } = (() => {
-    const m = createMockReact()
-    const origUseState = m.ReactMock.useState
-    let injected = false
-    m.ReactMock.useState = (init) => {
-      if (!injected && init === null) {
-        injected = true
-        return origUseState(mockState)
-      }
-      return origUseState(init)
-    }
-    return m
-  })()
+  // 直达表情包工作台
+  await findButton(tree, '直达表情包工作台 ↗').props.onClick()
+  await flush()
+  assert.ok(calls.some((c) => c.method === 'POST' && c.url.includes('/memes-workbench/open')), '应 POST /memes-workbench/open')
+  tree = render()
 
+  // 复制网址
+  await findButton(tree, '复制网址').props.onClick()
+  await flush()
+  assert.match(copied, /\/dsh-wechat-bridge\/console$/)
+  assert.equal(openedUrl, '', 'POST 成功拉起浏览器时不应再调用 window.open 兜底')
+
+  // 启停桥接
+  await findButton(tree, '停止桥接').props.onClick()
+  await flush()
+  assert.ok(calls.some((c) => c.method === 'POST' && c.url.includes('/bridge/stop')), '停止桥接应 POST /bridge/stop')
+
+  // 异常健康摘要与未运行态（新状态注入）也应无异常渲染
+  const { ReactMock: React2, renderTree: render2 } = createMockReact()
+  let injected2 = false
+  const orig2 = React2.useState
+  const unhealthyState = {
+    ...mockState,
+    桥接: { 运行中: false, 运行秒: 0, python: 'python.exe' },
+    健康: { 微信在线: false, UIA存活: false, 上报新鲜: false, 上报距秒: 0, 熔断秒: 30, 微信DB: false },
+    偷图概览: { pendingCount: 0 },
+  }
+  React2.useState = (init) => {
+    if (!injected2 && init === null) {
+      injected2 = true
+      return orig2(unhealthyState)
+    }
+    return orig2(init)
+  }
   let Comp2 = null
   const sandbox2 = {
     ...sandbox,
@@ -3595,160 +3681,16 @@ test('client.js：精简四分页架构 + 右上角运维视图 + 折叠区切�
     },
   }
   vm.runInNewContext(code, sandbox2, { filename: 'client.js' })
-
-  const clickBtn = (tree, labelPrefix) => {
-    const btn = findButtons(tree).find((b) => collectText(b).includes(labelPrefix))
-    assert.ok(btn, `找不到按钮: ${labelPrefix}`)
-    btn.props.onClick()
-    return render2(Comp2)
-  }
-
-  // 1. 首页：总览与会话
-  let tree = render2(Comp2)
-  assert.match(collectText(tree), /总览与会话/)
-  assert.match(collectText(tree), /快捷总控/)
-  assert.match(collectText(tree), /会话路由/)
-  assert.match(collectText(tree), /健康仪表盘/)
-  assert.match(collectText(tree), /全部一键换新/)
-  assert.match(collectText(tree), /换新会话/)
-  assert.doesNotMatch(collectText(tree), /双引擎热切/)
-  assert.doesNotMatch(collectText(tree), /折算单价/)
-  assert.match(collectText(tree), /Token 用量看板/)
-  assert.match(collectText(tree), /今日/)
-  assert.doesNotMatch(collectText(tree), /展开明细/, 'Token 用量看板默认应收起')
-  assert.match(collectText(tree), /新手上手 & 能力体检/)
-  assert.match(collectText(tree), /6 \/ 6 项就绪/)
-  assert.doesNotMatch(collectText(tree), /一键写入 AGENTS\.md/, '能力体检默认应收起')
-  assert.match(collectText(tree), /已保存/)
-  // 展开 Token 看板 → 可见明细按钮；再展开明细
-  const tokenToggle = findCardToggle(tree, 'Token 用量看板')
-  assert.ok(tokenToggle, '应能找到 Token 看板的展开按钮')
-  tokenToggle.props.onClick({ stopPropagation() {} })
-  tree = render2(Comp2)
-  assert.match(collectText(tree), /展开明细/)
-  const tokenDetailBtn = findButtons(tree).find((b) => collectText(b) === '展开明细')
-  assert.ok(tokenDetailBtn, '应能找到 Token 明细展开按钮')
-  tokenDetailBtn.props.onClick()
-  tree = render2(Comp2)
-  assert.match(collectText(tree), /累计用量 Top 8|近 7 天每日 Token 用量/)
-  // 展开能力体检 → 可见体检项与 AGENTS 写入按钮
-  const checkupToggle = findCardToggle(tree, '新手上手 & 能力体检')
-  assert.ok(checkupToggle, '应能找到能力体检的展开按钮')
-  checkupToggle.props.onClick({ stopPropagation() {} })
-  tree = render2(Comp2)
-  assert.match(collectText(tree), /一键写入 AGENTS\.md/)
-  assert.match(collectText(tree), /已就绪/)
-
-  // 2. 群管与人设
-  tree = clickBtn(tree, '群管与人设')
-  assert.match(collectText(tree), /多工作区人设与独立记忆/)
-  assert.match(collectText(tree), /主人显示名/)
-  assert.match(collectText(tree), /点名触发词/)
-  assert.match(collectText(tree), /屏蔽规则/)
-  assert.match(collectText(tree), /自动屏蔽微信系统号/)
-  assert.match(collectText(tree), /文件传输助手/)
-  assert.match(collectText(tree), /群聊频率与常用节奏/)
-  assert.match(collectText(tree), /群上下文条数/)
-  assert.doesNotMatch(collectText(tree), /允许群友设轻提醒/, '高级规则与防线默认应收起')
-  assert.doesNotMatch(collectText(tree), /冷处理静默跳过/, '高级规则与防线默认应收起')
-  const advToggle = findCardToggle(tree, '高级规则与防线')
-  assert.ok(advToggle, '应能找到高级规则与防线的展开按钮')
-  advToggle.props.onClick({ stopPropagation() {} })
-  tree = render2(Comp2)
-  assert.match(collectText(tree), /允许群友设轻提醒/)
-  assert.match(collectText(tree), /冷处理静默跳过/)
-  assert.match(collectText(tree), /AI 乒乓防线/)
-  assert.match(collectText(tree), /启用 AI 乒乓防线/)
-  assert.match(collectText(tree), /AI乒乓 2 轮/)
-  assert.match(collectText(tree), /会话自动轮换/)
-  assert.match(collectText(tree), /换房携带最近轮数/)
-
-  // 3. 能力与素材
-  tree = clickBtn(tree, '能力与素材')
-  assert.match(collectText(tree), /说话与表情/)
-  assert.match(collectText(tree), /表情包原生发送与偷图收藏/)
-  assert.match(collectText(tree), /图库批量导入与自动打标/)
-  assert.doesNotMatch(collectText(tree), /单条字数拆条上限/)
-  assert.doesNotMatch(collectText(tree), /上线撒娇/)
-  assert.doesNotMatch(collectText(tree), /备用视觉密钥/)
-  assert.doesNotMatch(collectText(tree), /短口语直发/)
-  const cbs = findCheckboxes(tree)
-  assert.ok(cbs.length >= 3)
-  cbs[0].props.onChange({ target: { checked: false } })
-  tree = render2(Comp2)
-  assert.match(collectText(tree), /有未保存改动/)
-  assert.match(collectText(tree), /保存设置/)
-  // 切到画图与多模态子页
-  tree = clickBtn(tree, '画图与多模态')
-  assert.match(collectText(tree), /网页版画图/)
-  assert.match(collectText(tree), /视觉看图与语音听写/)
-  assert.match(collectText(tree), /测试 DSH 账号通道/)
-  assert.doesNotMatch(collectText(tree), /群友每日视频总上限/, '多模态底层参数默认应收起')
-  const multiToggle = findCardToggle(tree, '画图与多模态底层参数')
-  assert.ok(multiToggle, '应能找到多模态底层参数的展开按钮')
-  multiToggle.props.onClick({ stopPropagation() {} })
-  tree = render2(Comp2)
-  assert.match(collectText(tree), /群友每日视频总上限/)
-  // 切到 B 站看片登录子页
-  tree = clickBtn(tree, 'B 站看片登录')
-  assert.match(collectText(tree), /扫码登录 B 站/)
-
-  // 4. 记忆与档案（并切遍子页，验证人物卡 3 档情绪徽章、记仇原因与快捷哄好消气）
-  tree = clickBtn(tree, '记忆与档案')
-  assert.match(collectText(tree), /群友人物卡管理/)
-  assert.match(collectText(tree), /全部消气/)
-  assert.match(collectText(tree), /自动清理天数/)
-  assert.match(collectText(tree), /张三/)
-  assert.match(collectText(tree), /😤 闹别扭/)
-  assert.match(collectText(tree), /当前记仇：嘴欠杠我/)
-  assert.match(collectText(tree), /哄好消气/)
-  assert.match(collectText(tree), /标为 AI 号/)
-  assert.match(collectText(tree), /只记不接/)
-  assert.match(collectText(tree), /拉黑/)
-  // 人物卡快捷点「拉黑」→ 按 wxid 写入屏蔽规则并亮出 🚫 已屏蔽 与「解除屏蔽」
-  const blockBtn = findButtons(tree).find((b) => collectText(b) === '拉黑')
-  assert.ok(blockBtn, '人物卡应有快捷拉黑按钮')
-  blockBtn.props.onClick()
-  tree = render2(Comp2)
-  assert.match(collectText(tree), /🚫 已屏蔽/)
-  assert.match(collectText(tree), /改只记不接/)
-  assert.match(collectText(tree), /解除屏蔽/)
-  // 切回群管与人设页，验证该 wxid 规则与展示名都同步出现
-  tree = clickBtn(tree, '群管与人设')
-  assert.match(collectText(tree), /张三 \(wxid_demo\)/)
-  // 切回记忆与档案继续测其余子页（已下线聊天窗口外号子页，验证人物卡编辑含锁定称呼与别名池）
-  tree = clickBtn(tree, '记忆与档案')
-  assert.doesNotMatch(collectText(tree), /聊天窗口外号/)
-  const editCardBtn = findButtons(tree).find((b) => collectText(b) === '编辑')
-  assert.ok(editCardBtn, '人物卡应有编辑按钮')
-  editCardBtn.props.onClick()
-  tree = render2(Comp2)
-  assert.match(collectText(tree), /锁定称呼/)
-  tree = clickBtn(tree, '群日记与大事件')
-  assert.match(collectText(tree), /群聊大事件记忆库/)
-  assert.match(collectText(tree), /大事件总结时间/)
-
-  // 5. 右上角 运维/日志
-  tree = clickBtn(tree, '⚙ 运维/日志')
-  assert.match(collectText(tree), /运维与诊断/)
-  assert.match(collectText(tree), /运行日志/)
-  assert.match(collectText(tree), /bridge ok/)
-  assert.doesNotMatch(collectText(tree), /抓取当前微信窗口/)
-  assert.match(collectText(tree), /环境与 Python 依赖/)
-  assert.match(collectText(tree), /配置脱敏导出/)
-  assert.match(collectText(tree), /检查更新/)
-  tree = clickBtn(tree, '宿主日志')
-  assert.match(collectText(tree), /host ok/)
-  const winToggle = findCardToggle(tree, '窗口护航与底层参数')
-  assert.ok(winToggle, '应能找到窗口护航与底层参数的展开按钮')
-  winToggle.props.onClick({ stopPropagation() {} })
-  tree = render2(Comp2)
-  assert.match(collectText(tree), /窗口与副屏/)
-  assert.match(collectText(tree), /优先独立子窗/)
-  // 返回设置退回主 Tab
-  tree = clickBtn(tree, '返回设置')
-  assert.doesNotMatch(collectText(tree), /运行日志/)
-  assert.match(collectText(tree), /群聊大事件记忆库|群友人物卡管理/)
+  const unhealthyTree = render2(Comp2)
+  const unhealthyText = collectText(unhealthyTree)
+  assert.match(unhealthyText, /桥接未跑/)
+  assert.match(unhealthyText, /启动桥接/)
+  assert.match(unhealthyText, /未上报/)
+  assert.match(unhealthyText, /离线/)
+  assert.match(unhealthyText, /异常/)
+  assert.match(unhealthyText, /熔断 · 剩 30s/)
+  assert.match(unhealthyText, /健康异常/)
+  assert.doesNotMatch(unhealthyText, /待审池/)
 })
 
 // ---------- host_llm.js（DSH 原生免密钥通道）与 host_ops.js（轮转 / 版本 / 脱敏导入导出）----------
@@ -4759,12 +4701,12 @@ test('启动自动弹子窗：配置归一化默认开、宿主指令白名单�
 
   const { readFileSync } = await import('node:fs')
   const hostSrc = 读宿主全部源码()
-  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const consoleSrc = 读控制台全部源码()
   assert.match(hostSrc, /启动自动弹子窗:\s*true/)
   assert.match(hostSrc, /'ensure_popouts'/)
-  assert.match(clientSrc, /action:\s*'ensure_popouts'/)
-  assert.match(clientSrc, /启动时自动弹出独立子窗/)
-  assert.match(clientSrc, /弹出缺失子窗/)
+  assert.match(consoleSrc, /action:\s*'ensure_popouts'/)
+  assert.match(consoleSrc, /启动时自动弹出独立子窗/)
+  assert.match(consoleSrc, /弹出缺失子窗/)
 })
 
 test('extractLeadingMentionsFromText：群聊手打 @ 自动升真 @ + 显式 mention 剥重防叠两遍', () => {
@@ -4996,19 +4938,19 @@ test('L3/L4 记忆修复：AI 号过滤、寡淡日无大事静默、防 Prompt 
   assert.equal(quiet.emptyOk, true)
 })
 
-test('client.js 静态回归：已移除双引擎热切与费用单价，保留反重力强视觉看图与纯 Token 看板', () => {
-  const clientPath = new URL('../lib/client.js', import.meta.url)
-  const clientSrc = readFileSync(clientPath, 'utf8')
-  assert.doesNotMatch(clientSrc, /const\s+聊天外号子页\s*=/)
-  assert.match(clientSrc, /锁定称呼/)
-  assert.match(clientSrc, /别名池/)
-  assert.doesNotMatch(clientSrc, /双引擎热切/)
-  assert.doesNotMatch(clientSrc, /\/agy\/reset/)
-  assert.doesNotMatch(clientSrc, /折算单价/)
-  assert.match(clientSrc, /反重力强多模态看图/)
-  assert.match(clientSrc, /Token 用量看板/)
-  assert.match(clientSrc, /启用 AI 乒乓防线/)
-  assert.match(clientSrc, /\/agy\/refresh/)
+test('Web 控制台静态回归：已移除双引擎热切与费用单价，保留反重力强视觉看图与纯 Token 看板', () => {
+  const consoleSrc = 读控制台全部源码()
+  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(consoleSrc, /const\s+聊天外号子页\s*=/)
+  assert.match(consoleSrc, /锁定称呼/)
+  assert.match(consoleSrc, /别名池/)
+  assert.doesNotMatch(consoleSrc, /双引擎热切/)
+  assert.doesNotMatch(consoleSrc, /\/agy\/reset/)
+  assert.doesNotMatch(consoleSrc, /折算单价/)
+  assert.match(consoleSrc, /反重力强多模态看图/)
+  assert.match(consoleSrc, /Token 用量看板/)
+  assert.match(consoleSrc, /启用 AI 乒乓防线/)
+  assert.match(consoleSrc, /\/agy\/refresh/)
   assert.doesNotMatch(clientSrc, /style\s*:\s*S\.btn\s*[,}]/)
 })
 
@@ -5364,12 +5306,12 @@ test('暗记全角括号与长理由剥离 + 静态回归校验（传参/样式/
 
   const { readFileSync } = await import('node:fs')
   const hostSrc = 读宿主全部源码()
-  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const consoleSrc = 读控制台全部源码()
   const opsSrc = readFileSync(new URL('../lib/host_ops.js', import.meta.url), 'utf8')
 
   assert.doesNotMatch(hostSrc, /isChatOutboundBlocked\(\s*(?:item\.chat|目标聊)\s*,/)
   assert.doesNotMatch(hostSrc, /表达式开\s*\(/)
-  assert.doesNotMatch(clientSrc, /S\.btnSm/)
+  assert.doesNotMatch(consoleSrc, /S\.btnSm/)
   for (const k of ['偷图模式', '热图自动偷阈值', '偷图每日上限', '静态梗图可偷', '表情包转GIF发送', '表情包GIF双帧兼容', '启动自动弹子窗']) {
     assert.ok(opsSrc.includes(`'${k}'`), `SAFE_CONFIG_KEYS 应包含 ${k}`)
   }
@@ -5484,7 +5426,7 @@ test('深审 P0/P1 加固：HTTP 同源/CSRF 防线、外人同聊一致性、�
 
   // 3) 静态回归：turn/end 不再回退 配置.绑定[0]、/outbox/ack 和 /profile-samples 验令牌、当前聊不做二次外号改写、client.js 无裸 || 0 数字框
   const hostSrc = 读宿主全部源码()
-  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const consoleSrc = 读控制台全部源码()
   assert.match(hostSrc, /checkAdminHttpAccess/)
   assert.doesNotMatch(hostSrc, /const\s+回给0?\s*=\s*回给表\.get\(键\)\s*\|\|\s*\(\(配置\.绑定/)
   assert.match(hostSrc, /if\s*\(\s*聊天\s*&&\s*\(!当前聊\s*\|\|\s*聊天\s*!==\s*当前聊\)\s*\)/)
@@ -5492,7 +5434,7 @@ test('深审 P0/P1 加固：HTTP 同源/CSRF 防线、外人同聊一致性、�
   assert.ok(ackSec && ackSec[0].includes('查令牌(req, 来)'), '/outbox/ack 必须校验令牌')
   const sampleSec = hostSrc.match(/`\$\{路由前缀\}\/profile-samples`[\s\S]{0,200}/)
   assert.ok(sampleSec && sampleSec[0].includes('查令牌(req, 来)'), '/profile-samples 必须校验令牌')
-  assert.doesNotMatch(clientSrc, /Number\(e\.target\.value\)\s*\|\|\s*0/)
+  assert.doesNotMatch(consoleSrc, /Number\(e\.target\.value\)\s*\|\|\s*0/)
 })
 
 test('2026-12-11：本轮已由工具发送时，收尾 [不回] 不得误记 [不回] 或推送沉默反馈', () => {
@@ -5619,12 +5561,13 @@ test('微信主人命令 /人设：解析、防误触、回复文案与标题生
 
   // 静态回归：路由鉴权、三键落盘与设置页按钮接入
   const hostSrc = 读宿主全部源码()
+  const consoleSrc = 读控制台全部源码()
   const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.match(hostSrc, /'\/persona\/switch'/)
   assert.match(hostSrc, /人设独立记忆:\s*true/)
   assert.match(clientSrc, /\/persona\/switch/)
-  assert.match(clientSrc, /多工作区人设与独立记忆/)
-  assert.match(clientSrc, /角色记忆桶：/)
+  assert.match(consoleSrc, /多工作区人设与独立记忆/)
+  assert.match(consoleSrc, /角色记忆桶：/)
   assert.doesNotMatch(clientSrc, /style\s*:\s*S\.btn\s*[,}]/)
 })
 
@@ -5711,12 +5654,12 @@ test('人设专属点名触发词：归一化、按聊隔离映射与主人静�
 
   // 4) 静态回归：宿主静默切换接入、/state 输出映射与设置页控件
   const hostSrc = 读宿主全部源码()
-  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const consoleSrc = 读控制台全部源码()
   assert.match(hostSrc, /主人点名自动切人设:\s*true/)
   assert.match(hostSrc, /matchMasterAutoSwitchPersona/)
   assert.match(hostSrc, /人设点名映射/)
-  assert.match(clientSrc, /主人点名自动切人设/)
-  assert.match(clientSrc, /群内点名触发词/)
+  assert.match(consoleSrc, /主人点名自动切人设/)
+  assert.match(consoleSrc, /群内点名触发词/)
 })
 
 // ============================================================================
@@ -6024,16 +5967,16 @@ test('host_ops 脱敏白名单：导出反重力超时，但绝不泄露主人�
   assert.doesNotMatch(JSON.stringify(exported), /Secret/)
 })
 
-test('设置页静态回归：人设引擎下拉、ACP 看板与新增反重力字段已接入', () => {
-  const clientSrc = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  assert.match(clientSrc, /反重力 ACP · Gemini 4/)
-  assert.match(clientSrc, /反重力 ACP 常驻 Worker/)
-  assert.match(clientSrc, /群聊自动纯沙箱 · 触保底无缝回落 DSH 同人设/)
-  assert.match(clientSrc, /反重力对话超时秒/)
-  assert.match(clientSrc, /反重力主人附目录/)
-  assert.match(clientSrc, /主人私聊默认附目录/)
-  assert.match(clientSrc, /\['反重力对话超时秒', 120, 30, 300\]/)
-  assert.match(clientSrc, /看图与反重力人设共用 5h\/周保底水位/)
+test('Web 控制台静态回归：人设引擎下拉、ACP 看板与新增反重力字段已接入', () => {
+  const consoleSrc = 读控制台全部源码()
+  assert.match(consoleSrc, /反重力 ACP · Gemini 4/)
+  assert.match(consoleSrc, /反重力 ACP 常驻 Worker/)
+  assert.match(consoleSrc, /群聊自动纯沙箱 · 触保底无缝回落 DSH 同人设/)
+  assert.match(consoleSrc, /反重力对话超时秒/)
+  assert.match(consoleSrc, /反重力主人附目录/)
+  assert.match(consoleSrc, /主人私聊默认附目录/)
+  assert.match(consoleSrc, /\['反重力对话超时秒', 120, 30, 300\]/)
+  assert.match(consoleSrc, /看图与反重力人设共用 5h\/周保底水位/)
 })
 
 // ---------- 方案 B：不同人设表情包分开 + 偷图归属隔离 ----------
