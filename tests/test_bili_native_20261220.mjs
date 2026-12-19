@@ -225,6 +225,8 @@ test('g3 测试接入与编码守卫：run-tests.ps1 5m 段、package.json test 
     'lib/logic/config.js',
     'lib/host/http_routes.js',
     'lib/assets/console/pages/capabilities.js',
+    'lib/host/tools/wx_bili.js',
+    'bridge/wx_bili_frames.py',
     'tests/test_bili_native_20261220.mjs',
     'scripts/run-tests.ps1',
     'package.json',
@@ -549,6 +551,52 @@ test('e3 静态守卫：vision.js 的走反重力条件均带 skipAgy 排除；w
   assert.equal(/反重力看图\s*:\s*true/.test(wx源), false, 'wx_bili.js 不得强制开启反重力看图')
 })
 
+test('e4 网格并发识图：受控并发峰值=3、严格按原网格顺序返回、单项失败不拖垮整批；汇总日志含分阶段耗时', async () => {
+  const { 受控并发映射 } = await import('../lib/host/tools/wx_bili.js')
+  // 6 张网格，故意让越靠前的越晚完成（完成顺序与网格顺序相反），验证结果仍按原网格顺序排列
+  const 延迟们 = [80, 50, 30, 8, 20, 5]
+  let 在途 = 0
+  let 峰值 = 0
+  const 启动顺序 = []
+  const 结果 = await 受控并发映射(
+    Array.from({ length: 6 }, (_, i) => ({ index: i + 1 })),
+    3,
+    async (网格, i) => {
+      在途 += 1
+      峰值 = Math.max(峰值, 在途)
+      启动顺序.push(i)
+      await new Promise((resolve) => setTimeout(resolve, 延迟们[i]))
+      在途 -= 1
+      return { ok: true, index: 网格.index, desc: `grid-${网格.index}` }
+    },
+  )
+  assert.equal(峰值, 3, `并发峰值应受控为 3，实际 ${峰值}`)
+  assert.deepEqual(启动顺序.slice(0, 3), [0, 1, 2], '前 3 张应先同时启动（不是串行）')
+  assert.deepEqual(结果.map((x) => x.index), [1, 2, 3, 4, 5, 6], '返回结果必须保持原网格顺序')
+  assert.deepEqual(结果.map((x) => x.desc), ['grid-1', 'grid-2', 'grid-3', 'grid-4', 'grid-5', 'grid-6'])
+
+  // 单项抛错不能拖垮整批：异常位置保留，其余项照常按序返回
+  const 容错 = await 受控并发映射([1, 2, 3, 4], 3, async (n) => {
+    if (n === 2) throw new Error('vision boom')
+    await new Promise((resolve) => setTimeout(resolve, n === 1 ? 15 : 1))
+    return { ok: true, n }
+  })
+  assert.deepEqual(容错[0], { ok: true, n: 1 })
+  assert.equal(容错[1].ok, false)
+  assert.match(String(容错[1].error), /vision boom/)
+  assert.deepEqual(容错[2], { ok: true, n: 3 })
+  assert.deepEqual(容错[3], { ok: true, n: 4 })
+
+  // 静态守卫：网格视觉确实走受控并发（3 路），且汇总日志带 fetchMs/framesMs/visionMs/totalMs
+  const wx源 = 读仓库('lib/host/tools/wx_bili.js')
+  assert.match(wx源, /视觉结果\s*=\s*await\s+受控并发映射\(\s*抽\.grids\s*,\s*3\s*,/, '多张网格应使用并发度 3 的受控并发映射')
+  assert.match(
+    wx源,
+    /\[B站看片\][^\n]*fetchMs=\$\{fetchMs\}[^\n]*framesMs=\$\{抽帧耗时Ms\}[^\n]*visionMs=\$\{视觉耗时Ms\}[^\n]*totalMs=\$\{totalMs\}/,
+    '汇总日志应附带分阶段耗时 fetchMs/framesMs/visionMs/totalMs',
+  )
+})
+
 // ======================================================================
 // 4. 智能抽帧：Python wx_bili_frames.py --mode plan（纯均匀退化 + 三源融合 + 配额 + 去重 + 覆盖）
 // ======================================================================
@@ -754,6 +802,109 @@ test('b6 Python grid / zoom 真实合成视频：3×3 拼图 1536×864 + MM:SS �
   }
   const 放大时间 = z.frames.map((f) => f.time)
   assert.deepEqual(放大时间, [...放大时间].sort((a, b) => a - b), 'zoom 帧时间应升序')
+})
+
+test('b7 scene 检测参数：输入前 -skip_frame nokey；单帧提取输入前 -ss 快速定位；失败/候选缺失回落均匀抽帧', (t) => {
+  const 源 = 读仓库('bridge/wx_bili_frames.py')
+  const 场景段起 = 源.indexOf('def detect_scene_times')
+  const 抽帧段起 = 源.indexOf('def extract_frame')
+  assert.ok(场景段起 > 0 && 抽帧段起 > 场景段起, 'wx_bili_frames.py 应包含 detect_scene_times 与 extract_frame')
+  const 场景段 = 源.slice(场景段起, 抽帧段起)
+  assert.match(场景段, /'-skip_frame',\s*'nokey',\s*'-i'/, 'scene 检测命令应在输入 -i 前加入 -skip_frame nokey')
+  const 抽帧段 = 源.slice(抽帧段起, 源.indexOf('# 水印 / 拼图 / 字体', 抽帧段起))
+  assert.ok(
+    抽帧段.indexOf("'-ss'") >= 0 && 抽帧段.indexOf("'-ss'") < 抽帧段.indexOf("'-i'"),
+    '单帧提取 extract_frame 必须把 -ss 放在输入 -i 之前快速定位',
+  )
+  if (!PY) {
+    t.diagnostic('本机未找到带 Pillow 的 Python，跳过 ffmpeg 参数行为探针（静态参数断言已覆盖）')
+    return
+  }
+  // 行为探针：monkeypatch subprocess.run，核对 detect_scene_times 的实参顺序、showinfo 解析、
+  // extract_frame 三次回退均用输入前 -ss、以及 ffmpeg 失败后 detect_scene_times 返回 [] 且 plan_frames 均匀补齐。
+  const 探针 = join(临时根, 'probe_frame_args.py')
+  writeFileSync(探针, [
+    'import importlib.util',
+    'import json',
+    'import sys',
+    'import tempfile',
+    'from pathlib import Path',
+    '',
+    'spec = importlib.util.spec_from_file_location("wx_bili_frames_under_test", sys.argv[1])',
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    '',
+    'class Result:',
+    '    def __init__(self, returncode=0, stdout=b"", stderr=b""):',
+    '        self.returncode = returncode',
+    '        self.stdout = stdout',
+    '        self.stderr = stderr',
+    '',
+    'calls = []',
+    'scene_lines = [',
+    '    b"[Parsed_showinfo_1 @ 0x1] n:0 pts_time:5.5 pos:1 fmt:yuv420p",',
+    '    b"[Parsed_showinfo_1 @ 0x1] n:1 pts_time:12.25 pos:2 fmt:yuv420p",',
+    '    b"[Parsed_showinfo_1 @ 0x1] n:2 pts_time:41.75 pos:3 fmt:yuv420p",',
+    ']',
+    'def fake_scene_run(cmd, **kwargs):',
+    '    calls.append(list(cmd))',
+    '    return Result(stderr=b"\\r\\n".join(scene_lines))',
+    '',
+    'mod.subprocess.run = fake_scene_run',
+    'scene_times = mod.detect_scene_times("dummy-scene.mp4", duration=30)',
+    'scene_cmd = calls[0] if calls else []',
+    '',
+    'attempts = []',
+    'def fake_extract_run(cmd, **kwargs):',
+    '    attempts.append(list(cmd))',
+    '    if len(attempts) < 3:',
+    '        return Result(returncode=1)',
+    '    out = Path(cmd[-1])',
+    '    out.parent.mkdir(parents=True, exist_ok=True)',
+    '    out.write_bytes(b"\\xff\\xd8\\xff\\xd9")',
+    '    return Result(returncode=0)',
+    '',
+    'mod.subprocess.run = fake_extract_run',
+    'with tempfile.TemporaryDirectory() as td:',
+    '    out_path = Path(td) / "frame.jpg"',
+    '    extracted = mod.extract_frame("dummy-zoom.mp4", 2.5, out_path)',
+    '',
+    'mod.subprocess.run = lambda cmd, **kwargs: Result(returncode=1, stderr=b"decode failed")',
+    'failed_scene = mod.detect_scene_times("dummy-bad.mp4", duration=30)',
+    'fallback = mod.plan_frames(30, 6, peaks=[], scene=failed_scene)',
+    '',
+    'print(json.dumps({',
+    '    "sceneCmd": scene_cmd,',
+    '    "sceneTimes": scene_times,',
+    '    "attempts": attempts,',
+    '    "extracted": bool(extracted),',
+    '    "failedScene": failed_scene,',
+    '    "fallback": fallback,',
+    '}))',
+  ].join('\n'))
+  const r = 运行Py(探针, [抽帧脚本])
+  assert.equal(r.status, 0, `ffmpeg 参数探针退出码 ${r.status}：${String(r.stderr || r.stdout || '').slice(-500)}`)
+  const o = 解析末行JSON(r.stdout)
+  const 场景命令 = o.sceneCmd
+  const 跳过下标 = 场景命令.indexOf('-skip_frame')
+  const nokey下标 = 场景命令.indexOf('nokey')
+  const 输入下标 = 场景命令.indexOf('-i')
+  assert.ok(跳过下标 >= 0, `scene 检测命令缺少 -skip_frame：${JSON.stringify(场景命令)}`)
+  assert.equal(nokey下标, 跳过下标 + 1, `-skip_frame 后应紧跟 nokey：${JSON.stringify(场景命令)}`)
+  assert.ok(nokey下标 < 输入下标, `-skip_frame nokey 必须在 -i 输入之前：${JSON.stringify(场景命令)}`)
+  assert.deepEqual(o.sceneTimes, [5.5, 12.25], '应解析 showinfo pts_time 并过滤 duration 之外的候选')
+  assert.equal(o.extracted, true, '第三次回退应成功写出单帧')
+  assert.equal(o.attempts.length, 3, '前两次失败后应回退到稍早位置重试，共 3 次尝试')
+  for (const 命令 of o.attempts) {
+    const ss下标 = 命令.indexOf('-ss')
+    const i下标 = 命令.indexOf('-i')
+    assert.ok(ss下标 >= 0 && ss下标 < i下标, `单帧提取必须用输入前 -ss 快速定位：${JSON.stringify(命令)}`)
+  }
+  assert.deepEqual(o.failedScene, [], 'scene 检测失败应静默返回 []')
+  assert.equal(o.fallback.ok, true)
+  assert.equal(o.fallback.counts.scene, 0)
+  assert.equal(o.fallback.counts.uniform, 6, '候选缺失/失败时应由均匀抽帧补满 target')
+  assert.equal(o.fallback.times.length, 6)
 })
 
 // ======================================================================

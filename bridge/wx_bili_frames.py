@@ -9,9 +9,11 @@
   python wx_bili_frames.py --mode audio --video v.mp4 [--audio a.m4s] --out audio.wav
 
 说明：
-  - grid 一次解析 `select='gt(scene,0.32)',showinfo` 的场景切换点（失败静默 []），与 peaks、均匀保底一起喂
-    plan_frames；逐时间戳抽帧，按从左到右、从上到下拼 3×3 网格（单格 512×288，总图 1536×864，
-    居中裁切适配，JPEG quality=88），每格左上角半透明黑底 + 白字 MM:SS 水印；临时单帧文件自动清理。
+  - grid 一次解析 `select='gt(scene,0.32)',showinfo` 的场景切换点（输入前加 `-skip_frame nokey` 仅解码关键帧，
+    避免全片逐帧解码；检测失败静默 []，候选不足由均匀保底补齐），与 peaks、均匀保底一起喂
+    plan_frames；逐时间戳抽帧（单帧提取统一用输入前 `-ss` 快速定位），按从左到右、从上到下拼 3×3 网格
+    （单格 512×288，总图 1536×864，居中裁切适配，JPEG quality=88），每格左上角半透明黑底 + 白字 MM:SS 水印；
+    临时单帧文件自动清理。
   - zoom 在 [start,end] 窗口内均匀抽 1..min(3,max_frames) 张原分辨率单帧（不缩放，JPEG quality=90）。
   - audio 提取 16kHz 单声道 WAV（有 --audio 时以音频文件为输入，不要求 --video）。
   - 本脚本不访问网络、不读写凭据；纯规划/解析函数可 import 且无副作用。
@@ -418,9 +420,14 @@ def probe_media_duration(video, timeout=30):
 
 
 def detect_scene_times(video, duration=None, timeout=180):
-    """一次 ffmpeg 调用检测镜头切换点：select='gt(scene,0.32)',showinfo；失败静默返回 []。"""
+    """一次 ffmpeg 调用检测镜头切换点：select='gt(scene,0.32)',showinfo；失败静默返回 []。
+
+    输入前加 `-skip_frame nokey`：只解码关键帧计算场景分数，避免整片逐帧解码拖慢抽帧。
+    关键帧稀疏导致候选不足时，plan_frames 仍会用均匀保底补齐 target。
+    """
     cmd = [
-        FFMPEG, '-hide_banner', '-nostats', '-loglevel', 'info', '-i', str(video),
+        FFMPEG, '-hide_banner', '-nostats', '-loglevel', 'info',
+        '-skip_frame', 'nokey', '-i', str(video),
         '-an', '-sn', '-dn', '-vf', "select='gt(scene,0.32)',showinfo", '-f', 'null', '-',
     ]
     try:
