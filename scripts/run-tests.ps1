@@ -151,6 +151,10 @@ Write-Host "=== 5k. Node: web console & slim client tests ===" -ForegroundColor 
 & $node --test "$root\tests\test_web_console_and_slim_client.mjs" | Select-Object -Last 10
 if ($LASTEXITCODE -ne 0) { throw "test_web_console_and_slim_client.mjs failed" }
 
+Write-Host "=== 5l. Node: rotate model isolation 2026-12-19 tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_rotate_model_isolation_20261219.mjs" | Select-Object -Last 10
+if ($LASTEXITCODE -ne 0) { throw "test_rotate_model_isolation_20261219.mjs failed" }
+
 Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green
 
 $gitDir = Join-Path $root ".git"
