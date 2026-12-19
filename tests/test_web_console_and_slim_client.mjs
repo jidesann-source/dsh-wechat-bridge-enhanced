@@ -502,3 +502,120 @@ test('⑤ store.js 日志轮询与过滤状态回归：startLogPolling / setLogF
     consoleStore.dispose()
   }
 })
+
+test('⑥ 控制台信息架构/搜索/缩放/默认态修复守卫（20261219 布局重构规格）', () => {
+  const readConsole = (rel) => fs.readFileSync(path.join(ROOT, 'lib', 'assets', 'console', rel), 'utf8')
+  const appSrc = readConsole('app.js')
+  const storeSrc = readConsole('store.js')
+  const css = readConsole('console.css')
+  const html = readConsole('index.html')
+  const uiSrc = readConsole('ui.js')
+  const overviewSrc = readConsole('pages/overview.js')
+  const personasSrc = readConsole('pages/personas.js')
+  const capabilitiesSrc = readConsole('pages/capabilities.js')
+  const memorySrc = readConsole('pages/memory.js')
+  const opsSrc = readConsole('pages/ops.js')
+  const pagesAll = overviewSrc + personasSrc + capabilitiesSrc + memorySrc + opsSrc
+  const client = fs.readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
+
+  // ── 子标签状态与 setter ──
+  for (const marker of ['overviewSub', 'personasSub', 'capsSub', 'opsSub', 'setOverviewSub', 'setPersonasSub', 'setCapsSub', 'setOpsSub', 'setSubTab']) {
+    assert.ok(storeSrc.includes(marker), `store.js 缺少 ${marker}`)
+  }
+  for (const marker of [
+    "{ key: 'usage', label: '用量与体检' }",
+    "{ key: 'trigger', label: '触发与屏蔽' }",
+    "{ key: 'rhythm', label: '群聊节奏与安全' }",
+    "{ key: 'visual', label: '视觉与语音' }",
+    "{ key: 'bili', label: 'B 站集成' }",
+    "{ key: 'window', label: '窗口与环境' }",
+    "{ key: 'advanced', label: '高级与迁移' }",
+  ]) {
+    assert.ok(pagesAll.includes(marker), `子标签缺失：${marker}`)
+  }
+  assert.ok(uiSrc.includes('export function Subtabs') && uiSrc.includes('export function Fold'), 'ui.js 缺少 Subtabs/Fold')
+
+  // ── 全局搜索索引 + 跳转高亮 + dirtyBar + 单启停按钮 ──
+  assert.ok(appSrc.includes('const SETTING_INDEX = ['), 'app.js 缺少 SETTING_INDEX')
+  const indexEntries = appSrc.match(/\{[^\n]*label:[^\n]*tab: '(?:overview|personas|capabilities|memory|ops)'[^\n]*\}/g) || []
+  assert.ok(indexEntries.length >= 30, `SETTING_INDEX 条目应 >= 30，实际 ${indexEntries.length}`)
+  for (const marker of ['focusCard: entry.cardKey', "classList.add('card-highlight')", "key === 'k'", 'SETTING_INDEX.filter', '.slice(0, 8)']) {
+    assert.ok(appSrc.includes(marker), `app.js 缺少搜索契约 ${marker}`)
+  }
+  for (const marker of ['id="settingsSearch"', 'id="settingsSearchResults"', 'id="dirtyBar"', 'id="btnBridgeToggle"', 'id="sidebarCollapseBtn"']) {
+    assert.ok(html.includes(marker), `index.html 缺少 ${marker}`)
+  }
+  assert.equal(html.includes('id="btnStart"') || html.includes('id="btnStop"'), false, '顶栏应只有单个启停按钮')
+  assert.equal(html.includes('id="btnSave"') && html.includes('id="btnDiscard"') && html.includes('id="dirtyBar"'), true, '保存/放弃应归 dirtyBar')
+  assert.ok(appSrc.includes('new ResizeObserver') && appSrc.includes("setProperty('--topbar-h'"), '缺少 ResizeObserver 动态 --topbar-h')
+  assert.ok(appSrc.includes('SIDEBAR_KEY') && appSrc.includes('localStorage'), '缺少侧栏折叠记忆')
+
+  // ── 缩放与视觉防线 ──
+  for (const marker of [
+    'overflow-x: clip;',
+    'repeat(auto-fill, minmax(min(210px, 100%), 1fr))',
+    'height: clamp(280px, 50vh, 520px)',
+    'calc(100dvh - var(--topbar-h) - 82px)',
+    'grid-template-columns: minmax(240px, 280px) minmax(0, 1fr)',
+    'appearance: none;',
+    'width: 36px;',
+    '.subtabs',
+    '.dirty-bar',
+    '.card-highlight',
+    'var(--topbar-h)',
+    '[hidden] { display: none !important; }',
+    '.field-row > input:not([type="checkbox"]):not([type="number"])',
+    'overflow-wrap: anywhere',
+  ]) {
+    assert.ok(css.includes(marker), `console.css 缺少缩放/视觉防线：${marker}`)
+  }
+  const hardWidths = []
+  for (const [name, src] of Object.entries({ overviewSrc, personasSrc, capabilitiesSrc, memorySrc, opsSrc, uiSrc })) {
+    const re = /(?:width|minWidth):\s*'(\d+)px'/g
+    let hit
+    while ((hit = re.exec(src))) {
+      if (hit[1] !== '8') hardWidths.push(`${name}:${hit[0]}`)
+    }
+  }
+  assert.deepEqual(hardWidths, [], `残留写死的 px 宽度（应改 min(Npx, 100%)）：${hardWidths.join(', ')}`)
+
+  // ── 按钮减法 / 折叠归位 ──
+  assert.equal(overviewSrc.includes('配置单独绑定与权限'), false, 'overview 冗余跳转按钮应删除')
+  assert.equal(overviewSrc.includes('管理人物卡与大事件'), false, 'overview 冗余跳转按钮应删除')
+  assert.equal(overviewSrc.includes('查看实时日志与诊断'), false, 'overview 冗余跳转按钮应删除')
+  assert.equal(capabilitiesSrc.includes('打开表情包工作台'), false, '偷图卡右上角重复按钮应删除')
+  assert.ok(capabilitiesSrc.includes('浏览器窗口与队列维护'), 'capabilities 缺队列维护折叠区')
+  assert.ok(capabilitiesSrc.includes('通道与高级参数'), 'capabilities 缺通道与高级参数折叠区')
+  assert.ok(personasSrc.includes('展开详细配置'), 'personas 缺人设卡详细配置折叠')
+  assert.ok(personasSrc.includes('安全防线（高级）'), 'personas 缺安全防线高级折叠')
+  assert.equal(opsSrc.includes('群管与人设'), false, 'ops 旧页面名引用应清除')
+  assert.ok(opsSrc.includes('请在「总览 → 状态与路由」绑定你的微信或群聊即可在微信里直接对话。'))
+  assert.ok(opsSrc.includes('ops-connect') && opsSrc.includes('测：发到微信') && opsSrc.includes('测：灌一条进会话'))
+  assert.ok(memorySrc.includes('⚙ 策略设置') && memorySrc.includes('memoryPolicyOpen'))
+  assert.ok(opsSrc.includes("class: 'log-toolbar-row'"), 'ops 日志工具栏应为两行结构')
+
+  // ── 3 处开关默认态反向 Bug 已修复 ──
+  assert.ok(client.includes('checked: 配置.总开关 === true'), 'client_src 总开关默认态应为 === true')
+  assert.equal(client.includes('checked: 配置.总开关 !== false'), false, 'client_src 总开关不应再 !== false')
+  assert.ok(personasSrc.includes('checked: 配置.外人只能聊天 !== false'), '外人只能聊天默认态应为 !== false')
+  assert.equal(personasSrc.includes('checked: Boolean(配置.外人只能聊天)'), false)
+  assert.ok(memorySrc.includes('const 日记开 = 配置.日记 !== false'), '日记默认态应为 !== false')
+  assert.equal(memorySrc.includes('const 日记开 = Boolean(配置.日记)'), false)
+
+  // ── 8 处不准确 / 过时文案 ──
+  assert.equal(client.includes('小鲸鱼'), false, 'client.js 不应硬编码人设名')
+  assert.equal(capabilitiesSrc.includes('小鲸鱼'), false, 'capabilities 不应硬编码人设名')
+  assert.equal(personasSrc.includes('小鲸鱼'), false, 'personas 不应硬编码人设名')
+  assert.ok(capabilitiesSrc.includes('仅主动（对话中按需偷图）'))
+  assert.ok(capabilitiesSrc.includes('仅点击「启动专用 Chrome」时使用'))
+  assert.ok(capabilitiesSrc.includes('用于人物卡提炼、大事件总结与兜底识图；留空自动跟随 DSH 账号挑轻量模型'))
+  assert.ok(personasSrc.includes('在微信里直接说「以后别理某某」'))
+  assert.ok(personasSrc.includes('让 AI 设当前群定时提醒'))
+  assert.ok(personasSrc.includes('只有 AI 号与本机机器人互接'))
+  assert.ok(personasSrc.includes('冷处理 30 天无再犯自动解除'))
+  assert.ok(personasSrc.includes('仅对纯群聊的非主人轮收窄工具面，主人轮与私聊自动恢复完整工具集'))
+  assert.ok(personasSrc.includes('关掉 = 固定按上方「起攒 / 安静 / 封顶」三个基准秒数打包（不走点名快通道与热聊自适应）'))
+  assert.ok(personasSrc.includes('建议优先填 wxid_xxx（也支持昵称，但群内存在改名风险）'))
+  assert.ok(memorySrc.includes('默认 60 天，0 = 不按天数清'))
+  assert.ok(memorySrc.includes('本地时间 HH:MM（默认 23:50）'))
+})

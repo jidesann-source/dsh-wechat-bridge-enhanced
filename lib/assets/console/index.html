@@ -16,25 +16,38 @@
         <strong>微信桥控制台</strong>
         <small>Web Console</small>
       </div>
+      <button id="sidebarCollapseBtn" class="sidebar-collapse-btn" type="button" title="折叠侧栏" aria-label="折叠侧栏" aria-expanded="true">⟨</button>
     </div>
+    <div class="nav-search-wrap">
+      <div class="nav-search">
+        <span class="nav-search-icon" aria-hidden="true">🔍</span>
+        <input id="settingsSearch" class="input nav-search-input" type="search" placeholder="搜索设置… (Ctrl+K)" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="settingsSearchResults" aria-label="快速找设置">
+      </div>
+      <div id="settingsSearchResults" class="search-results hidden" role="listbox" aria-label="设置搜索结果"></div>
+    </div>
+    <button id="sidebarSearchMini" class="nav-item sidebar-search-mini" type="button" title="快速找设置 (Ctrl+K)" aria-label="快速找设置">
+      <span class="nav-icon">🔍</span>
+    </button>
     <nav id="nav" class="nav">
-      <a class="nav-item active" href="#overview" data-tab="overview">
+      <a class="nav-item active" href="#overview" data-tab="overview" title="总览与会话">
         <span class="nav-icon">◎</span><span class="nav-label">总览与会话</span>
       </a>
-      <a class="nav-item" href="#personas" data-tab="personas">
+      <a class="nav-item" href="#personas" data-tab="personas" title="人设与群管">
         <span class="nav-icon">◈</span><span class="nav-label">人设与群管</span>
       </a>
-      <a class="nav-item" href="#capabilities" data-tab="capabilities">
+      <a class="nav-item" href="#capabilities" data-tab="capabilities" title="能力与集成">
         <span class="nav-icon">✦</span><span class="nav-label">能力与集成</span>
       </a>
-      <a class="nav-item" href="#memory" data-tab="memory">
+      <a class="nav-item" href="#memory" data-tab="memory" title="记忆与档案">
         <span class="nav-icon">▤</span><span class="nav-label">记忆与档案</span>
       </a>
-      <a class="nav-item" href="#workbench" data-tab="workbench">
+      <a class="nav-item" href="#workbench" data-tab="workbench" title="表情包工作台">
         <span class="nav-icon">▦</span><span class="nav-label">表情包工作台</span>
+        <span id="navBadgePending" class="nav-badge hidden" title="待审池"></span>
       </a>
-      <a class="nav-item" href="#ops" data-tab="ops">
+      <a class="nav-item" href="#ops" data-tab="ops" title="运维与诊断">
         <span class="nav-icon">⌘</span><span class="nav-label">运维与诊断</span>
+        <span id="navDotHealth" class="nav-dot hidden" title="健康异常"></span>
       </a>
     </nav>
     <div class="sidebar-foot">
@@ -52,18 +65,12 @@
           <span id="statusDot" class="dot"></span>
           <span id="statusText">读取中…</span>
         </span>
-        <div class="quick-start-stop">
-          <button id="btnStart" class="btn sm" type="button">启动桥接</button>
-          <button id="btnStop" class="btn sm" type="button">停止桥接</button>
-        </div>
-        <span id="dirtyPill" class="dirty-pill hidden">● 有未保存改动</span>
+        <button id="btnBridgeToggle" class="btn sm bridge-toggle" type="button">启动</button>
         <span id="busyIndicator" class="busy-indicator hidden">处理中…</span>
       </div>
       <div class="topbar-right">
-        <button id="btnDiscard" class="btn sm" type="button" disabled>放弃</button>
-        <button id="btnSave" class="btn primary sm" type="button" disabled>保存设置</button>
-        <button id="btnTheme" class="btn sm" type="button" title="切换亮/暗主题">🌙 主题</button>
-        <button id="btnLogout" class="btn sm" type="button" title="退出当前控制台会话">退出登录</button>
+        <button id="btnTheme" class="btn icon-btn" type="button" title="切换亮/暗主题" aria-label="切换亮/暗主题">🌙</button>
+        <button id="btnLogout" class="btn icon-btn" type="button" title="退出当前控制台会话" aria-label="退出登录">⏻</button>
       </div>
     </header>
 
@@ -85,6 +92,13 @@
       </div>
       <iframe id="workbenchFrame" class="workbench-frame" title="表情包工作台" data-src="/dsh-wechat-bridge/memes-workbench?embed=1"></iframe>
     </section>
+
+    <div id="dirtyBar" class="dirty-bar hidden" role="status" aria-live="polite">
+      <span class="dirty-bar-mark" aria-hidden="true"></span>
+      <span class="dirty-bar-text">● 有未保存改动</span>
+      <button id="btnDiscard" class="btn sm" type="button">放弃改动</button>
+      <button id="btnSave" class="btn primary sm" type="button">保存设置 Ctrl+S</button>
+    </div>
   </div>
 </div>
 
