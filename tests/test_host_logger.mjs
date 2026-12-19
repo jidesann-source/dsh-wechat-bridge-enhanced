@@ -107,7 +107,7 @@ test('rt.记账 向后兼容、自动级别推断与旧宿主日志迁移提示'
   assert.equal(警告.level, 'WARN')
   assert.equal(错误.level, 'ERROR')
   assert.ok(rt.最近错误.some((x) => x.msg.includes('彻底失败')))
-  assert.ok(entries.some((x) => x.event === 'log.migrate' && x.msg.includes('收敛至 logs/')))
+  assert.ok(entries.some((x) => x.event === 'log.migrate' && x.msg.includes('仍留在根目录')))
   assert.ok(rt.日志.every((line) => UNIFIED_LOG_RE.test(line)))
   fs.rmSync(oldFile, { force: true })
 })

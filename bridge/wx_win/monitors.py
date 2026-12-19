@@ -616,11 +616,13 @@ def ensure_window_visible_on_desktop(hwnd, monitors=None, log=None):
 
 
 def park_window_to_monitor(hwnd, monitor=None, *, cfg=None, slot_index=0,
-                           is_main=False, fg_hwnd=None, log=None):
+                           is_main=False, fg_hwnd=None, log=None, verbose=False):
     """把窗口无激活泊到指定非主屏；没有副屏时退化为原地沉底。"""
     log = log or _noop
     cfg = cfg if isinstance(cfg, dict) else {}
     if not cfg.get("副屏常驻", True):
+        if verbose:
+            log("🪟 跳过泊车：配置「副屏常驻」已关闭（hwnd=%s）" % (hwnd,))
         return False
     try:
         handle = int(hwnd or 0)
@@ -631,17 +633,24 @@ def park_window_to_monitor(hwnd, monitor=None, *, cfg=None, slot_index=0,
     if fg_hwnd is not None:
         try:
             if int(fg_hwnd or 0) == handle:
+                if verbose:
+                    log("🪟 跳过泊车：hwnd=%s 当前为前台窗口" % (handle,))
                 return False
         except Exception:
             pass
     if monitor is None:
         monitor = pick_parking_monitor(list_active_monitors())
     if not isinstance(monitor, dict):
+        if verbose:
+            log("🪟 未找到非主泊车屏，原地沉底（hwnd=%s）" % (handle,))
         sink_window(handle, log)
         return False
     work = _rect_ints(monitor.get("work_rect")) \
         or _rect_ints(monitor.get("monitor_rect"))
     if not work:
+        if verbose:
+            log("🪟 泊车屏 work_rect 无效，原地沉底（hwnd=%s，dev=%s）" % (
+                handle, monitor.get("device_name") or "?"))
         sink_window(handle, log)
         return False
     try:
@@ -657,9 +666,14 @@ def park_window_to_monitor(hwnd, monitor=None, *, cfg=None, slot_index=0,
             or _rect_height(current) > _POPOUT_MAX_HEIGHT
         )
         if current and _rect_fully_within(current, work, tolerance=2) and not oversized_popout:
+            if verbose:
+                log("🪟 跳过移动：hwnd=%s 已在目标屏 %s（current=%s，work=%s）" % (
+                    handle, monitor.get("device_name") or "?", current, work))
             sink_window(handle, log)
             return True
         if not should_park_window(handle, fg_hwnd):
+            if verbose:
+                log("🪟 跳过泊车：should_park_window=False（hwnd=%s，fg=%s）" % (handle, fg_hwnd))
             return False
         sized_rect = current
         if not is_main and current:
@@ -676,8 +690,10 @@ def park_window_to_monitor(hwnd, monitor=None, *, cfg=None, slot_index=0,
             handle, win32con.HWND_BOTTOM, x, y, width, height,
             win32con.SWP_NOACTIVATE)
         _update_normal_position(handle, x, y, width, height, log)
-        log("🪟 虚拟屏优先泊车：hwnd=%s → (%d,%d %dx%d)%s" % (
-            handle, x, y, width, height,
+        dev_name = str(monitor.get("device_name") or "?")
+        virt_tag = "虚拟屏" if is_virtual_display_monitor(monitor) else "物理副屏"
+        log("🪟 虚拟屏优先泊车：hwnd=%s → %s (%d,%d %dx%d) [%s]%s" % (
+            handle, dev_name, x, y, width, height, virt_tag,
             "（主窗）" if is_main else "（独立子窗 #%d）" % int(slot_index or 0)))
         return True
     except Exception as exc:
@@ -685,7 +701,7 @@ def park_window_to_monitor(hwnd, monitor=None, *, cfg=None, slot_index=0,
         return False
 
 
-def park_popout_windows(cfg=None, log=None, exclude_hwnd=None):
+def park_popout_windows(cfg=None, log=None, exclude_hwnd=None, verbose=False):
     """把滞留在物理屏的独立聊天子窗无焦点归位到泊车屏；无副屏时防掉出桌面。"""
     from . import popout as _p
     enum_popout_windows = _p.enum_popout_windows
@@ -706,7 +722,8 @@ def park_popout_windows(cfg=None, log=None, exclude_hwnd=None):
         fg = int(user32.GetForegroundWindow() or 0)
         slot = 0
         parked = 0
-        for window in enum_popout_windows(log):
+        windows = enum_popout_windows(log) or []
+        for window in windows:
             if not isinstance(window, dict):
                 continue
             try:
@@ -718,7 +735,7 @@ def park_popout_windows(cfg=None, log=None, exclude_hwnd=None):
             if park_mon is not None:
                 if park_window_to_monitor(
                         handle, park_mon, cfg=cfg, slot_index=slot,
-                        is_main=False, fg_hwnd=fg, log=log):
+                        is_main=False, fg_hwnd=fg, log=log, verbose=verbose):
                     parked += 1
                     slot += 1
                 continue
@@ -732,6 +749,11 @@ def park_popout_windows(cfg=None, log=None, exclude_hwnd=None):
                     if use_parking:
                         sink_window(handle, log)
                     parked += 1
+        if verbose or (windows and parked == 0):
+            mon_name = str((park_mon or {}).get("device_name") or "None")
+            is_virt = is_virtual_display_monitor(park_mon) if park_mon is not None else False
+            log("🪟 泊车汇总：目标屏=%s（虚拟=%s）｜work=%s｜枚举子窗=%d｜处理=%d｜fg=%s｜副屏常驻=%s" % (
+                mon_name, is_virt, (park_mon or {}).get("work_rect"), len(windows), parked, fg, use_parking))
         return parked
     except Exception:
         return 0

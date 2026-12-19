@@ -1589,6 +1589,184 @@ def test_park_popout_windows_single_monitor_recovers_offscreen():
     assert sunk == [101]
 
 
+def test_park_window_verbose_skip_branches_and_default_silent():
+    import types
+    from unittest import mock
+
+    virtual = _mon(r"\\.\DISPLAY20", "Virtual Display Driver",
+                   "Generic PnP Monitor", r"MONITOR\MTT1337",
+                   monitor_rect=(100, 100, 500, 400),
+                   work_rect=(100, 100, 500, 400))
+    virtual["dpi"] = 96
+    logs = []
+
+    # 默认 verbose=False：关闭/前台跳过均不打日志
+    assert wx_window.park_window_to_monitor(
+        11, virtual, cfg={"副屏常驻": False}, log=logs.append) is False
+    assert wx_window.park_window_to_monitor(
+        11, virtual, fg_hwnd=11, log=logs.append) is False
+    assert logs == []
+
+    assert wx_window.park_window_to_monitor(
+        11, virtual, cfg={"副屏常驻": False}, log=logs.append, verbose=True) is False
+    assert any("配置「副屏常驻」已关闭" in s and "hwnd=11" in s for s in logs)
+
+    logs.clear()
+    assert wx_window.park_window_to_monitor(
+        11, virtual, fg_hwnd=11, log=logs.append, verbose=True) is False
+    assert any("当前为前台窗口" in s and "hwnd=11" in s for s in logs)
+
+    # 未找到非主泊车屏 / work_rect 无效：verbose=True 才记录并原地沉底
+    sunk = []
+    logs.clear()
+    with mock.patch.object(wx_window, "list_active_monitors", lambda: []), \
+            mock.patch.object(wx_window, "sink_window",
+                              lambda h, *_a: sunk.append(h) or True):
+        assert wx_window.park_window_to_monitor(
+            12, None, log=logs.append, verbose=True) is False
+        assert any("未找到非主泊车屏" in s and "hwnd=12" in s for s in logs)
+        logs.clear()
+        assert wx_window.park_window_to_monitor(
+            12, None, log=logs.append) is False
+        assert logs == []
+        assert sunk == [12, 12]
+
+        bad = {"device_name": "DISPLAY_BAD", "work_rect": (0, 0, 0, 0),
+               "monitor_rect": None}
+        assert wx_window.park_window_to_monitor(
+            13, bad, log=logs.append, verbose=True) is False
+        assert any("work_rect 无效" in s and "DISPLAY_BAD" in s for s in logs)
+    assert sunk == [12, 12, 13]
+
+    # 有效屏下的三个分支：已在目标屏 / should_park_window=False / 成功泊车
+    class FakeWin32Gui:
+        rect = (120, 120, 300, 280)
+        setpos_calls = []
+
+        @staticmethod
+        def IsWindow(_h):
+            return True
+
+        @staticmethod
+        def IsIconic(_h):
+            return False
+
+        @staticmethod
+        def IsWindowVisible(_h):
+            return True
+
+        @staticmethod
+        def GetWindowRect(_h):
+            return FakeWin32Gui.rect
+
+        @staticmethod
+        def SetWindowPos(h, z, x, y, w, height, flags):
+            FakeWin32Gui.setpos_calls.append((h, z, x, y, w, height, flags))
+
+    fake_win32con = types.SimpleNamespace(
+        HWND_BOTTOM=1, SWP_NOACTIVATE=0x0010, SWP_NOZORDER=0x0004)
+    sunk2 = []
+    logs.clear()
+    with mock.patch.dict(sys.modules, {
+            "win32gui": FakeWin32Gui, "win32con": fake_win32con}), \
+            mock.patch.object(wx_window, "sink_window",
+                              lambda h, *_a: sunk2.append(h) or True), \
+            mock.patch.object(wx_window, "_update_normal_position",
+                              lambda *_a: True):
+        # 已在目标屏工作区内
+        assert wx_window.park_window_to_monitor(
+            21, virtual, is_main=True, log=logs.append, verbose=True) is True
+        assert sunk2 == [21]
+        assert any("跳过移动" in s and "DISPLAY20" in s and
+                   "current=" in s and "work=" in s for s in logs)
+        logs.clear()
+        assert wx_window.park_window_to_monitor(
+            21, virtual, is_main=True, log=logs.append) is True
+        assert logs == []
+        assert sunk2 == [21, 21]
+
+        # 已在工作区外（避免 oversized 归一化）→ should_park_window 拒绝
+        FakeWin32Gui.rect = (600, 100, 800, 300)
+        with mock.patch.object(wx_window, "should_park_window",
+                               lambda *_a, **_k: False):
+            assert wx_window.park_window_to_monitor(
+                22, virtual, is_main=True, log=logs.append, verbose=True) is False
+        assert any("should_park_window=False" in s and "hwnd=22" in s for s in logs)
+        assert FakeWin32Gui.setpos_calls == []
+
+        # 成功泊车：保留既有前缀并附带目标屏与虚拟屏标记
+        logs.clear()
+        assert wx_window.park_window_to_monitor(
+            23, virtual, is_main=True, log=logs.append, verbose=True) is True
+        assert len(FakeWin32Gui.setpos_calls) == 1
+        assert any("🪟 虚拟屏优先泊车：" in s and "DISPLAY20" in s and
+                   "[虚拟屏]" in s and "（主窗）" in s for s in logs)
+
+
+def test_park_popout_windows_verbose_summary_and_passthrough():
+    import types
+    from unittest import mock
+
+    primary = _mon(r"\\.\DISPLAY1", "Intel UHD Graphics", is_primary=True)
+    virtual = _mon(r"\\.\DISPLAY20", "Virtual Display Driver",
+                   "Generic PnP Monitor", r"MONITOR\MTT1337",
+                   monitor_rect=(1000, 100, 2000, 900),
+                   work_rect=(1000, 100, 2000, 900))
+    fake_user32 = types.SimpleNamespace(GetForegroundWindow=lambda: 999)
+    logs = []
+    captured = []
+    windows = [{"hwnd": 101}]
+
+    def _fake_park(*args, **kwargs):
+        captured.append((args, kwargs))
+        return kwargs.get("verbose") is True
+
+    with mock.patch.dict(sys.modules, {
+            "win32gui": types.SimpleNamespace(
+                GetWindowRect=lambda _h: (1080, 180, 1400, 600))}), \
+            mock.patch.object(wx_window, "list_active_monitors", lambda: [primary, virtual]), \
+            mock.patch.object(wx_window, "_priv_user32", lambda: fake_user32), \
+            mock.patch.object(sys.modules["wx_win.monitors"],
+                              "_ensure_monitor_user32_protos", lambda _u: None), \
+            mock.patch.object(wx_window, "enum_popout_windows", lambda *_a: windows), \
+            mock.patch.object(wx_window, "park_window_to_monitor", _fake_park):
+        # verbose=False 且确实处理到窗口：不打印汇总，透传 verbose=False
+        assert wx_window.park_popout_windows(
+            {"副屏常驻": True}, log=logs.append) == 0
+        assert len(captured) == 1
+        assert captured[0][1].get("verbose") is False
+        # 有枚举结果但处理=0：即使 verbose=False 也自动打印汇总
+        assert len(logs) == 1 and "🪟 泊车汇总：" in logs[0]
+        assert "DISPLAY20" in logs[0] and "虚拟=True" in logs[0]
+        assert "枚举子窗=1" in logs[0] and "处理=0" in logs[0]
+        assert "fg=999" in logs[0] and "副屏常驻=True" in logs[0]
+
+        # verbose=True：透传 verbose=True 并打印汇总（处理=1）
+        logs.clear()
+        captured.clear()
+        assert wx_window.park_popout_windows(
+            {"副屏常驻": True}, log=logs.append, verbose=True) == 1
+        assert captured[0][1].get("verbose") is True
+        assert len(logs) == 1 and "🪟 泊车汇总：" in logs[0]
+        assert "枚举子窗=1" in logs[0] and "处理=1" in logs[0]
+
+        # verbose=True 且枚举为 0 也打印；verbose=False 且枚举为 0 则保持静默
+        windows = []
+        logs.clear()
+        assert wx_window.park_popout_windows(
+            {"副屏常驻": True}, log=logs.append) == 0
+        assert logs == []
+        assert wx_window.park_popout_windows(
+            {"副屏常驻": True}, log=logs.append, verbose=True) == 0
+        assert len(logs) == 1 and "枚举子窗=0" in logs[0] and "处理=0" in logs[0]
+
+
+def test_repark_popouts_instruction_enables_verbose_and_reports_count():
+    src = open(os.path.join(BRIDGE, "wx_db_reader.py"), "r", encoding="utf-8").read()
+    assert "park_popout_windows(CFG, log, verbose=True)" in src
+    assert "重新泊车所有独立子窗到副屏（处理 %d 个）" in src
+
+
 def test_sanitize_normal_position_fixes_offscreen_and_virtual():
     from unittest import mock
 

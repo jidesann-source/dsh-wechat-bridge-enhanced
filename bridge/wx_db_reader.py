@@ -2112,8 +2112,8 @@ def install_db_reader(ctx):
                                      errType=type(_le).__name__, err=str(_le)[:160])
                     elif _act == "repark_popouts":
                         try:
-                            park_popout_windows(CFG, log)
-                            log("已执行宿主指令：重新泊车所有独立子窗到副屏")
+                            _parked = park_popout_windows(CFG, log, verbose=True)
+                            log("已执行宿主指令：重新泊车所有独立子窗到副屏（处理 %d 个）" % int(_parked or 0))
                         except Exception as _pe:
                             log("执行重新泊车副屏指令失败：", repr(_pe))
                     elif _act == "ensure_popouts":
