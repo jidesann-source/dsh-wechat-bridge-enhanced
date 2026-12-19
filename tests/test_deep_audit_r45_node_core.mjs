@@ -297,3 +297,32 @@ test('R5-04/R5-05/R5-06/R5-07/R5-18/R5-20：人物卡与出站暗记守卫', () 
   assert.match(src, /isMaster: !外人轮\.has\(sessionKey\) && \(!现人 \|\| 是主人\(现人\.id, 现人\.name\)\)/)
   assert.match(wxSay, /isMaster: !外人轮\.has\(键\) && \(!现人 \|\| 是主人\(现人\.id, 现人\.name\)\)/)
 })
+
+test('群聊绑定会话自动关闭 agentTeams 守卫：幂等且兼容缺失服务', () => {
+  const src = read('lib/host/session_lifecycle.js')
+  assert.match(src, /const 关闭群聊团队模式 = \(agent, 键\) =>/)
+  assert.match(src, /if \(teams\.isEnabled\(agent\) !== true\) return/)
+  assert.match(src, /teams\.setEnabled\(agent, false\)/)
+  assert.match(src, /if \(是纯群\) 关闭群聊团队模式\(agent, 键\)/)
+  const fnStart = src.indexOf('const 关闭群聊团队模式 =')
+  const fnEnd = src.indexOf('/** 对纯群聊绑定的非主人轮收窄工具面', fnStart)
+  const fnCode = src.slice(fnStart, fnEnd) + '\nreturn 关闭群聊团队模式'
+  const logs = []
+  let enabled = true
+  let calls = 0
+  const teams = {
+    isEnabled: () => enabled,
+    setEnabled: async (_agent, next) => { calls += 1; enabled = next },
+  }
+  const make = (ctxObj) => new Function('ctx', '记账', fnCode)(ctxObj, (m) => logs.push(m))
+  const closeFn = make({ agentTeams: teams })
+  closeFn({ ctx: {} }, 'session-g1')
+  assert.equal(calls, 1)
+  assert.equal(enabled, false)
+  // 再次调用应幂等跳过，不重复触发 setEnabled
+  closeFn({ ctx: {} }, 'session-g1')
+  assert.equal(calls, 1)
+  // 无 agentTeams 服务或抛错时不外泄异常
+  const noService = make({})
+  assert.doesNotThrow(() => noService({}, 'session-g2'))
+})
