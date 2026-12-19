@@ -155,6 +155,10 @@ Write-Host "=== 5l. Node: rotate model isolation 2026-12-19 tests ===" -Foregrou
 & $node --test "$root\tests\test_rotate_model_isolation_20261219.mjs" | Select-Object -Last 10
 if ($LASTEXITCODE -ne 0) { throw "test_rotate_model_isolation_20261219.mjs failed" }
 
+Write-Host "=== 5m. Node: bili native 2026-12-20 tests ===" -ForegroundColor Cyan
+& $node --test "$root\tests\test_bili_native_20261220.mjs" | Select-Object -Last 12
+if ($LASTEXITCODE -ne 0) { throw "test_bili_native_20261220.mjs failed" }
+
 Write-Host "=== ALL TESTS PASSED ===" -ForegroundColor Green
 
 $gitDir = Join-Path $root ".git"
