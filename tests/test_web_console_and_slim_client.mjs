@@ -486,6 +486,18 @@ test('⑤ store.js 日志轮询与过滤状态回归：startLogPolling / setLogF
     assert.equal(consoleStore.getState().logFilter.q, 'bridge')
     assert.equal(consoleStore.getState().logFilter.mod, 'wx')
     assert.equal(consoleStore.getState().logFilter.scope, 'file')
+    // 诊断包时间范围：默认最近 30 分钟，可切到 15/60/180 或 0（全部），非法值回落 30。
+    assert.equal(consoleStore.getState().diagnosticMinutes, 30)
+    assert.equal(consoleStore.diagnosticRangeLabel(30), '最近 30 分钟')
+    assert.equal(consoleStore.diagnosticRangeLabel(60), '最近 1 小时')
+    assert.equal(consoleStore.diagnosticRangeLabel(180), '最近 3 小时')
+    assert.equal(consoleStore.diagnosticRangeLabel(0), '全部')
+    assert.equal(consoleStore.setDiagnosticMinutes('60'), 60)
+    assert.equal(consoleStore.getState().diagnosticMinutes, 60)
+    assert.equal(consoleStore.setDiagnosticMinutes('0'), 0)
+    assert.equal(consoleStore.getState().diagnosticMinutes, 0)
+    assert.equal(consoleStore.setDiagnosticMinutes('abc'), 30)
+    assert.equal(consoleStore.getState().diagnosticMinutes, 30)
   } finally {
     consoleStore.dispose()
   }
