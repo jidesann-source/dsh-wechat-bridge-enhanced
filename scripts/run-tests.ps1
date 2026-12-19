@@ -99,6 +99,10 @@ if ($LASTEXITCODE -ne 0) { throw "test_deep_audit_r45_py_doc_batch.py failed" }
 & $Python "$root\tests\test_deep_audit_r45_py_win.py" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { throw "test_deep_audit_r45_py_win.py failed" }
 
+Write-Host "=== 3h. Python: park & typing guard 2026-12-19 regression tests ===" -ForegroundColor Cyan
+& $Python "$root\tests\test_park_typing_guard_20261219.py" | Select-Object -Last 12
+if ($LASTEXITCODE -ne 0) { throw "test_park_typing_guard_20261219.py failed" }
+
 Write-Host "=== 4. Node: test_host_logic.mjs ===" -ForegroundColor Cyan
 & $node --test "$root\tests\test_host_logic.mjs" | Select-Object -Last 8
 if ($LASTEXITCODE -ne 0) { throw "test_host_logic.mjs failed" }

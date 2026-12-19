@@ -1662,6 +1662,8 @@ def test_park_window_verbose_skip_branches_and_default_silent():
         @staticmethod
         def SetWindowPos(h, z, x, y, w, height, flags):
             FakeWin32Gui.setpos_calls.append((h, z, x, y, w, height, flags))
+            # 真实 Win32 移动后 GetWindowRect 会反映新位置；新逻辑会回读校验。
+            FakeWin32Gui.rect = (x, y, x + w, y + height)
 
     fake_win32con = types.SimpleNamespace(
         HWND_BOTTOM=1, SWP_NOACTIVATE=0x0010, SWP_NOZORDER=0x0004)

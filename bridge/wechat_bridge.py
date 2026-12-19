@@ -17,6 +17,12 @@ import traceback
 
 # 嵌入式 python312._pth 不会自动把脚本目录加入 sys.path。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# DPI 感知必须在本进程首次创建窗口 / 读取 UIA 坐标前声明，放最前面；失败不阻塞启动。
+try:
+    from wx_win.monitors import enable_per_monitor_dpi_awareness as _enable_dpi
+    _enable_dpi()
+except Exception:
+    pass
 from wx_batch import (plan_packages, batch_text, hint_for, detect_account_mention,
                      strip_silence, image_paths_for,
                      clean_text, translate_at_names, parse_room_ext, build_name_map,
@@ -62,6 +68,7 @@ from wx_window import (
     sanitize_normal_position, send_via_popout_window, set_clipboard_text,
     should_defer_fastpath, should_skip_tray_main_prewarm, snapshot_window, strong_foreground, wait_for_user_idle,
     wait_for_user_idle_strict, watch_minimized, wechat_is_foreground,
+    start_keyboard_activity_monitor, stop_keyboard_activity_monitor,
     wechat_pids, window_belongs_to_wechat,
 )
 # 收图后做一次轻量「是否纯白/全透明」体检：微信 4.x 的 wxgf（HEVC）转 JPEG 时
@@ -366,6 +373,8 @@ def main():
     ctx.publish({"listener": listener})
     log("监听已启动（0.4 秒一轮）")
 
+    # 键盘专属空闲监测必须先于 outbox 就绪：只读 WH_KEYBOARD_LL，忽略鼠标与注入键。
+    start_keyboard_activity_monitor(log)
     threading.Thread(target=wd._预热图片密钥, daemon=True).start()
     threading.Thread(target=wo.outbox_loop, daemon=True).start()
     threading.Thread(target=wi._批线程, daemon=True).start()
@@ -460,6 +469,10 @@ def main():
             pass
         try:
             wd.flush_cursor(True)
+        except Exception:
+            pass
+        try:
+            stop_keyboard_activity_monitor()
         except Exception:
             pass
     return 0

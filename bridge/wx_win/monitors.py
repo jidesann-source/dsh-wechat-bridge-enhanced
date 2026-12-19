@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import sys
 import threading
+import time
 import ctypes
 import ctypes.wintypes as wt
 
@@ -61,6 +63,8 @@ class _MONITOR_POINT(ctypes.Structure):
 
 _MONITORS_PROTO_LOCK = threading.Lock()
 _MONITORS_PROTO_STATE = {"user32": None, "callback_type": None}
+_DPI_AWARENESS_LOCK = threading.Lock()
+_DPI_AWARENESS_STATE = {"done": False, "ok": False}
 
 
 def _set_win32_proto(owner, name, argtypes=None, restype=None):
@@ -129,6 +133,48 @@ def _ensure_monitor_user32_protos(user32):
         _MONITORS_PROTO_STATE["user32"] = user32
         _MONITORS_PROTO_STATE["callback_type"] = callback_type
         return callback_type
+
+
+def enable_per_monitor_dpi_awareness():
+    """尽早声明 Per-Monitor V2 DPI 感知，避免跨 DPI 屏移动子窗时坐标被虚拟化换算。
+
+    必须在导入任何会创建窗口或枚举 UIA 控件的模块之前调用；进程只能设置一次
+    DPI 感知，后续重复调用直接返回首次结果。非 Windows / 系统不支持时静默降级。
+    """
+    with _DPI_AWARENESS_LOCK:
+        if _DPI_AWARENESS_STATE.get("done"):
+            return bool(_DPI_AWARENESS_STATE.get("ok"))
+        ok = False
+        if sys.platform == "win32":
+            try:
+                import ctypes as _ct
+                user32 = _ct.WinDLL("user32", use_last_error=True)
+                # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+                fn = getattr(user32, "SetProcessDpiAwarenessContext", None)
+                if fn is not None:
+                    fn.argtypes = [_ct.c_void_p]
+                    fn.restype = wt.BOOL
+                    if fn(_ct.c_void_p(-4)):
+                        ok = True
+            except Exception:
+                ok = False
+            if not ok:
+                try:
+                    import ctypes as _ct
+                    shcore = _ct.WinDLL("shcore", use_last_error=True)
+                    # PROCESS_PER_MONITOR_DPI_AWARE = 2
+                    fn2 = getattr(shcore, "SetProcessDpiAwareness", None)
+                    if fn2 is not None:
+                        fn2.argtypes = [_ct.c_int]
+                        fn2.restype = _ct.c_long
+                        hr = int(fn2(2))
+                        # S_OK 或 E_ACCESSDENIED（进程早已声明过 DPI 感知）
+                        ok = hr in (0, -2147024891)
+                except Exception:
+                    ok = False
+        _DPI_AWARENESS_STATE["done"] = True
+        _DPI_AWARENESS_STATE["ok"] = bool(ok)
+        return bool(ok)
 
 
 def list_active_monitors():
@@ -689,7 +735,25 @@ def park_window_to_monitor(hwnd, monitor=None, *, cfg=None, slot_index=0,
         win32gui.SetWindowPos(
             handle, win32con.HWND_BOTTOM, x, y, width, height,
             win32con.SWP_NOACTIVATE)
-        _update_normal_position(handle, x, y, width, height, log)
+        after = _rect_ints(win32gui.GetWindowRect(handle))
+        if not _rect_fully_within(after, work, tolerance=8):
+            # 跨 DPI 移动后 Qt 会在 WM_DPICHANGED 里重算几何；等它处理完再按同一目标补发一次。
+            time.sleep(0.05)
+            win32gui.SetWindowPos(
+                handle, win32con.HWND_BOTTOM, x, y, width, height,
+                win32con.SWP_NOACTIVATE)
+            after2 = _rect_ints(win32gui.GetWindowRect(handle))
+            if not _rect_fully_within(after2, work, tolerance=8):
+                log("⚠ 虚拟屏泊车后窗口被拉回/偏离：hwnd=%s → %s 目标=(%d,%d %dx%d) 实际=%s（移前=%s）" % (
+                    handle, str(monitor.get("device_name") or "?"), x, y, width, height,
+                    after2, current))
+                return False
+            log("🪟 虚拟屏泊车首次回读偏离，跨 DPI 二次落位成功：hwnd=%s 实际=%s" % (
+                handle, after2))
+        # 可见的 SW_SHOWNORMAL 独立子窗只走 SetWindowPos。SetWindowPlacement 会按
+        # 系统工作区 / DPI 规则重新校验 rcNormalPosition，把窗口直接 clamp 回主屏。
+        if is_main or win32gui.IsIconic(handle):
+            _update_normal_position(handle, x, y, width, height, log)
         dev_name = str(monitor.get("device_name") or "?")
         virt_tag = "虚拟屏" if is_virtual_display_monitor(monitor) else "物理副屏"
         log("🪟 虚拟屏优先泊车：hwnd=%s → %s (%d,%d %dx%d) [%s]%s" % (

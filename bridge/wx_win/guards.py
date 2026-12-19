@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 import types
@@ -877,6 +878,303 @@ def install_cursor_guard_click(u, log=None):
     except Exception as exc:
         log("无鼠标点击没挂上（不影响发送）：", repr(exc))
         return False
+
+
+# ---------------------------------------------------------------------------
+# 键盘专属活动时间戳：只读 WH_KEYBOARD_LL，不拦键、不读键值、不监听鼠标
+# ---------------------------------------------------------------------------
+
+_WH_KEYBOARD_LL = 13
+_WM_KEYDOWN = 0x0100
+_WM_SYSKEYDOWN = 0x0104
+_WM_QUIT = 0x0012
+_LLKHF_INJECTED = 0x00000010
+_KB_HOOK_READY_TIMEOUT = 1.5
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wt.DWORD),
+        ("scanCode", wt.DWORD),
+        ("flags", wt.DWORD),
+        ("time", wt.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+_KB_HOOK_LOCK = threading.Lock()
+_KB_HOOK_START_LOCK = threading.Lock()
+_KB_HOOK_STATE = {
+    "started": False,
+    "ready": False,
+    "last_ts": None,  # time.monotonic()，None 表示启动以来尚未收到真实物理按键
+    "thread": None,
+    "thread_id": 0,
+    "hook": None,
+    "callback": None,
+}
+
+
+def _kb_hook_record(nCode, wParam, flags, now=None):
+    """记录真实物理按键的 DOWN；注入键、UP、鼠标和其它消息一概不刷新。"""
+    try:
+        if int(nCode) < 0 or int(wParam) not in (_WM_KEYDOWN, _WM_SYSKEYDOWN):
+            return False
+        if int(flags) & _LLKHF_INJECTED:
+            return False
+        ts = float(now) if now is not None else time.monotonic()
+    except Exception:
+        return False
+    with _KB_HOOK_LOCK:
+        if not _KB_HOOK_STATE.get("ready"):
+            return False
+        _KB_HOOK_STATE["last_ts"] = ts
+    return True
+
+
+def get_keyboard_idle_ms(fallback_idle_fn=None):
+    """键盘专属空闲毫秒：只拦打字，晃动鼠标不会重置。
+
+    钩子未就绪（非 Windows / 安装失败）时回退原键鼠 idle；钩子已就绪但
+    启动以来还没收到真实物理键，视为键盘空闲，避免启动首条消息被鼠标挡住。
+    """
+    fallback = fallback_idle_fn or get_idle_ms
+    try:
+        with _KB_HOOK_LOCK:
+            ready = bool(_KB_HOOK_STATE.get("ready"))
+            last_ts = _KB_HOOK_STATE.get("last_ts")
+        if not ready:
+            return int(fallback())
+        if last_ts is None:
+            return 10 ** 9
+        return int(max(0.0, (time.monotonic() - float(last_ts)) * 1000.0))
+    except Exception:
+        try:
+            return int(fallback())
+        except Exception:
+            return 10 ** 9
+
+
+def start_keyboard_activity_monitor(log=None):
+    """幂等启动只读 WH_KEYBOARD_LL 键盘活动监测。
+
+    仅在 Windows 生效；安装失败 / 非 Windows 静默降级返回 False，不阻塞桥接启动。
+    回调只读取 flags 并更新时间戳，永不拦截按键，也从不监听鼠标事件。
+    """
+    log = log or _noop
+    if sys.platform != "win32":
+        return False
+    with _KB_HOOK_START_LOCK:
+        with _KB_HOOK_LOCK:
+            old_thread = _KB_HOOK_STATE.get("thread")
+            if (_KB_HOOK_STATE.get("ready") and old_thread is not None
+                    and old_thread.is_alive()):
+                return True
+            _KB_HOOK_STATE.update({
+                "started": False, "ready": False, "last_ts": None,
+                "thread": None, "thread_id": 0, "hook": None, "callback": None,
+            })
+        ready_evt = threading.Event()
+        try:
+            user32 = _priv_user32()
+            kernel32 = _priv_kernel32()
+            _ensure_guards_user32_protos(user32)
+            _ensure_guards_kernel32_protos(kernel32)
+            hook_proc_type = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+            hook_ref = [None]
+
+            def _kb_hook_proc(nCode, wParam, lParam):
+                try:
+                    if int(nCode) >= 0 and lParam:
+                        kb = ctypes.cast(
+                            lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                        _kb_hook_record(nCode, wParam, kb.flags)
+                except Exception:
+                    pass
+                try:
+                    return user32.CallNextHookEx(
+                        hook_ref[0], nCode, wParam, lParam)
+                except Exception:
+                    return 0
+
+            callback = hook_proc_type(_kb_hook_proc)
+            _set_win32_proto(
+                user32, "SetWindowsHookExW",
+                [ctypes.c_int, hook_proc_type, wt.HMODULE, wt.DWORD],
+                getattr(wt, "HHOOK", ctypes.c_void_p),
+            )
+            _set_win32_proto(
+                user32, "CallNextHookEx",
+                [getattr(wt, "HHOOK", ctypes.c_void_p), ctypes.c_int,
+                 wt.WPARAM, wt.LPARAM],
+                ctypes.c_ssize_t,
+            )
+            _set_win32_proto(
+                user32, "UnhookWindowsHookEx",
+                [getattr(wt, "HHOOK", ctypes.c_void_p)], wt.BOOL,
+            )
+            _set_win32_proto(
+                user32, "GetMessageW",
+                [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT],
+                ctypes.c_int,
+            )
+            _set_win32_proto(
+                user32, "PeekMessageW",
+                [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT],
+                wt.BOOL,
+            )
+            _set_win32_proto(
+                user32, "TranslateMessage", [ctypes.POINTER(wt.MSG)], wt.BOOL)
+            _set_win32_proto(
+                user32, "DispatchMessageW",
+                [ctypes.POINTER(wt.MSG)], ctypes.c_ssize_t,
+            )
+            _set_win32_proto(
+                user32, "PostThreadMessageW",
+                [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM], wt.BOOL,
+            )
+            _set_win32_proto(kernel32, "GetCurrentThreadId", [], wt.DWORD)
+            _set_win32_proto(
+                kernel32, "GetModuleHandleW", [wt.LPCWSTR], wt.HMODULE)
+            try:
+                hmod = kernel32.GetModuleHandleW(None)
+            except Exception:
+                hmod = None
+
+            def _kb_thread():
+                hook = None
+                msg = wt.MSG()
+                try:
+                    tid = int(kernel32.GetCurrentThreadId())
+                    with _KB_HOOK_LOCK:
+                        _KB_HOOK_STATE["thread_id"] = tid
+                    # 先建立线程消息队列，保证随后 PostThreadMessageW(WM_QUIT) 不丢。
+                    user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+                    hook = user32.SetWindowsHookExW(
+                        _WH_KEYBOARD_LL, callback, hmod, 0)
+                    if not hook:
+                        raise OSError(
+                            "SetWindowsHookExW 失败：%s" % ctypes.get_last_error())
+                    hook_ref[0] = hook
+                    with _KB_HOOK_LOCK:
+                        _KB_HOOK_STATE["hook"] = hook
+                        _KB_HOOK_STATE["ready"] = True
+                    ready_evt.set()
+                    while True:
+                        ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                        if ret <= 0:
+                            break
+                        user32.TranslateMessage(ctypes.byref(msg))
+                        user32.DispatchMessageW(ctypes.byref(msg))
+                except Exception as exc:
+                    try:
+                        log("键盘活动监测线程异常（回退系统 idle）：%r" % (exc,))
+                    except Exception:
+                        pass
+                finally:
+                    if hook:
+                        try:
+                            user32.UnhookWindowsHookEx(hook)
+                        except Exception:
+                            pass
+                    ready_evt.set()
+                    with _KB_HOOK_LOCK:
+                        if _KB_HOOK_STATE.get("thread") is t:
+                            _KB_HOOK_STATE.update({
+                                "started": False, "ready": False, "last_ts": None,
+                                "thread": None, "thread_id": 0, "hook": None,
+                                "callback": None,
+                            })
+
+            t = threading.Thread(
+                target=_kb_thread, name="wx-keyboard-activity-hook", daemon=True)
+            with _KB_HOOK_LOCK:
+                _KB_HOOK_STATE["started"] = True
+                _KB_HOOK_STATE["thread"] = t
+                _KB_HOOK_STATE["callback"] = callback
+            t.start()
+            ready_evt.wait(_KB_HOOK_READY_TIMEOUT)
+            with _KB_HOOK_LOCK:
+                ok = bool(_KB_HOOK_STATE.get("ready"))
+            if not ok:
+                try:
+                    t.join(timeout=0.5)
+                except Exception:
+                    pass
+                with _KB_HOOK_LOCK:
+                    if _KB_HOOK_STATE.get("thread") is t:
+                        _KB_HOOK_STATE.update({
+                            "started": False, "ready": False, "last_ts": None,
+                            "thread": None, "thread_id": 0, "hook": None,
+                            "callback": None,
+                        })
+                try:
+                    log("键盘活动监测未就绪（回退系统 idle）")
+                except Exception:
+                    pass
+            return ok
+        except Exception as exc:
+            with _KB_HOOK_LOCK:
+                _KB_HOOK_STATE.update({
+                    "started": False, "ready": False, "last_ts": None,
+                    "thread": None, "thread_id": 0, "hook": None, "callback": None,
+                })
+            try:
+                log("键盘活动监测启动失败（回退系统 idle）：%r" % (exc,))
+            except Exception:
+                pass
+            return False
+
+
+def stop_keyboard_activity_monitor():
+    """退出时停止键盘活动监测；幂等，可再次 start。"""
+    if sys.platform != "win32":
+        return False
+    with _KB_HOOK_LOCK:
+        thread = _KB_HOOK_STATE.get("thread")
+        tid = int(_KB_HOOK_STATE.get("thread_id") or 0)
+        hook = _KB_HOOK_STATE.get("hook")
+    if thread is None and hook is None:
+        with _KB_HOOK_LOCK:
+            _KB_HOOK_STATE.update({
+                "started": False, "ready": False, "last_ts": None,
+                "thread": None, "thread_id": 0, "hook": None, "callback": None,
+            })
+        return False
+    if tid:
+        try:
+            user32 = _priv_user32()
+            _set_win32_proto(
+                user32, "PostThreadMessageW",
+                [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM], wt.BOOL,
+            )
+            user32.PostThreadMessageW(tid, _WM_QUIT, 0, 0)
+        except Exception:
+            pass
+    if thread is not None and thread is not threading.current_thread():
+        try:
+            thread.join(timeout=1.0)
+        except Exception:
+            pass
+    still_alive = bool(thread is not None and thread.is_alive())
+    if still_alive and hook:
+        # 极端情况下线程未及时退出：立即摘钩，保证回调不再触发。
+        try:
+            user32 = _priv_user32()
+            _set_win32_proto(
+                user32, "UnhookWindowsHookEx",
+                [getattr(wt, "HHOOK", ctypes.c_void_p)], wt.BOOL,
+            )
+            user32.UnhookWindowsHookEx(hook)
+        except Exception:
+            pass
+    with _KB_HOOK_LOCK:
+        _KB_HOOK_STATE.update({
+            "started": False, "ready": False, "last_ts": None,
+            "thread": None, "thread_id": 0, "hook": None, "callback": None,
+        })
+    return not still_alive
 
 
 def get_idle_ms():

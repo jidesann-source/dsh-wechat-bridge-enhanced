@@ -58,7 +58,7 @@ from wx_window import (
     compose_mentions_fallback_text,
     detect_fullscreen_app, detect_ime_active, draft_has_content,
     _reveal_hidden_main_window, ensure_gui_main_window, ensure_popout_windows, enum_popout_windows, find_main_window,
-    find_popout_input, fix_window, get_idle_ms,
+    find_popout_input, fix_window, get_idle_ms, get_keyboard_idle_ms,
     install_cursor_guard_click, is_desktop_locked, is_window_responsive, park_popout_windows,
     plan_missing_popouts, popout_display_names, read_control_value,
     resolve_hidden_main_popout_policy,
@@ -331,6 +331,10 @@ def install_outbox(ctx):
     def _取idle_ms():
         return get_idle_ms()
 
+    def _取键盘idle_ms():
+        """只反映真实物理键盘按键的空闲毫秒；鼠标移动不重置（见 guards 键盘钩子）。"""
+        return get_keyboard_idle_ms()
+
     def _打字保护阈值():
         """非快通道路径的停手阈值，默认 4000ms（选词/思考停顿不再误判）。"""
         try:
@@ -346,18 +350,16 @@ def install_outbox(ctx):
             return 4000
 
     def _快通道非微信打字阈值():
-        """前台不是微信时的停手阈值，默认 4000ms。
+        """前台不是微信时的停手阈值，默认 2500ms。
 
-        旧默认 1500ms 只看“连续猛打字”的短间隙：中文输入/思考时 2~3 秒
-        不按键很常见，快通道会在这个停顿里放行 SetValue/PostMessage，
-        微信随后可能把独立子窗顶到前台，主人接着敲的字就落进子窗了。
-        现在与常规路径的「打字保护毫秒」对齐（默认 4000ms）。
+        只在非微信前台读取键盘专属 idle（见 _取键盘idle_ms）：晃鼠标/滚网页
+        不归零，停手约 2.5s 即恢复快通道；前台是微信时仍走 4000ms 的
+        _快通道打字阈值。可用「快通道非微信打字毫秒」覆盖。
         """
         try:
-            return max(0, int(CFG.get(
-                "快通道非微信打字毫秒", CFG.get("打字保护毫秒", 4000))))
+            return max(0, int(CFG.get("快通道非微信打字毫秒", 2500)))
         except Exception:
-            return 4000
+            return 2500
 
     def _ime状态():
         try:
@@ -1180,7 +1182,7 @@ def install_outbox(ctx):
     def _独立子窗发送(win_info, text, images, chat, chat_id, allow_focus_fallback=True,
                   since_self_send_ms=None, mentions=None, as_sticker=False,
                   defer_elapsed_sec=0.0, max_non_wechat_defer_sec=None,
-                  cancel_check=None):
+                  cancel_check=None, keyboard_idle_ms_fn=None):
         """给 wx_window.send_via_popout_window 注入本程序的查库/剪贴板回调。"""
         _dual = bool(CFG.get("表情包GIF双帧兼容", True))
 
@@ -1234,6 +1236,7 @@ def install_outbox(ctx):
             defer_elapsed_sec=defer_elapsed_sec,
             max_non_wechat_defer_sec=max_non_wechat_defer_sec,
             cancel_check=cancel_check,
+            keyboard_idle_ms_fn=keyboard_idle_ms_fn,
         )
 
     def _uia_保活线程():
@@ -1650,12 +1653,16 @@ def install_outbox(ctx):
                     _快草稿 = False
                     if _自发距今 is not None and _自发距今 < 2500:
                         _快草稿 = _独立子窗有草稿(_快窗)
-                    # 快通道不再盲目免避让：进入纯后台写入前，先过「输入法 / 前台微信」门禁；
-                    # 非微信前台且无 IME 时直接 0 秒免避让放行（不再傻等 20s）。
-                    _非微上限 = 0.0 if (CFG.get("用户活跃避让", True) and not item.get("urgent")) else None
+                    # 快通道门禁：前台是微信仍用键鼠 idle（4000ms）；非微信前台只看
+                    # 键盘专属 idle（默认 2500ms），晃鼠标不重置，持续按键最多兜底避让 15s。
+                    _非微上限 = (
+                        max(0.0, float(CFG.get("快通道非微信避让上限秒", 15.0)))
+                        if (CFG.get("用户活跃避让", True) and not item.get("urgent"))
+                        else None
+                    )
                     if CFG.get("用户活跃避让", True) and not item.get("urgent"):
                         _快ime, _快ime原因 = _ime状态()
-                        _快idle = _取idle_ms()
+                        _快idle = _取idle_ms() if _快fg是微信 else _取键盘idle_ms()
                         _在打字, _打字原因 = should_defer_fastpath(
                             _快ime, _快idle, _快fg是微信,
                             fast_idle_ms=_快通道非微信打字阈值(),
@@ -1699,6 +1706,7 @@ def install_outbox(ctx):
                         defer_elapsed_sec=defer_elapsed_sec,
                         max_non_wechat_defer_sec=_非微上限,
                         cancel_check=_cancelled,
+                        keyboard_idle_ms_fn=_取键盘idle_ms,
                     )
                     if not (_快结果 or {}).get("defer") and (
                         (_快结果 or {}).get("ok") or not (_快结果 or {}).get("need_focus")
@@ -3469,6 +3477,7 @@ def install_outbox(ctx):
         "_记UIA失败": _记UIA失败,
         "_uia熔断中": _uia熔断中,
         "_取idle_ms": _取idle_ms,
+        "_取键盘idle_ms": _取键盘idle_ms,
         "_打字保护阈值": _打字保护阈值,
         "_快通道打字阈值": _快通道打字阈值,
         "_快通道非微信打字阈值": _快通道非微信打字阈值,
@@ -3579,6 +3588,8 @@ if "_uia熔断中" not in globals():
     _uia熔断中 = _lazy_proxy("_uia熔断中")
 if "_取idle_ms" not in globals():
     _取idle_ms = _lazy_proxy("_取idle_ms")
+if "_取键盘idle_ms" not in globals():
+    _取键盘idle_ms = _lazy_proxy("_取键盘idle_ms")
 if "_打字保护阈值" not in globals():
     _打字保护阈值 = _lazy_proxy("_打字保护阈值")
 if "_快通道打字阈值" not in globals():

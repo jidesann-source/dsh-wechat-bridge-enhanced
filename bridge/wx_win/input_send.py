@@ -880,6 +880,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
                            put_image_dib_fn=None, sleep=None,
                            post_enter_fn=None, allow_focus_fallback=True,
                            ime_active_fn=None, idle_ms_fn=None,
+                           keyboard_idle_ms_fn=None,
                            typing_threshold_ms=None, foreground_fn=None,
                            draft_fn=None, since_self_send_ms=None,
                            self_send_grace_ms=2500, mentions=None,
@@ -910,6 +911,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
       - ``clipboard_guard() -> contextmanager`` / ``set_clipboard(text) -> bool``
       - ``put_image_dib_fn(path) -> bool``
       - ``ime_active_fn() -> (bool, str)`` / ``idle_ms_fn() -> int``
+        / ``keyboard_idle_ms_fn() -> int``（非微信前台纯后台写入只用键盘 idle）
       - ``foreground_fn(hwnd) -> bool`` / ``draft_fn(edit) -> bool``
     """
     log = log or _noop
@@ -1353,8 +1355,25 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
         active, why = _ime_now()
         if active:
             return "ime", "输入法正在组合/选词（%s），绝不写入，延后发送" % (why or "IME")
+        fg_is_wechat = False
+        use_keyboard_idle = False
+        if background and not fg_is_target:
+            fg_is_wechat = _fg_wechat_now()
+            use_keyboard_idle = not fg_is_wechat
         idle = _idle_now()
         threshold = max(_POPOUT_FG_IDLE_MS, float(typing_threshold or 0))
+        if use_keyboard_idle:
+            # 与 outbox 快通道外层门禁同口径：非微信前台只看键盘，默认 2500ms；
+            # 鼠标移动不归零，前台是微信时仍保持原 4000ms 键鼠阈值。
+            try:
+                threshold = max(0.0, float(cfg.get("快通道非微信打字毫秒", 2500)))
+            except (TypeError, ValueError):
+                threshold = 2500.0
+            if keyboard_idle_ms_fn is not None:
+                try:
+                    idle = int(keyboard_idle_ms_fn())
+                except Exception:
+                    idle = _idle_now()
         local_at = _local_self_action["at"]
         since_local_key = None
         if local_at is not None:
@@ -1372,7 +1391,7 @@ def send_via_popout_window(win_info, text, images, chat, chat_id, *,
             if (background and not active and not fg_is_target
                     and _max_non_wechat_defer is not None
                     and _defer_elapsed >= _max_non_wechat_defer
-                    and not _fg_wechat_now()):
+                    and not fg_is_wechat):
                 if _max_non_wechat_defer <= 0.0:
                     log("⚡ 独立子窗纯后台免避让直发（非微信前台无 IME｜idle=%sms）" % (idle,))
                 else:

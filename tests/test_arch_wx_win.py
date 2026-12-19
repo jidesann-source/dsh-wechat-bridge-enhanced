@@ -27,6 +27,7 @@ EXPECTED_ALL = (
     "pick_physical_monitor",
     "compute_park_rect",
     "normalize_popout_rect_for_dpi",
+    "enable_per_monitor_dpi_awareness",
     "rect_in_monitor",
     "is_rect_on_virtual_display",
     "rect_within_virtual_desktop",
@@ -54,6 +55,9 @@ EXPECTED_ALL = (
     "restore_cursor",
     "install_cursor_guard_click",
     "get_idle_ms",
+    "get_keyboard_idle_ms",
+    "start_keyboard_activity_monitor",
+    "stop_keyboard_activity_monitor",
     "wait_for_user_idle",
     "wait_for_user_idle_strict",
     "is_ime_candidate_window",
@@ -130,9 +134,9 @@ def _module_top_level_imports(path):
     return found
 
 
-def test_wx_window_exports_all_75_and_internal_compat():
-    assert len(EXPECTED_ALL) == 75
-    assert len(wx_window.__all__) == 75
+def test_wx_window_exports_all_79_and_internal_compat():
+    assert len(EXPECTED_ALL) == 79
+    assert len(wx_window.__all__) == 79
     assert list(wx_window.__all__) == list(EXPECTED_ALL)
     for name in EXPECTED_ALL:
         assert hasattr(wx_window, name), name
@@ -205,7 +209,7 @@ bad = [m for m in ("win32gui", "win32api", "win32con", "uiautomation",
 if bad:
     raise SystemExit("forbidden modules loaded: %s" % bad)
 import wx_window
-assert len(wx_window.__all__) == 75
+assert len(wx_window.__all__) == 79
 print("SAFE_IMPORT_OK")
 """
     proc = subprocess.run(

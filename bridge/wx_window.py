@@ -38,6 +38,7 @@ __all__ = [
     "pick_physical_monitor",
     "compute_park_rect",
     "normalize_popout_rect_for_dpi",
+    "enable_per_monitor_dpi_awareness",
     "rect_in_monitor",
     "is_rect_on_virtual_display",
     "rect_within_virtual_desktop",
@@ -65,6 +66,9 @@ __all__ = [
     "restore_cursor",
     "install_cursor_guard_click",
     "get_idle_ms",
+    "get_keyboard_idle_ms",
+    "start_keyboard_activity_monitor",
+    "stop_keyboard_activity_monitor",
     "wait_for_user_idle",
     "wait_for_user_idle_strict",
     "is_ime_candidate_window",
@@ -131,7 +135,8 @@ from wx_win.process_main import (
 
 from wx_win.monitors import (
     _get_normal_position, _monitor_dpi, _repair_offscreen_target, _show_no_activate,
-    _update_normal_position, _window_dpi, compute_park_rect, ensure_window_visible_on_desktop,
+    _update_normal_position, _window_dpi, compute_park_rect, enable_per_monitor_dpi_awareness,
+    ensure_window_visible_on_desktop,
     is_rect_on_virtual_display, is_virtual_display_monitor, list_active_monitors, normalize_popout_rect_for_dpi,
     park_popout_windows, park_window_to_monitor, pick_parking_monitor, pick_physical_monitor,
     rect_in_monitor, rect_within_virtual_desktop, sanitize_normal_position, should_park_window,
@@ -141,10 +146,11 @@ from wx_win.guards import (
     _ime_composition_length, _ime_rect_plausible, _win32api, _安全码点,
     classify_main_draft_gate, describe_draft_value, detect_fullscreen_app, detect_ime_active,
     draft_has_content, draft_has_content_ignoring_image, foreground_is_popout, forget_popout_residue,
-    get_idle_ms, has_typing_activity, install_cursor_guard_click, is_desktop_locked,
+    get_idle_ms, get_keyboard_idle_ms, has_typing_activity, install_cursor_guard_click, is_desktop_locked,
     is_fullscreen_rect, is_ime_candidate_window, is_input_desktop_locked_state, popout_self_residue,
     remember_cursor, remember_popout_residue, restore_cursor, restrict_to_wechat_processes,
-    should_defer_fastpath, should_defer_focus_action, wait_for_user_idle, wait_for_user_idle_strict,
+    should_defer_fastpath, should_defer_focus_action, start_keyboard_activity_monitor,
+    stop_keyboard_activity_monitor, wait_for_user_idle, wait_for_user_idle_strict,
 )
 
 from wx_win.popout import (

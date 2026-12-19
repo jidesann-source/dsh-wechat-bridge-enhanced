@@ -5813,6 +5813,81 @@ def test_send_via_popout_window_long_defer_bypass_matches_fastpath_guard():
     assert early_res["ok"] is False and early_res.get("defer") is True
 
 
+def test_send_via_popout_window_non_wechat_keyboard_idle_threshold_and_cap():
+    """非微信前台纯后台写入只看键盘 idle；2500ms 与 outbox 外层同口径，15s 上限仍放行。"""
+    class FakeVP:
+        def __init__(self, value=""):
+            self.Value = value
+
+        def SetValue(self, value):
+            self.Value = value
+
+    class FakeEdit:
+        Name = "示例测试群"
+
+        def __init__(self, value=""):
+            self.pattern = FakeVP(value)
+
+        def GetValuePattern(self):
+            return self.pattern
+
+        def Exists(self, *_a, **_k):
+            return True
+
+    def _run_case(*, keyboard_idle, mouse_idle=50, elapsed=0.0,
+                  fg_is_wechat=False):
+        edit = FakeEdit("")
+        fake_auto, fake_win32con, fake_win32gui, fake_ctypes = _popout_test_fakes(edit)
+
+        def _post_enter(_hwnd, ed):
+            ed.pattern.Value = ""
+            return True
+
+        with mock.patch.dict(sys.modules, {
+            "uiautomation": fake_auto,
+            "win32con": fake_win32con,
+            "win32gui": fake_win32gui,
+            "ctypes": fake_ctypes,
+        }), mock.patch.object(wx_window, "sink_window", lambda *_a, **_k: None):
+            return wx_window.send_via_popout_window(
+                {"hwnd": 888, "title": "示例测试群", "class_name": "mmui::ChatSingleWindow"},
+                "测试键盘避让", [], "示例测试群", "",
+                allow_focus_fallback=False,
+                cfg={"副屏常驻": False},
+                split_text=lambda _t: ["测试键盘避让"],
+                wait_text_landed=lambda _s, _t: True,
+                post_enter_fn=_post_enter,
+                ime_active_fn=lambda: (False, ""),
+                idle_ms_fn=lambda: mouse_idle,
+                keyboard_idle_ms_fn=lambda: keyboard_idle,
+                foreground_fn=lambda _h: False,
+                fg_wechat_fn=lambda: fg_is_wechat,
+                draft_fn=lambda _e: False,
+                defer_elapsed_sec=elapsed,
+                max_non_wechat_defer_sec=15.0,
+                sleep=lambda _s: None,
+                log=lambda *_a: None,
+            )
+
+    # 键鼠 idle=0ms（鼠标在动）但键盘已停 3s：越过 2500ms 即放行，不被内层 4000ms 拦下。
+    ok_res = _run_case(keyboard_idle=3000, mouse_idle=0, elapsed=0.0)
+    assert ok_res["ok"] is True and not ok_res.get("defer"), ok_res
+
+    # 键鼠 idle=10s（鼠标刚停）但键盘仍在打：必须按键盘 idle 继续避让。
+    typing_res = _run_case(keyboard_idle=100, mouse_idle=10000, elapsed=0.0)
+    assert typing_res["ok"] is False and typing_res.get("defer") is True
+    assert typing_res.get("defer_kind") == "typing"
+
+    # 连续打字满 15s：兜底放行，不把消息饿死。
+    cap_res = _run_case(keyboard_idle=100, mouse_idle=10000, elapsed=15.0)
+    assert cap_res["ok"] is True and not cap_res.get("defer"), cap_res
+
+    # 前台是微信时仍保持原键鼠避让，不用键盘专属阈值/放行。
+    wx_res = _run_case(keyboard_idle=3000, mouse_idle=0, elapsed=0.0,
+                       fg_is_wechat=True)
+    assert wx_res["ok"] is False and wx_res.get("defer") is True
+
+
 def test_put_image_dib_handles_alloc_and_lock_failures_without_crash():
     """GlobalAlloc / GlobalLock 失败或 SetClipboardData 失败时绝不崩并释放内存。"""
     import ctypes as real_ctypes
@@ -6315,9 +6390,9 @@ def test_fastpath_zero_non_wechat_defer_and_mid_restore_uses_attach_helper():
         defer_elapsed_sec=0.0, max_non_wechat_defer_sec=0.0,
     )[0] is True
 
-    # 3) wechat_bridge 快通道默认使用 0.0 非微信避让上限，且 wx_window _restore_foreground_now 复用 restore_foreground_safely
+    # 3) wechat_bridge 快通道默认使用 15.0s 非微信避让上限，且 wx_window _restore_foreground_now 复用 restore_foreground_safely
     bridge_src = _read_bridge_combined_source()
-    assert "_非微上限 = 0.0" in bridge_src
+    assert 'CFG.get("快通道非微信避让上限秒", 15.0)' in bridge_src
 
     class FakeVP:
         def __init__(self, value=""):
